@@ -41,9 +41,14 @@ struct ggml_metal_op {
         int  idx_end,
         bool use_concurrency,
         bool use_capture,
-        int  debug_graph) {
+        int  debug_graph,
+        ggml_metal_counter_buf_t op_timing_buf,
+        int  * op_timing_next,
+        ggml_metal_op_timing_sample * op_timing_samples,
+        int  op_timing_cap) {
         this->dev             = dev;
         this->lib             = ggml_metal_device_get_library(dev);
+        this->cmd_buf         = cmd_buf;
         this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
         this->mem_ranges      = ggml_mem_ranges_init(debug_graph);
         this->finfo           = finfo;
@@ -52,6 +57,10 @@ struct ggml_metal_op {
         this->use_concurrency = use_concurrency;
         this->use_capture     = use_capture;
         this->debug_graph     = debug_graph;
+        this->op_timing_buf   = op_timing_buf;
+        this->op_timing_next  = op_timing_next;
+        this->op_timing_samples = op_timing_samples;
+        this->op_timing_cap   = op_timing_cap;
         this->gf              = gf;
 
         idxs.reserve(gf->n_nodes);
@@ -101,6 +110,45 @@ struct ggml_metal_op {
         ggml_metal_fusion_info_count_fusion(finfo, fusion);
     }
 
+    // GGML_METAL_OP_TIMING: run `dispatch` in its own encoder with GPU timestamp
+    // sampling attached, recording the result under `node` (its op, src[0] type and
+    // src[0] size). Ends the current shared encoder before and starts a fresh one
+    // after, since the hardware only supports stage- (whole-encoder-) boundary
+    // sampling, not per-dispatch (see ggml-metal-device.h). Falls back to running
+    // `dispatch` on the normal shared encoder, untimed, if timing is disabled or the
+    // pair-index space is exhausted.
+    template <typename F>
+    void encode_timed(const ggml_tensor * node, F dispatch) {
+        if (!op_timing_buf) {
+            dispatch();
+            return;
+        }
+
+        const int pair_idx = __atomic_fetch_add(op_timing_next, 1, __ATOMIC_RELAXED);
+        if (pair_idx >= op_timing_cap) {
+            // out of sample slots for this pass -- run untimed rather than drop the op
+            dispatch();
+            return;
+        }
+
+        const ggml_tensor * src0 = node->src[0];
+
+        op_timing_samples[pair_idx].op    = node->op;
+        op_timing_samples[pair_idx].type  = src0 ? src0->type : node->type;
+        op_timing_samples[pair_idx].bytes = src0 ? ggml_nbytes(src0) : 0;
+
+        ggml_metal_encoder_end_encoding(enc);
+        ggml_metal_encoder_free(enc);
+
+        enc = ggml_metal_encoder_init_timed(cmd_buf, op_timing_buf, 2*pair_idx, 2*pair_idx + 1);
+        dispatch();
+        ggml_metal_encoder_end_encoding(enc);
+        ggml_metal_encoder_free(enc);
+
+        // resume normal (untimed, possibly concurrent) encoding for subsequent ops
+        enc = ggml_metal_encoder_init(cmd_buf, use_concurrency);
+    }
+
     ggml_metal_device_t  dev;
     ggml_metal_library_t lib;
     ggml_metal_encoder_t enc;
@@ -114,7 +162,14 @@ struct ggml_metal_op {
 
     int debug_graph;
 
+    ggml_metal_counter_buf_t op_timing_buf;
+    int      * op_timing_next;
+    ggml_metal_op_timing_sample * op_timing_samples;
+    int        op_timing_cap;
+
 private:
+    ggml_metal_cmd_buf_t cmd_buf;
+
     ggml_cgraph * gf;
 
     int idx_start;
@@ -133,7 +188,11 @@ ggml_metal_op_t ggml_metal_op_init(
         int idx_end,
         bool use_concurrency,
         bool use_capture,
-        int debug_graph) {
+        int debug_graph,
+        ggml_metal_counter_buf_t op_timing_buf,
+        int * op_timing_next,
+        ggml_metal_op_timing_sample * op_timing_samples,
+        int op_timing_cap) {
     ggml_metal_op_t res = new ggml_metal_op(
         dev,
         cmd_buf,
@@ -143,7 +202,11 @@ ggml_metal_op_t ggml_metal_op_init(
         idx_end,
         use_concurrency,
         use_capture,
-        debug_graph);
+        debug_graph,
+        op_timing_buf,
+        op_timing_next,
+        op_timing_samples,
+        op_timing_cap);
 
     return res;
 }
@@ -544,18 +607,33 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
 }
 
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
-    if (ctx->use_capture) {
-        ggml_metal_encoder_debug_group_push(ctx->enc, ggml_op_desc(ctx->node(idx)));
-    }
+    int res = 1;
 
-    int res = ggml_metal_op_encode_impl(ctx, idx);
-    if (idx + res > ctx->n_nodes()) {
-        GGML_ABORT("fusion error: nodes spanning multiple encoders have been fused. this indicates a bug in the fusion logic %s",
-                "https://github.com/ggml-org/llama.cpp/pull/14849");
-    }
+    const auto encode = [&]() {
+        if (ctx->use_capture) {
+            ggml_metal_encoder_debug_group_push(ctx->enc, ggml_op_desc(ctx->node(idx)));
+        }
 
-    if (ctx->use_capture) {
-        ggml_metal_encoder_debug_group_pop(ctx->enc);
+        res = ggml_metal_op_encode_impl(ctx, idx);
+        if (idx + res > ctx->n_nodes()) {
+            GGML_ABORT("fusion error: nodes spanning multiple encoders have been fused. this indicates a bug in the fusion logic %s",
+                    "https://github.com/ggml-org/llama.cpp/pull/14849");
+        }
+
+        if (ctx->use_capture) {
+            ggml_metal_encoder_debug_group_pop(ctx->enc);
+        }
+    };
+
+    // only nodes that dispatch GPU work get a timed encoder (and a sample slot)
+    const ggml_tensor * node = ctx->node(idx);
+    const bool dispatches =
+        !ggml_op_is_empty(node->op) && !ggml_is_empty(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE);
+
+    if (dispatches) {
+        ctx->encode_timed(node, encode);
+    } else {
+        encode();
     }
 
     return res;

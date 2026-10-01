@@ -10,6 +10,13 @@ typedef struct ggml_metal_op * ggml_metal_op_t;
 
 struct ggml_metal_fusion; // forward decl (ggml-metal-device.h)
 
+// GGML_METAL_OP_TIMING: what one (start,end) timestamp pair measured
+struct ggml_metal_op_timing_sample {
+    int32_t  op;    // enum ggml_op of the first node in the (possibly fused) group
+    int32_t  type;  // enum ggml_type of src[0], or of the node itself when it has no src[0]
+    uint64_t bytes; // ggml_nbytes(src[0]), 0 when there is no src[0]
+};
+
 ggml_metal_op_t ggml_metal_op_init(
         ggml_metal_device_t dev,
         ggml_metal_cmd_buf_t cmd_buf,
@@ -19,7 +26,17 @@ ggml_metal_op_t ggml_metal_op_init(
         int  idx_end,
         bool use_concurrency,
         bool use_capture,
-        int  debug_graph);
+        int  debug_graph,
+        // GGML_METAL_OP_TIMING: NULL op_timing_buf disables it. op_timing_next is a
+        // shared pair-index allocator (plain int, incremented via __atomic_fetch_add --
+        // not atomic_int, to avoid stdatomic.h vs <atomic> friction across the C/C++
+        // boundary this header straddles); op_timing_samples[pair_idx] records what
+        // each pair measured, sized op_timing_cap entries. op_timing_next may run past
+        // op_timing_cap: ops beyond the capacity are encoded untimed.
+        ggml_metal_counter_buf_t op_timing_buf,
+        int  * op_timing_next,
+        struct ggml_metal_op_timing_sample * op_timing_samples,
+        int  op_timing_cap);
 
 void ggml_metal_op_free(ggml_metal_op_t ctx);
 
