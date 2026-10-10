@@ -628,6 +628,8 @@ static enum ggml_status ggml_backend_metal_graph_compute(ggml_backend_t backend,
 }
 
 static void ggml_backend_metal_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
+    GGML_ASSERT(event->device == backend->device && "Metal can only record events of its own device");
+
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
     ggml_metal_event_t ev = (ggml_metal_event_t)event->context;
 
@@ -635,6 +637,8 @@ static void ggml_backend_metal_event_record(ggml_backend_t backend, ggml_backend
 }
 
 static void ggml_backend_metal_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
+    GGML_ASSERT(event->device == backend->device && "Metal can only wait events of its own device");
+
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
     ggml_metal_event_t ev = (ggml_metal_event_t)event->context;
 
@@ -892,6 +896,22 @@ static void ggml_backend_metal_device_event_synchronize(ggml_backend_dev_t dev, 
     ggml_metal_device_event_synchronize(ctx_dev, evt);
 }
 
+static uint64_t ggml_backend_metal_device_event_host_record(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    return ggml_metal_device_event_host_record((ggml_metal_device_t)dev->context, (ggml_metal_event_t)event->context);
+}
+
+static void ggml_backend_metal_device_event_host_signal(ggml_backend_dev_t dev, ggml_backend_event_t event, uint64_t value) {
+    ggml_metal_device_event_host_signal((ggml_metal_device_t)dev->context, (ggml_metal_event_t)event->context, value);
+}
+
+static uint64_t ggml_backend_metal_device_event_host_value(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    return ggml_metal_device_event_host_value((ggml_metal_device_t)dev->context, (ggml_metal_event_t)event->context);
+}
+
+static void ggml_backend_metal_device_event_host_wait(ggml_backend_dev_t dev, ggml_backend_event_t event, uint64_t value) {
+    ggml_metal_device_event_host_wait((ggml_metal_device_t)dev->context, (ggml_metal_event_t)event->context, value);
+}
+
 static ggml_backend_device_i ggml_backend_metal_device_i = {
     /* .get_name             = */ ggml_backend_metal_device_get_name,
     /* .get_description      = */ ggml_backend_metal_device_get_description,
@@ -908,6 +928,10 @@ static ggml_backend_device_i ggml_backend_metal_device_i = {
     /* .event_new            = */ ggml_backend_metal_device_event_new,
     /* .event_free           = */ ggml_backend_metal_device_event_free,
     /* .event_synchronize    = */ ggml_backend_metal_device_event_synchronize,
+    /* .event_host_record    = */ ggml_backend_metal_device_event_host_record,
+    /* .event_host_signal    = */ ggml_backend_metal_device_event_host_signal,
+    /* .event_host_value     = */ ggml_backend_metal_device_event_host_value,
+    /* .event_host_wait      = */ ggml_backend_metal_device_event_host_wait,
 };
 
 // backend registry
