@@ -1512,6 +1512,35 @@ void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_eve
     GGML_UNUSED(dev);
 }
 
+uint64_t ggml_metal_device_event_host_record(ggml_metal_device_t dev, ggml_metal_event_t ev) {
+    return (uint64_t) atomic_fetch_add_explicit(&ev->value, 1, memory_order_relaxed) + 1;
+
+    GGML_UNUSED(dev);
+}
+
+void ggml_metal_device_event_host_signal(ggml_metal_device_t dev, ggml_metal_event_t ev, uint64_t value) {
+    id<MTLSharedEvent> event = ev->obj;
+    event.signaledValue = value;
+
+    GGML_UNUSED(dev);
+}
+
+uint64_t ggml_metal_device_event_host_value(ggml_metal_device_t dev, ggml_metal_event_t ev) {
+    return (uint64_t) atomic_load_explicit(&ev->value, memory_order_relaxed);
+
+    GGML_UNUSED(dev);
+}
+
+void ggml_metal_device_event_host_wait(ggml_metal_device_t dev, ggml_metal_event_t ev, uint64_t value) {
+    id<MTLSharedEvent> event = ev->obj;
+    const bool res = [event waitUntilSignaledValue:value timeoutMS:60000];
+    if (!res) {
+        GGML_ABORT("%s: failed to wait for event\n", __func__);
+    }
+
+    GGML_UNUSED(dev);
+}
+
 void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t * total) {
     if (@available(macOS 10.12, iOS 16.0, *)) {
         *total     = dev->mtl_device.recommendedMaxWorkingSetSize;
