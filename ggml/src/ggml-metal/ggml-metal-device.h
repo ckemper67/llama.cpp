@@ -345,6 +345,12 @@ ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev);
 void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev);
 void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev);
 
+// host-side record/signal/wait (see ggml_backend_device_i::event_host_*)
+uint64_t ggml_metal_device_event_host_record(ggml_metal_device_t dev, ggml_metal_event_t ev);
+void     ggml_metal_device_event_host_signal(ggml_metal_device_t dev, ggml_metal_event_t ev, uint64_t value);
+uint64_t ggml_metal_device_event_host_value (ggml_metal_device_t dev, ggml_metal_event_t ev);
+void     ggml_metal_device_event_host_wait  (ggml_metal_device_t dev, ggml_metal_event_t ev, uint64_t value);
+
 void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t * total);
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op);
 

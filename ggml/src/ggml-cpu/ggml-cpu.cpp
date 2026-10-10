@@ -7,8 +7,15 @@
 #include "amx/amx.h"
 #include "f16-gemm/f16-gemm.h"
 
+#include <algorithm>
 #include <cctype>
+#include <condition_variable>
+#include <cstdlib>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef GGML_USE_CPU_HBM
@@ -100,6 +107,72 @@ static bool ggml_backend_cpu_is_extra_buffer_type(ggml_backend_buffer_type_t buf
     return false;
 }
 
+// CPU backend - asynchronous execution
+
+// opt-in (GGML_CPU_ASYNC=1): graph computes and event records/waits run in submission order on a worker thread of the
+// backend, so that the caller can submit work to other backends while the CPU computes
+static bool ggml_backend_cpu_async_enabled(void) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CPU_ASYNC");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+struct ggml_backend_cpu_queue {
+    std::mutex                        mutex;
+    std::condition_variable           cv_work;
+    std::condition_variable           cv_done;
+    std::deque<std::function<void()>> tasks;
+    bool                              busy = false;
+    bool                              stop = false;
+    std::thread                       worker;
+
+    ggml_backend_cpu_queue() {
+        worker = std::thread([this] {
+            std::unique_lock<std::mutex> lock(mutex);
+            while (true) {
+                cv_work.wait(lock, [this] { return stop || !tasks.empty(); });
+                if (tasks.empty()) {
+                    return; // stop
+                }
+                std::function<void()> task = std::move(tasks.front());
+                tasks.pop_front();
+                busy = true;
+                lock.unlock();
+                task();
+                lock.lock();
+                busy = false;
+                if (tasks.empty()) {
+                    cv_done.notify_all();
+                }
+            }
+        });
+    }
+
+    ~ggml_backend_cpu_queue() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv_work.notify_one();
+        worker.join();
+    }
+
+    void submit(std::function<void()> task) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            tasks.push_back(std::move(task));
+        }
+        cv_work.notify_one();
+    }
+
+    void synchronize() {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv_done.wait(lock, [this] { return tasks.empty() && !busy; });
+    }
+};
+
 // CPU backend - backend (stream)
 
 struct ggml_backend_cpu_context {
@@ -113,6 +186,8 @@ struct ggml_backend_cpu_context {
     void *              abort_callback_data;
 
     bool                use_ref;  // use reference implementation
+
+    ggml_backend_cpu_queue * queue; // asynchronous execution, nullptr if disabled
 };
 
 static const char * ggml_backend_cpu_get_name(ggml_backend_t backend) {
@@ -123,6 +198,7 @@ static const char * ggml_backend_cpu_get_name(ggml_backend_t backend) {
 
 static void ggml_backend_cpu_free(ggml_backend_t backend) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+    delete cpu_ctx->queue; // finishes the pending work
     delete[] cpu_ctx->work_data;
     delete cpu_ctx;
     delete backend;
@@ -132,6 +208,8 @@ struct ggml_backend_plan_cpu {
     struct ggml_cplan cplan;
     struct ggml_cgraph cgraph;
 };
+
+static void ggml_backend_cpu_synchronize(ggml_backend_t backend);
 
 static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(ggml_backend_t backend, const struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
@@ -168,15 +246,15 @@ static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backen
 static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backend, ggml_backend_graph_plan_t plan) {
     struct ggml_backend_plan_cpu * cpu_plan = (struct ggml_backend_plan_cpu *)plan;
 
-    return ggml_graph_compute(&cpu_plan->cgraph, &cpu_plan->cplan);
+    // runs on the calling thread: finish the queued work first
+    ggml_backend_cpu_synchronize(backend);
 
-    GGML_UNUSED(backend);
+    return ggml_graph_compute(&cpu_plan->cgraph, &cpu_plan->cplan);
 }
 
-static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
-    struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
-
-    struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
+static enum ggml_status ggml_backend_cpu_graph_compute_impl(struct ggml_backend_cpu_context * cpu_ctx, struct ggml_cgraph * cgraph,
+        int n_threads, ggml_threadpool_t threadpool, ggml_abort_callback abort_callback, void * abort_callback_data, bool use_ref) {
+    struct ggml_cplan cplan = ggml_graph_plan(cgraph, n_threads, threadpool);
 
     if (cpu_ctx->work_size < cplan.work_size) {
         delete[] cpu_ctx->work_data;
@@ -189,11 +267,70 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
     }
     cplan.work_data = (uint8_t *)cpu_ctx->work_data;
 
-    cplan.abort_callback      = cpu_ctx->abort_callback;
-    cplan.abort_callback_data = cpu_ctx->abort_callback_data;
-    cplan.use_ref             = cpu_ctx->use_ref;
+    cplan.abort_callback      = abort_callback;
+    cplan.abort_callback_data = abort_callback_data;
+    cplan.use_ref             = use_ref;
 
     return ggml_graph_compute(cgraph, &cplan);
+}
+
+static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+
+    if (cpu_ctx->queue == nullptr) {
+        return ggml_backend_cpu_graph_compute_impl(cpu_ctx, cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool,
+                cpu_ctx->abort_callback, cpu_ctx->abort_callback_data, cpu_ctx->use_ref);
+    }
+
+    // the graph must stay valid until the backend is synchronized (as for any asynchronous backend)
+    cpu_ctx->queue->submit([=] {
+        const enum ggml_status status = ggml_backend_cpu_graph_compute_impl(cpu_ctx, cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool,
+                cpu_ctx->abort_callback, cpu_ctx->abort_callback_data, cpu_ctx->use_ref);
+        if (status != GGML_STATUS_SUCCESS && status != GGML_STATUS_ABORTED) {
+            GGML_ABORT("%s: asynchronous graph compute failed (status %d)", "ggml_backend_cpu_graph_compute", (int) status);
+        }
+    });
+
+    return GGML_STATUS_SUCCESS;
+}
+
+static void ggml_backend_cpu_synchronize(ggml_backend_t backend) {
+    struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+
+    if (cpu_ctx->queue != nullptr) {
+        cpu_ctx->queue->synchronize();
+    }
+}
+
+// events: the CPU backend records and waits on events of any device that implements the event_host_* functions,
+// including its own (see ggml_backend_cpu_device_event_*), from the worker thread
+static void ggml_backend_cpu_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
+    struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+
+    ggml_backend_dev_t dev = event->device;
+    GGML_ASSERT(dev->iface.event_host_record && dev->iface.event_host_signal && "the event's device does not support host-side records");
+
+    const uint64_t value = dev->iface.event_host_record(dev, event);
+    if (cpu_ctx->queue == nullptr) {
+        dev->iface.event_host_signal(dev, event, value);
+    } else {
+        cpu_ctx->queue->submit([=] { dev->iface.event_host_signal(dev, event, value); });
+    }
+}
+
+static void ggml_backend_cpu_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
+    struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+
+    ggml_backend_dev_t dev = event->device;
+    GGML_ASSERT(dev->iface.event_host_value && dev->iface.event_host_wait && "the event's device does not support host-side waits");
+
+    // capture the value now: a later record must not extend this wait
+    const uint64_t value = dev->iface.event_host_value(dev, event);
+    if (cpu_ctx->queue == nullptr) {
+        dev->iface.event_host_wait(dev, event, value);
+    } else {
+        cpu_ctx->queue->submit([=] { dev->iface.event_host_wait(dev, event, value); });
+    }
 }
 
 static const struct ggml_backend_i ggml_backend_cpu_i = {
@@ -204,14 +341,14 @@ static const struct ggml_backend_i ggml_backend_cpu_i = {
     /* .set_tensor_2d_async     = */ NULL,
     /* .get_tensor_2d_async     = */ NULL,
     /* .cpy_tensor_async        = */ NULL,
-    /* .synchronize             = */ NULL,
+    /* .synchronize             = */ ggml_backend_cpu_synchronize,
     /* .graph_plan_create       = */ ggml_backend_cpu_graph_plan_create,
     /* .graph_plan_free         = */ ggml_backend_cpu_graph_plan_free,
     /* .graph_plan_update       = */ NULL,
     /* .graph_plan_compute      = */ ggml_backend_cpu_graph_plan_compute,
     /* .graph_compute           = */ ggml_backend_cpu_graph_compute,
-    /* .event_record            = */ NULL,
-    /* .event_wait              = */ NULL,
+    /* .event_record            = */ ggml_backend_cpu_event_record,
+    /* .event_wait              = */ ggml_backend_cpu_event_wait,
     /* .graph_optimize          = */ NULL,
 };
 
@@ -236,6 +373,7 @@ ggml_backend_t ggml_backend_cpu_init(void) {
     ctx->abort_callback      = NULL;
     ctx->abort_callback_data = NULL;
     ctx->use_ref             = false;
+    ctx->queue               = ggml_backend_cpu_async_enabled() ? new ggml_backend_cpu_queue : nullptr;
 
     ggml_backend_t cpu_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_cpu_guid(),
@@ -245,6 +383,7 @@ ggml_backend_t ggml_backend_cpu_init(void) {
     };
 
     if (cpu_backend == NULL) {
+        delete ctx->queue;
         delete ctx;
         return NULL;
     }
@@ -260,13 +399,19 @@ void ggml_backend_cpu_set_n_threads(ggml_backend_t backend_cpu, int n_threads) {
     GGML_ASSERT(ggml_backend_is_cpu(backend_cpu));
 
     struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
-    ctx->n_threads = n_threads;
+    if (ctx->n_threads != n_threads) {
+        ggml_backend_cpu_synchronize(backend_cpu); // queued work reads the settings
+        ctx->n_threads = n_threads;
+    }
 }
 
 void ggml_backend_cpu_set_threadpool(ggml_backend_t backend_cpu, ggml_threadpool_t threadpool) {
     GGML_ASSERT(ggml_backend_is_cpu(backend_cpu));
 
     struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
+    if (ctx->threadpool != threadpool) {
+        ggml_backend_cpu_synchronize(backend_cpu);
+    }
 
     if (ctx->threadpool && ctx->threadpool != threadpool) {
         // already had a different threadpool, pause/suspend it before switching
@@ -279,15 +424,21 @@ void ggml_backend_cpu_set_abort_callback(ggml_backend_t backend_cpu, ggml_abort_
     GGML_ASSERT(ggml_backend_is_cpu(backend_cpu));
 
     struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
-    ctx->abort_callback = abort_callback;
-    ctx->abort_callback_data = abort_callback_data;
+    if (ctx->abort_callback != abort_callback || ctx->abort_callback_data != abort_callback_data) {
+        ggml_backend_cpu_synchronize(backend_cpu);
+        ctx->abort_callback = abort_callback;
+        ctx->abort_callback_data = abort_callback_data;
+    }
 }
 
 void ggml_backend_cpu_set_use_ref(ggml_backend_t backend_cpu, bool use_ref) {
     GGML_ASSERT(ggml_backend_is_cpu(backend_cpu));
 
     struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
-    ctx->use_ref = use_ref;
+    if (ctx->use_ref != use_ref) {
+        ggml_backend_cpu_synchronize(backend_cpu);
+        ctx->use_ref = use_ref;
+    }
 }
 
 // CPU backend - device
@@ -399,12 +550,77 @@ static void ggml_backend_cpu_device_get_props(ggml_backend_dev_t dev, struct ggm
     props->type        = ggml_backend_cpu_device_get_type(dev);
     ggml_backend_cpu_device_get_memory(dev, &props->memory_free, &props->memory_total);
     props->caps = {
-        /* .async                 = */ false,
+        /* .async                 = */ ggml_backend_cpu_async_enabled(),
         /* .host_buffer           = */ false,
         /* .buffer_from_host_ptr  = */ true,
-        /* .events                = */ false,
+        /* .events                = */ ggml_backend_cpu_async_enabled(),
         /* .mmap_support          = */ true,
     };
+}
+
+// CPU events: a counter of the values reserved by records and the value reached so far
+struct ggml_backend_cpu_event {
+    std::mutex              mutex;
+    std::condition_variable cv;
+    uint64_t                recorded = 0;
+    uint64_t                reached  = 0;
+};
+
+static ggml_backend_event_t ggml_backend_cpu_device_event_new(ggml_backend_dev_t dev) {
+    // only with asynchronous execution, so that the scheduler keeps the synchronous path otherwise
+    if (!ggml_backend_cpu_async_enabled()) {
+        return nullptr;
+    }
+    return new ggml_backend_event {
+        /* .device  = */ dev,
+        /* .context = */ new ggml_backend_cpu_event,
+    };
+}
+
+static void ggml_backend_cpu_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    delete (ggml_backend_cpu_event *) event->context;
+    delete event;
+
+    GGML_UNUSED(dev);
+}
+
+static uint64_t ggml_backend_cpu_device_event_host_record(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    ggml_backend_cpu_event * ev = (ggml_backend_cpu_event *) event->context;
+    std::lock_guard<std::mutex> lock(ev->mutex);
+    return ++ev->recorded;
+
+    GGML_UNUSED(dev);
+}
+
+static void ggml_backend_cpu_device_event_host_signal(ggml_backend_dev_t dev, ggml_backend_event_t event, uint64_t value) {
+    ggml_backend_cpu_event * ev = (ggml_backend_cpu_event *) event->context;
+    {
+        std::lock_guard<std::mutex> lock(ev->mutex);
+        ev->reached = std::max(ev->reached, value);
+    }
+    ev->cv.notify_all();
+
+    GGML_UNUSED(dev);
+}
+
+static uint64_t ggml_backend_cpu_device_event_host_value(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    ggml_backend_cpu_event * ev = (ggml_backend_cpu_event *) event->context;
+    std::lock_guard<std::mutex> lock(ev->mutex);
+    return ev->recorded;
+
+    GGML_UNUSED(dev);
+}
+
+static void ggml_backend_cpu_device_event_host_wait(ggml_backend_dev_t dev, ggml_backend_event_t event, uint64_t value) {
+    ggml_backend_cpu_event * ev = (ggml_backend_cpu_event *) event->context;
+    std::unique_lock<std::mutex> lock(ev->mutex);
+    ev->cv.wait(lock, [&] { return ev->reached >= value; });
+
+    GGML_UNUSED(dev);
+}
+
+static void ggml_backend_cpu_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    ggml_backend_cpu_device_event_host_wait(dev, event, ggml_backend_cpu_device_event_host_value(dev, event));
 }
 
 static ggml_backend_t ggml_backend_cpu_device_init_backend(ggml_backend_dev_t dev, const char * params) {
@@ -511,9 +727,13 @@ static const struct ggml_backend_device_i ggml_backend_cpu_device_i = {
     /* .supports_op          = */ ggml_backend_cpu_device_supports_op,
     /* .supports_buft        = */ ggml_backend_cpu_device_supports_buft,
     /* .offload_op           = */ NULL,
-    /* .event_new            = */ NULL,
-    /* .event_free           = */ NULL,
-    /* .event_synchronize    = */ NULL,
+    /* .event_new            = */ ggml_backend_cpu_device_event_new,
+    /* .event_free           = */ ggml_backend_cpu_device_event_free,
+    /* .event_synchronize    = */ ggml_backend_cpu_device_event_synchronize,
+    /* .event_host_record    = */ ggml_backend_cpu_device_event_host_record,
+    /* .event_host_signal    = */ ggml_backend_cpu_device_event_host_signal,
+    /* .event_host_value     = */ ggml_backend_cpu_device_event_host_value,
+    /* .event_host_wait      = */ ggml_backend_cpu_device_event_host_wait,
 };
 
 // CPU backend - backend (reg)

@@ -1692,6 +1692,10 @@ static const struct ggml_backend_device_i ggml_backend_et_device_i = {
     /* .event_new         = */ NULL,
     /* .event_free        = */ NULL,
     /* .event_synchronize = */ NULL,
+    /* .event_host_record = */ NULL,
+    /* .event_host_signal = */ NULL,
+    /* .event_host_value  = */ NULL,
+    /* .event_host_wait   = */ NULL,
 };
 
 /*
