@@ -13,9 +13,11 @@
 #include <cstdlib>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef GGML_USE_CPU_HBM
@@ -274,6 +276,70 @@ static enum ggml_status ggml_backend_cpu_graph_compute_impl(struct ggml_backend_
     return ggml_graph_compute(cgraph, &cplan);
 }
 
+// a copy of the nodes of a graph and of all tensors they reference (sources, view sources), with the pointers between
+// them remapped; the tensor data is not copied
+struct ggml_backend_cpu_graph_snapshot {
+    std::deque<ggml_tensor>                                   tensors;
+    std::unordered_map<const ggml_tensor *, ggml_tensor *>    map;
+    std::vector<ggml_tensor *>                                nodes;
+    ggml_cgraph                                               graph;
+
+    // the use counts of the nodes, for the fusion checks (ggml_node_get_use_count)
+    std::vector<ggml_bitset_t>                                hash_used;
+    std::vector<ggml_tensor *>                                hash_keys;
+    std::vector<int32_t>                                      use_counts;
+
+    explicit ggml_backend_cpu_graph_snapshot(const ggml_cgraph * cgraph) {
+        const int n = cgraph->n_nodes;
+
+        nodes.resize(n);
+        for (int i = 0; i < n; i++) {
+            nodes[i] = copy(cgraph->nodes[i]);
+        }
+        map.clear();
+
+        graph = {};
+        graph.size    = n;
+        graph.n_nodes = n;
+        graph.nodes   = nodes.data();
+        graph.order   = cgraph->order;
+        graph.uid     = cgraph->uid;
+
+        const size_t hash_size = 2*(size_t) n + 1;
+        hash_used.assign(ggml_bitset_size(hash_size), 0);
+        hash_keys.assign(hash_size, nullptr);
+        use_counts.assign(hash_size, 0);
+        graph.visited_hash_set = { hash_size, hash_used.data(), hash_keys.data() };
+        graph.use_counts       = use_counts.data();
+        if (cgraph->use_counts != nullptr && cgraph->visited_hash_set.size > 0) {
+            for (int i = 0; i < n; i++) {
+                const size_t pos = ggml_hash_insert(&graph.visited_hash_set, nodes[i]);
+                if (pos != GGML_HASHSET_ALREADY_EXISTS) {
+                    use_counts[pos] = ggml_node_get_use_count(cgraph, i);
+                }
+            }
+        }
+    }
+
+    ggml_tensor * copy(const ggml_tensor * t) {
+        if (t == nullptr) {
+            return nullptr;
+        }
+        auto it = map.find(t);
+        if (it != map.end()) {
+            return it->second;
+        }
+        tensors.push_back(*t);
+        ggml_tensor * c = &tensors.back();
+        map[t] = c;
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            c->src[j] = copy(t->src[j]);
+        }
+        c->view_src = copy(t->view_src);
+        return c;
+    }
+};
+
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
@@ -282,9 +348,11 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
                 cpu_ctx->abort_callback, cpu_ctx->abort_callback_data, cpu_ctx->use_ref);
     }
 
-    // the graph must stay valid until the backend is synchronized (as for any asynchronous backend)
+    // the caller may rebuild the graph and its tensors before the queued compute runs (asynchronous GPU backends
+    // encode the graph right away), so compute a snapshot: copies of the nodes and of the tensors they reference
+    auto snapshot = std::make_shared<ggml_backend_cpu_graph_snapshot>(cgraph);
     cpu_ctx->queue->submit([=] {
-        const enum ggml_status status = ggml_backend_cpu_graph_compute_impl(cpu_ctx, cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool,
+        const enum ggml_status status = ggml_backend_cpu_graph_compute_impl(cpu_ctx, &snapshot->graph, cpu_ctx->n_threads, cpu_ctx->threadpool,
                 cpu_ctx->abort_callback, cpu_ctx->abort_callback_data, cpu_ctx->use_ref);
         if (status != GGML_STATUS_SUCCESS && status != GGML_STATUS_ABORTED) {
             GGML_ABORT("%s: asynchronous graph compute failed (status %d)", "ggml_backend_cpu_graph_compute", (int) status);

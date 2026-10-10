@@ -12,6 +12,8 @@
 
 #import <Metal/Metal.h>
 
+#include <unistd.h>
+
 #undef MIN
 #undef MAX
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -408,6 +410,63 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
         //[cmd_buf waitUntilCompleted];
 
         // instead, remember a reference to the command buffer and wait for it later if needed
+        [ctx->cmd_bufs_ext addObject:cmd_buf];
+        ctx->cmd_buf_last = cmd_buf;
+
+        [cmd_buf retain];
+    }
+}
+
+void * ggml_metal_host_cpy_prepare(ggml_metal_t ctx, const void * data, size_t size, const struct ggml_tensor * dst) {
+    @autoreleasepool {
+        if (ggml_metal_get_buffer_id(dst).metal == nil) {
+            return NULL;
+        }
+
+        // wrap the pages that contain the data
+        const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+        const char * base = (const char *) ((uintptr_t) data & ~(uintptr_t) (page - 1));
+        const size_t len  = (((const char *) data + size - base) + page - 1) & ~(page - 1);
+
+        id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
+        id<MTLBuffer> buf = [device newBufferWithBytesNoCopy:(void *) (uintptr_t) base length:len options:MTLResourceStorageModeShared deallocator:nil];
+
+        return buf; // retained, released by ggml_metal_host_cpy_async
+    }
+}
+
+void ggml_metal_host_cpy_async(ggml_metal_t ctx, void * buf_src_raw, const void * data, size_t size, struct ggml_tensor * dst,
+        ggml_metal_event_t ev_wait, uint64_t wait_value, ggml_metal_event_t ev_signal) {
+    @autoreleasepool {
+        id<MTLBuffer> buf_src = (id<MTLBuffer>) buf_src_raw;
+        const size_t offs_src = (const char *) data - (const char *) buf_src.contents;
+
+        struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(dst);
+        GGML_ASSERT(bid_dst.metal != nil);
+
+        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+        id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+
+        ggml_metal_event_encode_wait_value(ev_wait, cmd_buf, wait_value);
+
+        id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
+
+        [encoder copyFromBuffer:buf_src
+                   sourceOffset:offs_src
+                       toBuffer:bid_dst.metal
+              destinationOffset:bid_dst.offs
+                           size:size];
+
+        [encoder endEncoding];
+
+        ggml_metal_event_encode_signal(ev_signal, cmd_buf);
+
+        [cmd_buf commit];
+
+        // keep the wrapper alive until the copy completes (released at synchronize)
+        [ctx->buf_refs addObject:buf_src];
+        [buf_src release];
+
         [ctx->cmd_bufs_ext addObject:cmd_buf];
         ctx->cmd_buf_last = cmd_buf;
 

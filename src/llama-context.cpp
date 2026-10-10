@@ -572,21 +572,24 @@ llama_context::llama_context(
 
         // TODO: move these checks to ggml_backend_sched
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
+        // the layers are split between several GPUs, or between the CPU and the GPU(s)
+        const bool cpu_layers = model.n_gpu_layers() <= model.hparams.n_layer_all;
+
         bool pipeline_parallel =
-            model.n_devices() > 1 &&
-            model.n_gpu_layers() > model.hparams.n_layer_all &&
+            model.n_devices() > (cpu_layers ? 0 : 1) &&
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
             cparams.moe_cache_size == 0; // not supported by the MoE cache
 
         // pipeline parallelism requires support for async compute and events in all devices
+        // (in the CPU backend too when it computes layers, see GGML_CPU_ASYNC)
         if (pipeline_parallel) {
             for (auto & backend : backends) {
                 auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backend.get()));
-                if (dev_type == GGML_BACKEND_DEVICE_TYPE_CPU) {
-                    // ignore CPU backend
-                    // TODO: should we ignore ACCEL types too?
+                if ((dev_type == GGML_BACKEND_DEVICE_TYPE_CPU && !cpu_layers) || dev_type == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                    // ignore the CPU backend when it does not compute layers, and the accelerators (e.g. BLAS) of the CPU:
+                    // the scheduler synchronizes synchronous backends, they only do not overlap with the others
                     continue;
                 }
                 auto * dev = ggml_backend_get_device(backend.get());

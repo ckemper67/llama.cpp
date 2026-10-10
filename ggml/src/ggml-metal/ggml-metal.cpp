@@ -9,8 +9,10 @@
 #include "ggml-metal-ops.h"
 #include "ggml-metal-tuning.h"
 
+#include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #define GGML_METAL_NAME "MTL"
 #define GGML_METAL_MAX_DEVICES 16
@@ -600,7 +602,81 @@ static void ggml_backend_metal_get_tensor_async(ggml_backend_t backend, const gg
     ggml_metal_get_tensor_async(ctx, tensor, data, offset, size);
 }
 
+// copies from the host memory of an asynchronous backend of another device (e.g. the CPU with GGML_CPU_ASYNC=1):
+// the source backend signals ev_in from its own thread once the data is ready, the GPU waits for it, copies and
+// signals ev_out, and the source backend waits for ev_out before it continues, since it may overwrite the data.
+// ev_in is per source backend, so that its values are signaled in order; ev_out is per device, since all Metal
+// backends of a device submit to the same queue. the events live as long as the process.
+struct ggml_backend_metal_host_cpy_events {
+    ggml_backend_event_t ev_out = nullptr;
+    std::vector<std::pair<ggml_backend_t, ggml_backend_event_t>> ev_in;
+};
+
+static void ggml_backend_metal_host_cpy_get_events(ggml_backend_dev_t dev, ggml_backend_t backend_src, ggml_backend_event_t & ev_in, ggml_backend_event_t & ev_out) {
+    static std::mutex mutex;
+    static std::map<ggml_backend_dev_t, ggml_backend_metal_host_cpy_events> events;
+
+    std::lock_guard<std::mutex> lock(mutex);
+
+    auto & ev = events[dev];
+    if (ev.ev_out == nullptr) {
+        ev.ev_out = ggml_backend_event_new(dev);
+    }
+    ev_out = ev.ev_out;
+
+    for (auto & [backend, e] : ev.ev_in) {
+        if (backend == backend_src) {
+            ev_in = e;
+            return;
+        }
+    }
+    ev_in = ggml_backend_event_new(dev);
+    ev.ev_in.emplace_back(backend_src, ev_in);
+}
+
+static bool ggml_backend_metal_cpy_tensor_from_host_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+    if (src->buffer == nullptr || !ggml_backend_buffer_is_host(src->buffer) ||
+        ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+        !ggml_backend_buffer_is_metal(dst->buffer)) {
+        return false;
+    }
+
+    // the source backend must run asynchronously and be able to record and wait on events of this device
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(ggml_backend_get_device(backend_src), &props);
+    if (!props.caps.async || !props.caps.events || backend_src->iface.event_record == NULL || backend_src->iface.event_wait == NULL) {
+        return false;
+    }
+
+    ggml_metal_t ctx_dst = (ggml_metal_t)backend_dst->context;
+    ggml_backend_dev_t dev = backend_dst->device;
+
+    const size_t size = ggml_nbytes(src);
+
+    void * buf_src = ggml_metal_host_cpy_prepare(ctx_dst, src->data, size, dst);
+    if (buf_src == NULL) {
+        return false;
+    }
+
+    ggml_backend_event_t ev_in  = nullptr;
+    ggml_backend_event_t ev_out = nullptr;
+    ggml_backend_metal_host_cpy_get_events(dev, backend_src, ev_in, ev_out);
+
+    ggml_backend_event_record(ev_in, backend_src);
+    const uint64_t value = ggml_metal_device_event_host_value((ggml_metal_device_t)dev->context, (ggml_metal_event_t)ev_in->context);
+
+    ggml_metal_host_cpy_async(ctx_dst, buf_src, src->data, size, dst, (ggml_metal_event_t)ev_in->context, value, (ggml_metal_event_t)ev_out->context);
+
+    ggml_backend_event_wait(backend_src, ev_out);
+
+    return true;
+}
+
 static bool ggml_backend_metal_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+    if (ggml_backend_is_metal(backend_dst) && !ggml_backend_is_metal(backend_src)) {
+        return ggml_backend_metal_cpy_tensor_from_host_async(backend_src, backend_dst, src, dst);
+    }
+
     if (!ggml_backend_is_metal(backend_src) || !ggml_backend_is_metal(backend_dst)) {
         return false;
     }

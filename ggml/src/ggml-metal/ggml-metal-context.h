@@ -23,6 +23,13 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
 void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);
 bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst);
 
+// copy from the host memory of another backend, read when the GPU gets to the copy:
+//   ggml_metal_host_cpy_prepare: wrap the pages of data into a Metal buffer (no copy), NULL if not possible or if dst is not a Metal tensor
+//   ggml_metal_host_cpy_async:   wait for ev_wait to reach wait_value, copy, then signal ev_signal (takes ownership of the wrapped buffer)
+void * ggml_metal_host_cpy_prepare(ggml_metal_t ctx, const void * data, size_t size, const struct ggml_tensor * dst);
+void   ggml_metal_host_cpy_async  (ggml_metal_t ctx, void * buf_src, const void * data, size_t size, struct ggml_tensor * dst,
+        ggml_metal_event_t ev_wait, uint64_t wait_value, ggml_metal_event_t ev_signal);
+
 enum ggml_status ggml_metal_graph_compute (ggml_metal_t ctx, struct ggml_cgraph * gf);
 void             ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf);
 
