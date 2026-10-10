@@ -5,7 +5,9 @@
 #include "ggml-cpu-impl.h"
 #include "ggml-impl.h"
 #include "traits.h"
+#include "vec.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +21,16 @@
 // matmul engines for f16 weights, picked per CPU: the first available entry of ggml_cpu_f16_gemm_impls is used
 // (or the one named by GGML_CPU_F16_GEMM). each computes dst[N x M] (f32, row stride ldd floats) =
 // x[N x K] (f16, packed) * w[M x K]^T (f16, packed), multithreaded by itself.
+// below this many src1 rows, use ggml's f16 dot products instead of the gemm engine (GGML_CPU_F16_GEMM_MIN_N)
+static int64_t ggml_cpu_f16_gemm_min_n(void) {
+    static const int64_t n = [] {
+        const char * env = getenv("GGML_CPU_F16_GEMM_MIN_N");
+        // M1 Ultra, 5376 x 21504, 16 threads: N = 1: 1.3 ms vs 4.5 ms (BNNS), N = 8: 2.7 vs 5.0, N = 16: 6.1 vs 5.0
+        return env ? (int64_t) atoll(env) : (int64_t) 16;
+    }();
+    return n;
+}
+
 struct ggml_cpu_f16_gemm_impl {
     const char * name;
     bool (*available)(void);
@@ -130,6 +142,21 @@ class tensor_traits : public ggml::cpu::tensor_traits {
         }
 
         ggml_barrier(params->threadpool);
+
+        if (N < ggml_cpu_f16_gemm_min_n()) {
+            // few rows (decode): memory bound, and the gemm engines are slow here; split the weight rows over the threads
+            const int64_t dm  = (M + nth - 1)/nth;
+            const int64_t m0  = ith*dm;
+            const int64_t m1  = std::min(M, m0 + dm);
+            const size_t  ldd = op->nb[1]/sizeof(float);
+            for (int64_t m = m0; m < m1; m++) {
+                ggml_fp16_t * w = (ggml_fp16_t *) src0->data + m*K;
+                for (int64_t n = 0; n < N; n++) {
+                    ggml_vec_dot_f16((int) K, (float *) op->data + n*ldd + m, 0, w, 0, x + n*K, 0, 1);
+                }
+            }
+            return true;
+        }
 
         if (ith == 0) {
             const bool ok = ggml_cpu_f16_gemm_get_impl()->mul_mat(x, (const ggml_fp16_t *) src0->data, (float *) op->data, N, M, K, op->nb[1]/sizeof(float));
