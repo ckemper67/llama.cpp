@@ -10,7 +10,7 @@
 #include "ngram-mod.h"
 #include "sampling.h"
 
-#include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
+#include "../src/llama-context.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1594,6 +1594,8 @@ public:
             return;
         }
 
+        const auto * outputs = llama_get_outputs(ctx_dft);
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -1612,7 +1614,7 @@ public:
 
             if (sampled[seq_id]) {
                 // the tokens the graph drew, and the distribution q each one was drawn from
-                const float * draws = llama_get_embeddings_nextn(ctx_dft);
+                const float * draws = outputs->embeddings_nextn;
                 GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
                 for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                     const float * row = draws + (size_t) (beg + i) * n_embd_dec;
@@ -1634,7 +1636,7 @@ public:
             }
 
             // DSpark: read from the first draft slot, truncate below the confidence threshold
-            const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+            const float * conf = params.p_min > 0.0f ? outputs->embeddings_nextn : nullptr;
             for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                 const int32_t idx = beg + i;
 
@@ -1642,7 +1644,7 @@ public:
                     break;
                 }
 
-                common_sampler_sample(smpl, ctx_dft, idx, true);
+                common_sampler_sample_from_outputs(smpl, outputs, idx, true);
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
@@ -1739,6 +1741,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return;
         }
 
+        const auto * outputs = llama_get_outputs(ctx_dft);
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -1750,7 +1754,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             auto & result = *dp.result;
 
-            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+            const float * lattice = outputs->embeddings_nextn;
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
@@ -1920,6 +1924,8 @@ public:
             return;
         }
 
+        const auto * outputs = llama_get_outputs(ctx_dft);
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -1930,7 +1936,7 @@ public:
 
             auto & result = *dp.result;
 
-            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+            const float * lattice = outputs->embeddings_nextn;
             GGML_ASSERT(lattice && "LiliCorr scorer produced no lattice");
 
             int32_t predecessor = 0;
