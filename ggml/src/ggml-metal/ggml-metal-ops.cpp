@@ -2389,6 +2389,19 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
 
     nth = std::min<int>(nth, nk0);
 
+    // N_VEC_CPY: each thread moves a whole vector instead of one element. The kernel evaluates the
+    // same three conditions, so the grid and the per-thread element count can never disagree.
+    const bool cpy_vec = N_VEC_CPY > 1
+        && ne00 % N_VEC_CPY == 0
+        && nb00 == (uint64_t) ggml_type_size(op->src[0]->type)
+        && nb0  == (uint64_t) ggml_type_size(op->type)
+        && nth  % N_VEC_CPY == 0;
+    if (cpy_vec) {
+        nth /= N_VEC_CPY;
+    }
+    // thread x-slots needed to cover one row, in vector units when the fast path is taken
+    const int64_t nk0_disp = cpy_vec ? nk0/N_VEC_CPY : nk0;
+
     ggml_metal_kargs_cpy args = {
         /*.nk0  =*/ nk0,
         /*.ne00 =*/ ne00,
@@ -2409,7 +2422,7 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
         /*.nb3  =*/ nb3,
     };
 
-    const int nw0 = nrptg == 1 ? (nk0 + nth - 1)/nth : 1;
+    const int nw0 = nrptg == 1 ? (nk0_disp + nth - 1)/nth : 1;
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);

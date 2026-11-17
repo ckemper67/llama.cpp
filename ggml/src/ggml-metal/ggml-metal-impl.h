@@ -48,6 +48,12 @@
 #define N_R0_MXFP4 2
 #define N_SG_MXFP4 2
 
+// kernel_cpy: elements copied per thread. 1 = one scalar element (the old behaviour, 4-byte
+// accesses); 4 = one 16-byte vector, which is what makes a same-type contiguous copy behave like
+// memcpy instead of issuing one float load/store per thread. The host and the kernel evaluate the
+// same condition (contiguous rows, ne00 divisible by N_VEC_CPY), so they always agree.
+#define N_VEC_CPY 4
+
 // kernel_mul_mm_sb: small-batch mat-mat, 8 src0 rows per simdgroup, k step N_MM_SB_NK
 #define N_MM_SB_NSG 4
 #define N_MM_SB_NK  64
