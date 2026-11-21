@@ -4277,6 +4277,124 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             need_sync = true;
         }
 
+        // one query token, 8+ query heads per K/V head, head size 512, K == V, sparse key list (DeepSeek-V4
+        // decode, CSA layers): kernel_flash_attn_ext_mqa_f16_dk512 shares each key block across 8 heads
+        // (GGML_METAL_FA_MQA=0 disables)
+        const bool use_mqa =
+            ne01 == 1 && ne00 == 512 && ne20 == 512 &&
+            op->src[1]->type == GGML_TYPE_F16 &&
+            op->src[1]->data == op->src[2]->data && nb11 == nb21 && nb10 == sizeof(ggml_fp16_t) &&
+            ne02 % 8 == 0 && (ne02/ne12) % 8 == 0 &&
+            has_mask && ne32 == 1 && !has_rows && !has_bias && !has_scap &&
+            use_sparse && // dense masked views: the vec kernel's block skipping is as fast (measured in-graph)
+            !(getenv("GGML_METAL_FA_MQA") && atoi(getenv("GGML_METAL_FA_MQA")) == 0);
+
+        if (use_mqa) {
+            if (need_sync) {
+                ggml_metal_op_concurrency_reset(ctx);
+            }
+
+            // sparse: the gathered keys and their mask follow the partial results in the temp buffer
+            const int nkeys = use_sparse ? n_kv_max_padded : (int) ne11_attn;
+            const int nblk  = nkeys/16;
+
+            // key splits: about bpw blocks of 16 keys each (GGML_METAL_FA_MQA_BPW, default 4), at most 16
+            const int bpw = getenv("GGML_METAL_FA_MQA_BPW") ? std::max(1, atoi(getenv("GGML_METAL_FA_MQA_BPW"))) : 4;
+            const int nwg = std::min(16, std::max(1, (nblk + bpw - 1)/bpw));
+
+            const int32_t nrows = ne1*ne2*ne3;
+
+            ggml_metal_kargs_flash_attn_ext_mqa args = {
+                /*.ne02            =*/ ne02,
+                /*.ne03            =*/ ne03,
+                /*.nb02            =*/ nb02,
+                /*.nb03            =*/ nb03,
+                /*.ne11            =*/ nkeys,
+                /*.ne_12_2         =*/ ne12,
+                /*.ne_12_3         =*/ ne13,
+                /*.nb11            =*/ nb11_attn,
+                /*.nb12            =*/ nb12_attn,
+                /*.nb13            =*/ nb13_attn,
+                /*.ne31            =*/ ne31,
+                /*.ne32            =*/ ne32,
+                /*.ne33            =*/ ne33,
+                /*.nb33            =*/ nb33,
+                /*.nrows           =*/ nrows,
+                /*.nwg             =*/ nwg,
+                /*.scale           =*/ scale,
+                /*.n_kv_max_padded =*/ n_kv_max_padded,
+                /*.has_sinks       =*/ has_sinks,
+            };
+
+            const size_t size_part = (size_t) 16*nrows*(ne20 + 2)*sizeof(float);
+
+            ggml_metal_buffer_id bid_gk = bid_tmp;
+            bid_gk.offs += size_part;
+            ggml_metal_buffer_id bid_gm = bid_gk;
+            bid_gm.offs += (size_t) nkeys*ne00*sizeof(ggml_fp16_t);
+
+            ggml_metal_buffer_id bid_k_attn = bid_k;
+            ggml_metal_buffer_id bid_m_attn = bid_src3;
+
+            if (use_sparse) {
+                GGML_ASSERT(ne12 == 1 && ne13 == 1 && ne31 == 1 && ne33 == 1);
+                GGML_ASSERT(size_part + (size_t) nkeys*(ne00 + 1)*sizeof(ggml_fp16_t) <= ggml_metal_op_flash_attn_ext_extra_tmp(op));
+
+                auto pipeline_g = ggml_metal_library_get_pipeline_flash_attn_ext_mqa_named(lib, "kernel_flash_attn_ext_mqa_gather");
+
+                ggml_metal_encoder_set_pipeline(enc, pipeline_g);
+                ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_k,    1);
+                ggml_metal_encoder_set_buffer  (enc, bid_src3, 2);
+                ggml_metal_encoder_set_buffer  (enc, bid_idx,  3);
+                ggml_metal_encoder_set_buffer  (enc, bid_gk,   4);
+                ggml_metal_encoder_set_buffer  (enc, bid_gm,   5);
+
+                ggml_metal_encoder_dispatch_threadgroups(enc, nkeys, 1, 1, ne00/4, 1, 1);
+
+                ggml_metal_op_concurrency_reset(ctx);
+
+                bid_k_attn = bid_gk;
+                bid_m_attn = bid_gm;
+
+                args.nb11 = ne00*sizeof(ggml_fp16_t);
+                args.nb12 = args.nb11*nkeys;
+                args.nb13 = args.nb12;
+                args.nb33 = 0;
+            }
+
+            auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_mqa_named(lib, "kernel_flash_attn_ext_mqa_f16_dk512");
+
+            // partial scores [4][16][8] (floats), probabilities [8][16] (halfs), rescale [8][8] (floats),
+            // transposed queries [512][8] (halfs, setup only)
+            const size_t smem = GGML_PAD(4*16*8*4 + 8*16*2 + 8*8*4 + 512*8*2, 16);
+            GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src0,   1);
+            ggml_metal_encoder_set_buffer  (enc, bid_k_attn, 2);
+            ggml_metal_encoder_set_buffer  (enc, bid_m_attn, 3);
+            ggml_metal_encoder_set_buffer  (enc, bid_src4,   4);
+            ggml_metal_encoder_set_buffer  (enc, bid_tmp,    5);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, nwg, ne02/8, ne03, 32, 4, 1);
+
+            ggml_metal_op_concurrency_reset(ctx);
+
+            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_mqa_named(lib, "kernel_flash_attn_ext_mqa_reduce");
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline0);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_dst, 2);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, 128, 1, 1);
+
+            return 1;
+        }
+
         if (has_kvpad) {
             assert(ggml_metal_op_flash_attn_ext_extra_pad(op) != 0);
 
