@@ -1,0 +1,165 @@
+# DeepSeek V4 Flash (ds4f-q2.gguf) on llama.cpp Metal, M1 Ultra -- beat ds4
+
+Goal: llama.cpp decode faster than ds4 on the same file (ds4: 26.4 t/s at depth 2048-4096,
+prefill ~255 t/s). Clone: ~/work/llama-dsv4, branch dsv4-fast at 49603fd83 (uncommitted work).
+
+## Baseline (2026-11-20, interleaved 3 rounds)
+- ds4: tg 26.4 t/s (depth 2048-4096), pp 241-262 t/s.
+- llama.cpp: tg 23.9 t/s @ d4096, pp2048 257 t/s (ub 512; ub 2048 is 2.5% slower).
+- Bandwidth floor: 9.57 GB/token -> 13.4 ms at 714 GB/s (75 t/s). Both engines ~3x off.
+
+## Tools added (env-gated, diagnostic)
+- GGML_METAL_GPU_TIME=1: per graph, GPU span / cb busy sum / host interval (needs llama-bench -v).
+- GGML_METAL_N_CB=n: encoder threads (n_cb=1 is best; encoding is not the bottleneck).
+- GGML_METAL_OP_PROFILE=1: one encoder per op group with GPU timestamps, table at exit per
+  (graph size, tokens). ~5 us encoder overhead per op: rank with it, do not sum it.
+  GGML_METAL_OP_SEQ=<file>: ordered op groups of the 3rd decode graph, with times.
+- GGML_METAL_FA_DEBUG=1: each distinct FLASH_ATTN_EXT configuration once.
+- GGML_METAL_DISPATCH_COUNT=1 (from the qwen38 hooks patch).
+- test-backend-ops: DSV4 decode shapes in perf (MUL_MAT_ID iq2_xxs/q2_K, q8_0, FA MQA) and eval
+  (FA 512/64-head MQA dense + sparse). TEMP knobs: TEST_FA_Q_RANGE, TEST_FA_SPARSE_COUNT, TEST_PRINT_ERR.
+- Scratchpad scripts: ab_gpu.sh (median cb busy per decode step, interleaved), sweep_iq2.sh.
+
+## Decode step at d4096 (37.8-38.7 ms GPU busy, 4374 dispatches, 8242 graph nodes)
+Per op (profiled, us/call x per step): FA 111 x43; attn_q_b q8_0 84 x43; gate/up iq2_xxs 69+68 x43;
+attn_out 64 x43; attn_wo_a 61 x43; down q2_K 60 x43; ~3900 small dispatches ~2-2.6 us each real.
+CSA layer = 128 dispatches, of which ~56 are KV-compressor state ops; HCA ~77.
+
+## Levers
+| lever | status | effect |
+|---|---|---|
+| FA MQA kernel (kernel_flash_attn_ext_mqa_f16_dk512, sparse CSA layers only) | done, GGML_METAL_FA_MQA=0 disables | busy 38.65 -> 37.65 ms (3 rounds); KLD 0.0084 = benign-change floor (fusion-off gives 0.0097) |
+| HC gate fusion MUL+ADD+SIGMOID+SCALE (GGML_METAL_FUSION_HC_GATE) | done, byte-identical greedy | -519 dispatches, busy 37.66 -> 36.63 ms |
+| IQ2_XXS mat-vec | 3 variants slower/neutral (vector form, prefetch, nr0/nsg sweep); default 4/2 best | -- |
+| FA fold heads into rows (non-vec kernel) | slower (8 TGs only) | -- |
+| n_cb encoder threads | n_cb=1 best | -- |
+| KV compressor fusion: new op GGML_OP_DSV4_COMP_POOL (CPU ref + Metal), graph via cparams.fused_dsv4_comp_pool (probe; LLAMA_DSV4_COMP_POOL=0 disables) | done | -978 dispatches; busy 36.65 -> 33.06 ms; prefill KLD 0.0092, decode KLD 0.0080 (floor); first kernel version (1 TG per block, 3 passes) gave 0 gain, fixed with 1 simdgroup per 32 columns + online softmax |
+| fused gate+up+swiglu_clamp (ds4 pair_swiglu design) | later | est. ~1.2 ms |
+
+## Correctness notes
+- Decode-path KL: llama-perplexity -b 1 -ub 1 -c 2048 --chunks 1 (batched perplexity would not
+  run the decode kernels). One chunk: PPL ratio noise ~1.5%; KLD floor of benign float changes ~0.009.
+- Greedy 128 tokens after a 4.7k-token prompt (promessi_sposi head -c 15000), llama-completion --temp 0.
+
+## Result (2026-11-20, interleaved 3 rounds, uninstrumented)
+| | decode d4096 | decode d16384 | prefill 2048 |
+|---|---|---|---|
+| ds4 | 26.38 t/s | 26.0 t/s | 241 (first 2048) / 261 (2048-4096) |
+| llama.cpp baseline | 23.54 t/s | | 257 |
+| llama.cpp now | 28.53 t/s (+8.2% vs ds4) | 27.9 t/s (+7.3%) | 259 |
+Dispatches per decode step: 4374 -> 2877. GPU busy: 38.65 -> 33.06 ms.
+
+## Not yet done
+- Mirage: not used yet for these fusions (they came from the dispatch profile, hand-written).
+- fused gate+up+swiglu_clamp for the routed experts; IQ2_XXS kernel itself.
+- remaining small-op chains (see GGML_METAL_OP_SEQ dump).
+
+## Mirage pass 1: HC mixes (rms_norm(flat[16384]) @ hc_fn[16384x24], 86x per decode step)
+Search + profiles in ~/work/dsv4-kern/mirage_hc (data, not in git); the scripts (search_hc.py, prof.py,
+costdata.py, fitcost.py, ...) are in mirage-wt metal/tools/search_cost.
+- K=1024 tile: 41 verified muGraphs in 20 s; best is one kernel computing (x@W)/rms(x), grid 3
+  (N split 3x8): 6.1 us.
+- K=16384 (real): 4 muGraphs in 59 s; best 21.1 us, same structure, 3 threadgroups. The search
+  space has no split over K (it would need a cross-threadgroup reduction of sum x^2 and the dot
+  partials), so the generated kernel cannot stream the 786 KB weight from more than 3 cores.
+  llama.cpp today: RMS_NORM + MUL_MAT f16, two dispatches, ~13 us real.
+- Takeaway: Mirage finds the right algebra (norm folded into the matmul), not the right
+  parallelization at this shape. Options: hand kernel with split-K + last-threadgroup epilogue
+  (also folding hc_comb, the two gates and HC_PRE: 6 -> 2 dispatches per hc block, ~0.7 ms), or
+  add split-K to Mirage's Metal search space.
+
+## Mirage pass 2: split-K in the Metal search (option 3) (mirage-wt 41002f0f)
+Changes (branch metal-compiler-probe, ~/work/mirage-metal-assessment/mirage-wt):
+- search config "splitk" (search(..., default_config="splitk")): enables KN_REDUCTION_0/1 at
+  kernel level, and lets a 2-input graph feed a threadblock graph as [a, b, a] / [a, b, b]
+  (one copy split over the grid, one read whole).
+- codegen.py: kernel-level reductions (one thread per output, strided) and identity reductions
+  over a size-1 dim aliased away (the search also uses those to get a second copy of a tensor).
+Result for rms_norm(x[16384]) @ W[16384x24]: 137 verified muGraphs in 669 s. Best: one fused
+kernel on 64 threadgroups (x whole for the exact RMS via the rms accumulator, x and W split along K
+for the dot, out = dot/rms written as [64, 24] partials) + a reduction kernel: 14.1 us (DRAM-rotated
+mgrun timing), vs 21.1 us without split-K. llama.cpp RMS_NORM + MUL_MAT f16 at this shape:
+7.8 + 7.6 us (test-backend-ops, warm weights). Fastest graphs use the duplicate-input candidates;
+the identity-reduction route reaches the same time.
+Next: codegen folds a reduction that only consumes a customized op's partials into that kernel
+(last-threadgroup epilogue, 1 dispatch); then port the generated kernel as the llama.cpp
+RMS_NORM + MUL_MAT(hc_mixes) fusion and measure in-graph.
+
+## Mirage pass 3: folded reduction + codegen vectorization (mirage-wt 41002f0f, 05cc6869)
+- folded split-K reduction (last-threadgroup epilogue, coherent partials + device fences): one
+  launch; vectorized + unrolled accumulators. rms_norm(x) @ W, half operands: 11.0 us one kernel
+  (was 14.1 two kernels, 21.1 without split-K).
+- With llama.cpp's operands (x f32, W f16, f32 out; muGraph retyped, ~/work/dsv4-kern/mirage_hc/f32):
+  17.5 us, error 5e-7. llama.cpp RMS_NORM + MUL_MAT f16: 7.8 + 7.6 us in test-backend-ops (~3.5 us
+  harness floor each) -> ~8.4 us GPU. Not a win: every one of the 64 threadgroups recomputes the
+  RMS over the whole x (redundant 64 x 64 KB reads), because the search cannot express a global
+  mean across threadblocks (no constant 1/K at kernel level): the split-K form with partial sums
+  of squares needs a kernel-level mean (or scale-by-constant) op in the search space.
+- Not ported to llama.cpp.
+
+## Mirage pass 4: kernel-level mean (mirage-wt dc892faf)
+Changes:
+- New ops KN_MEAN_0/1/2 (KNReductionOp with mean=true; fingerprint = sum then modular-inverse
+  divide by the factor, CPU port only; JSON load; Python g.mean(x, dim)).
+- Abstract expr: mean -> sum (constants dropped, as for TB_FORLOOP_ACCUM_RED_LD_MEAN); egg rule
+  rms(n, a) <-> sqrt(sum n (square a)), and the size regex also reads rms sizes. Unit test on the
+  K=16384 target: every split form (sum 64 (sum 256 (square v_0))), its sqrt, the final div found;
+  e-graph 5.8k nodes, 0.3 s.
+- "splitk" config adds KN_MEAN_0/1 and the TB mean accumulator, max kernel ops 5 -> 7
+  (2 inputs + customized + sum + mean + sqrt + div).
+- Metal codegen: kn_mean_*; the split-K fold generalized to a tail: all small kernel-level ops
+  after the customized kernel (sum, mean, elementwise) run in the last threadgroup, one launch.
+Hand-built muGraph (hand_mean.py; TB: dot partials P[G,24] + mean-of-squares partials S[G,1];
+then sum_0(P) / sqrt(mean_0(S))), llama.cpp operands, mgrun (DRAM-rotated, back-to-back
+dispatches; harness floor for a trivial 1-dispatch graph = 3.87 us):
+  grid 32 frange 16 (1024 thr): 12.65 us (~8.8 over floor), 1 launch
+  grid 64 frange 4: 14.5; old split-K graph without mean (117): 14.6 (~10.7 over floor)
+  llama.cpp RMS_NORM + MUL_MAT f16: 7.8 + 7.6 us test-backend-ops (~3.5 floor each) -> ~8.4 work, 2 launches
+Correction to pass 3: "17.5 vs 8.4" compared Mirage with its harness floor against llama.cpp
+without; like for like the old graph was ~10.7-13.6 vs 8.4.
+Search: K=1024 splitk with 7 kernel ops runs > 15 min (was 20 s with 5 ops, mlp config).
+
+## Mirage pass 5: mean-aware pruning, streamed results, cost-ordered search (mirage-wt b1577462,
+1bed6d13, 5625a050)
+- search.cc: every verified muGraph is appended to <checkpoint>.partial.jsonl as found (a killed
+  search keeps its results); mirage_hc/split_partial.py turns it into mugraph_<i>.json for prof.py.
+- Pruning: a mean was abstracted as a sum, so every sum position also admitted a mean and every
+  sum/mean mix passed the egg subexpression check (only the fingerprint rejected them). Now the
+  abstract expr has a separate mean node (egg "mean"): rms(n, a) = sqrt(mean_n(a^2)), mean factor
+  rules (mean of equal-sized means), mean-add/mul/div analogs; no sum <-> mean rule. Egg unit test:
+  all split mean forms accepted, 6 mismatched sum/mean forms rejected; mlp K=1024 still 41 graphs.
+- K=1024 splitk (7 kernel ops): old pruning 0 graphs at 60 s, 769 at 96 min, 1474 at 4 h (killed,
+  not saved); new pruning 76 at 60 s, 1488 at ~4 min, 50 with TB mean + kernel mean (the split
+  normalization, found by the search itself). At K=1024 all are near the harness floor (best 4.17
+  us vs 3.87 floor, the redundant-RMS form), so K=1024 cannot rank them; K=16384 run started.
+- Cost-ordered search (MIRAGE_SEARCH_COST=1): iterative deepening on a runtime lower bound (DRAM
+  bytes / 400 GB/s + launches * 2 us; customized inputs counted once per threadblock not split
+  along them; small ops after the customized op fold, no launch). Budget 1.25x the cheapest
+  conceivable graph, x1.5 per round; graphs stream cheapest first. mlp K=1024: 39/41 graphs in
+  12.6 s, all 41 in 23.6 s (plain search 60 s). K=16384 splitk: round 0 (5.06 us budget) found 85
+  graphs in 44 s, 12 with the split normalization (customized -> mean_0 + reduction_0 -> sqrt ->
+  div); the uncosted search found none in 15+ min. Best found (mugraph_90, grid 64, frange 1):
+  14.49 us vs hand-built 14.45 and old 117 13.38 in the same quiet run (llama.cpp operands).
+- Timing noise: a fresh mgrun process timed partly at a ramping GPU clock; the same graph measured
+  11.5-18 us at 200 iters. mgrun now runs >= 100 ms of work before timing: 10.44 +- 0.05 us.
+  Every fine-grained number above (12.65, 14.5, 14.6, the 3.87 us floor, 14.49) is from before
+  this and is noise-level; re-measured, several structures (redundant-RMS, split normalization,
+  old 117) tie at ~10.4 us with llama.cpp operands. llama.cpp RMS_NORM + MUL_MAT is ~8.4 us of
+  work, so the generated kernel still does not beat it; a port would be worth ~0.5% of decode.
+- Codegen: the tail fold now also starts at an elementwise op reading the customized outputs;
+  a folded reduction/mean over >= 32 elements uses one simdgroup per output (simd_sum) instead of
+  one thread per output (a threadgroup-wide cooperative version regressed the common 24 x 64 tail).
+  Graphs that fall back to the v0 codegen (tb_forloop_accum_nored_op, a TB matmul with an
+  elementwise op on the weight tile) run as slow 256-thread code: a codegen gap, not a search one.
+- No kn_matmul in the Metal search (the codegen has none; the model rated them cheapest).
+- Fitted cost model (search.h CostParams defaults; MIRAGE_SEARCH_COST_FIT=<json> overrides):
+  per customized kernel max(dram / bw, waves * (tbfix + macs * mm)) + (launches - 1) * L + tail
+  terms (simdgroup tail reductions outs * cout + elems * celem, other tail ops elems * tail);
+  replicated threadblock reads cost threadblock time, not DRAM. Fit on 352 (K=16384) + 138
+  (K=1024) profiled v1 graphs, absolute log loss: spearman 0.973 / 0.813, the measured best is in
+  the predicted top 5 at both shapes; fit on K=1024 only, K=16384 held out: 0.953. Budget checks
+  also run when the threadblock inputs are made and when a customized op is complete.
+- K=16384 splitk with the fitted model (k16384_cost3): round 0 (budget 9.57 us) found nothing in
+  288 s - the best graphs are predicted at ~9.95-10.6 us, just over 1.25x the floor estimate; round 1
+  (14.36) streams them first (cheapest estimate 9.95 us, 18 graphs). 479 graphs after 87 min, round
+  5. Next: start the budget higher (1.5x) to skip the empty round; profile the streamed order.
