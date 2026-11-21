@@ -2374,6 +2374,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     cb(selected_experts, "ffn_moe_topk", il);
 
+    // measurement hook (mirage-metal-assessment, decode gather study): replace the router's own
+    // selection with a synthetic pattern, to separate the cost of the gathered read from the cost
+    // of the matvec itself. contig = experts 0..n_used-1, one contiguous ~9 MB region per layer;
+    // spread = n_used experts evenly spaced over the whole expert range. Weights are unchanged and
+    // every expert id stays in range, so the shapes and the byte count per token are identical.
+    if (const char * moe_ids_mode = getenv("LLAMA_MOE_IDS_MODE")) {
+        ggml_tensor * ids = ggml_arange(ctx0, 0.0f, (float) n_expert_used, 1.0f); // [n_expert_used]
+        if (strcmp(moe_ids_mode, "spread") == 0) {
+            ids = ggml_scale(ctx0, ids, (float) n_expert / (float) n_expert_used);
+        }
+        ids = ggml_cast(ctx0, ggml_repeat_4d(ctx0, ids, n_expert_used, n_tokens, 1, 1), GGML_TYPE_I32);
+        cb(ids, "ffn_moe_topk", il);
+        selected_experts = ids;
+    }
+
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
         // TODO: Use scalar div instead when/if implemented
         ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
@@ -2386,6 +2401,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
     cb(weights, "ffn_moe_weights", il);
 
+
+    // measurement hook (mirage-metal-assessment): pad the graph with N trivial f32 nodes per MoE
+    // layer, so the per-dispatch cost can be measured at scale. scale by exactly 1.0 is a no-op
+    // numerically, so output must stay bit-identical.
+    if (const char * extra = getenv("LLAMA_EXTRA_NODES")) {
+        const int n_extra = atoi(extra);
+        ggml_tensor * t = weights;
+        for (int i = 0; i < n_extra; i++) {
+            t = ggml_scale(ctx0, t, 1.0f);
+        }
+        weights = t;
+    }
 
     if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
