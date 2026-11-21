@@ -471,6 +471,16 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+// measurement (mirage-metal-assessment): how many kernel dispatches a graph actually costs,
+// versus how many nodes it contains. fusion collapses several nodes into one dispatch.
+static int64_t g_mm_dispatch_count = 0;
+static int64_t g_mm_node_count     = 0;
+
+static inline void ggml_metal_dispatch_stats_add(int n_nodes) {
+    g_mm_dispatch_count += 1;
+    g_mm_node_count     += n_nodes;
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
@@ -480,6 +490,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     if (gf->n_nodes == 0) {
         return GGML_STATUS_SUCCESS;
     }
+
+    g_mm_dispatch_count = 0;
+    g_mm_node_count     = 0;
 
     // number of nodes encoded by the main thread (empirically determined)
     const int n_main = MAX(64, 0.1*gf->n_nodes);
@@ -771,6 +784,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             ctx->capture_compute == 0,
             ctx->debug_graph);
 
+        int n_dispatch_local = 0;
         for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
             const int res = ggml_metal_op_encode(ctx_op, idx);
             if (res == 0) {
@@ -778,6 +792,8 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             }
 
             idx += res - 1;
+            // measurement (mirage-metal-assessment): count real dispatches against raw graph nodes
+            n_dispatch_local += 1;
         }
 
         ggml_metal_op_free(ctx_op);
@@ -785,7 +801,15 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
         if (cb_idx < 2 || ctx->abort_callback == NULL) {
             [cmd_buf commit];
         }
+
+        if (getenv("GGML_METAL_DISPATCH_COUNT")) {
+            // n_enc = compute encoders issued = real dispatches; raw = graph nodes in this split
+            GGML_LOG_INFO("%s: chunk %zu -> %d dispatches, %d raw graph nodes (x%.2f)\n", __func__, iter,
+                    n_dispatch_local, (int) (idx_end - idx_start),
+                    (double) (idx_end - idx_start) / (double) MAX(n_dispatch_local, 1));
+        }
     });
+
 }
 
 void ggml_metal_set_abort_callback(ggml_metal_t ctx, ggml_abort_callback abort_callback, void * user_data) {

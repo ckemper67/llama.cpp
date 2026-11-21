@@ -234,6 +234,10 @@ static bool ggml_metal_fusion_check_gdn_cache(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
+    // measurement (mirage-metal-assessment): isolate the cost of the GDN state write-through
+    if (getenv("GGML_METAL_NO_GDN_FUSE")) {
+        return false;
+    }
     GGML_UNUSED(fusion);
     GGML_UNUSED(gf);
     GGML_UNUSED(node_idxs);
