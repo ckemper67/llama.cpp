@@ -1,3 +1,4 @@
+#include <mach/mach_time.h>
 #import "ggml-metal-context.h"
 
 #import "ggml-impl.h"
@@ -471,6 +472,187 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+// measurement (mirage-metal-assessment): how many kernel dispatches a graph actually costs,
+// versus how many nodes it contains. fusion collapses several nodes into one dispatch.
+static int64_t g_mm_dispatch_count = 0;
+static int64_t g_mm_node_count     = 0;
+
+static inline void ggml_metal_dispatch_stats_add(int n_nodes) {
+    g_mm_dispatch_count += 1;
+    g_mm_node_count     += n_nodes;
+}
+
+
+// GGML_METAL_OP_PROFILE=1: time every encoded op group on the GPU (one encoder each, timestamps at
+// the encoder boundaries) and aggregate per graph size by "op(+fused) tensor-name-without-layer".
+// encoder boundaries add a fixed cost per op, so small ops read high; use it to rank, not to sum.
+// the report is printed at exit, one table per graph size, times averaged per graph.
+#define GGML_METAL_PROF_MAX 16384
+#define GGML_METAL_PROF_PER_BUF 2048 // a sample buffer holds at most 32 KB of timestamps
+static id<MTLCounterSampleBuffer> g_prof_sbuf[GGML_METAL_PROF_MAX/GGML_METAL_PROF_PER_BUF];
+static bool g_prof_ready = false;
+static char  g_prof_label[GGML_METAL_PROF_MAX][128];
+static int   g_prof_n = 0;
+static int   g_prof_max = 0; // op groups per graph the sample buffer holds
+static NSMutableDictionary * g_prof_acc = nil;    // "n_nodes|label" -> [total_ns, calls]
+static NSMutableDictionary * g_prof_graphs = nil; // n_nodes -> graphs
+static double g_prof_tick_ns = 1.0;
+
+static bool ggml_metal_prof_enabled(void) {
+    static int en = -1;
+    if (en < 0) {
+        en = getenv("GGML_METAL_OP_PROFILE") != NULL;
+    }
+    return en;
+}
+
+static void ggml_metal_prof_dump(void) {
+    if (!g_prof_acc) {
+        return;
+    }
+    for (NSNumber * nn in g_prof_graphs) {
+        const double ng = [g_prof_graphs[nn] doubleValue];
+        if (ng < 2) {
+            continue;
+        }
+        NSMutableArray * rows = [NSMutableArray array];
+        double tot = 0.0;
+        NSString * pfx = [NSString stringWithFormat:@"%@|", nn];
+        for (NSString * k in g_prof_acc) {
+            if (![k hasPrefix:pfx]) {
+                continue;
+            }
+            NSArray * v = g_prof_acc[k];
+            [rows addObject:@[k, v[0], v[1]]];
+            tot += [v[0] doubleValue];
+        }
+        [rows sortUsingComparator:^NSComparisonResult(NSArray * a, NSArray * b) { return [b[1] compare:a[1]]; }];
+        fprintf(stderr, "\n=== op profile: graphs with %d nodes, tokens %d, %.0f graphs, %.3f ms/graph in encoders (ns/tick %.4f) ===\n", [nn intValue]/100000, [nn intValue]%100000, ng, tot/ng*1e-6, g_prof_tick_ns);
+        fprintf(stderr, "%10s %8s %9s %6s  %s\n", "ms/graph", "calls", "us/call", "share", "op group");
+        for (NSArray * r in rows) {
+            const double t = [r[1] doubleValue], c = [r[2] doubleValue];
+            NSString * lab = [r[0] substringFromIndex:pfx.length];
+            fprintf(stderr, "%10.3f %8.0f %9.2f %5.1f%%  %s\n", t/ng*1e-6, c/ng, t/c*1e-3, 100.0*t/tot, lab.UTF8String);
+        }
+    }
+}
+
+static void ggml_metal_prof_init(id<MTLDevice> device) {
+    if (g_prof_ready) {
+        return;
+    }
+    id<MTLCounterSet> ts = nil;
+    for (id<MTLCounterSet> cs in device.counterSets) {
+        if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+            ts = cs;
+        }
+    }
+    GGML_ASSERT(ts && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]);
+    MTLCounterSampleBufferDescriptor * d = [MTLCounterSampleBufferDescriptor new];
+    d.counterSet  = ts;
+    d.storageMode = MTLStorageModeShared;
+    d.sampleCount = 2*GGML_METAL_PROF_MAX;
+    d.sampleCount = 2*GGML_METAL_PROF_PER_BUF;
+    for (int i = 0; i < GGML_METAL_PROF_MAX/GGML_METAL_PROF_PER_BUF; ++i) {
+        NSError * err = nil;
+        g_prof_sbuf[i] = [device newCounterSampleBufferWithDescriptor:d error:&err];
+        if (!g_prof_sbuf[i]) {
+            GGML_ABORT("counter sample buffer: %s", err.localizedDescription.UTF8String);
+        }
+    }
+    g_prof_max   = GGML_METAL_PROF_MAX;
+    g_prof_ready = true;
+    g_prof_acc    = [NSMutableDictionary new];
+    g_prof_graphs = [NSMutableDictionary new];
+
+    // GPU timestamp ticks -> ns, from two CPU/GPU timestamp pairs 50 ms apart
+    MTLTimestamp c0, g0, c1, g1;
+    [device sampleTimestamps:&c0 gpuTimestamp:&g0];
+    usleep(50000);
+    [device sampleTimestamps:&c1 gpuTimestamp:&g1];
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    g_prof_tick_ns = (double)(c1 - c0)*tb.numer/tb.denom / (double)(g1 - g0);
+    GGML_LOG_INFO("%s: op profile enabled, %.4f ns per GPU tick\n", __func__, g_prof_tick_ns);
+    atexit(ggml_metal_prof_dump);
+}
+
+static void ggml_metal_prof_label(int i, struct ggml_tensor * t, int n_fused) {
+    char name[GGML_MAX_NAME];
+    // drop the layer suffix ("attn_norm-12" -> "attn_norm")
+    snprintf(name, sizeof(name), "%s", t->name);
+    char * dash = strrchr(name, '-');
+    if (dash && dash[1] >= '0' && dash[1] <= '9') {
+        *dash = 0;
+    }
+    char shape[64];
+    snprintf(shape, sizeof(shape), "[%lld,%lld,%lld]", (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2]);
+    if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+        // attention: label by K rows and the sparse hint, so the layer types separate
+        int32_t n_kv_max = 0;
+        memcpy(&n_kv_max, (const int32_t *) t->op_params + 4, sizeof(n_kv_max));
+        snprintf(shape, sizeof(shape), "kv=%lld n_kv_max=%d", (long long) t->src[1]->ne[1], n_kv_max);
+        snprintf(name, sizeof(name), "attn");
+    }
+    if (n_fused > 1) {
+        snprintf(g_prof_label[i], 128, "%s+%d %s %s", ggml_op_desc(t), n_fused - 1, name, shape);
+    } else {
+        snprintf(g_prof_label[i], 128, "%s %s %s", ggml_op_desc(t), name, shape);
+    }
+}
+
+static void ggml_metal_prof_collect(int n_nodes, id<MTLCommandBuffer> cmd_buf) {
+    if (g_prof_n == 0) {
+        return;
+    }
+    // calibrate ticks against the command buffer's GPU span (first sample start .. last sample end)
+    {
+        NSData * d0 = [g_prof_sbuf[0] resolveCounterRange:NSMakeRange(0, 1)];
+        const int il = g_prof_n - 1;
+        NSData * d1 = [g_prof_sbuf[il/GGML_METAL_PROF_PER_BUF] resolveCounterRange:NSMakeRange(2*(il%GGML_METAL_PROF_PER_BUF) + 1, 1)];
+        const uint64_t a = ((const MTLCounterResultTimestamp *) d0.bytes)[0].timestamp;
+        const uint64_t b = ((const MTLCounterResultTimestamp *) d1.bytes)[0].timestamp;
+        const double span_ns = (cmd_buf.GPUEndTime - cmd_buf.GPUStartTime)*1e9;
+        if (b > a && span_ns > 0.0) {
+            g_prof_tick_ns = span_ns/(double)(b - a);
+        }
+    }
+    for (int i0 = 0; i0 < g_prof_n; i0 += GGML_METAL_PROF_PER_BUF) {
+        const int n = MIN(GGML_METAL_PROF_PER_BUF, g_prof_n - i0);
+        NSData * data = [g_prof_sbuf[i0/GGML_METAL_PROF_PER_BUF] resolveCounterRange:NSMakeRange(0, 2*n)];
+        const MTLCounterResultTimestamp * r = (const MTLCounterResultTimestamp *) data.bytes;
+        for (int j = 0; j < n; ++j) {
+            const uint64_t a = r[2*j].timestamp, b = r[2*j + 1].timestamp;
+            if (a == MTLCounterErrorValue || b == MTLCounterErrorValue || b < a) {
+                continue;
+            }
+            NSString * k = [NSString stringWithFormat:@"%d|%s", n_nodes, g_prof_label[i0 + j]];
+            NSArray * v = g_prof_acc[k];
+            const double t = (double)(b - a)*g_prof_tick_ns;
+            g_prof_acc[k] = @[ @((v ? [v[0] doubleValue] : 0.0) + t), @((v ? [v[1] doubleValue] : 0.0) + 1) ];
+        }
+    }
+    NSNumber * nn = @(n_nodes);
+    g_prof_graphs[nn] = @([g_prof_graphs[nn] doubleValue] + 1);
+
+    // GGML_METAL_OP_SEQ=<path>: write the encoded op groups of the 3rd single-token graph in order, with times
+    if (getenv("GGML_METAL_OP_SEQ") && n_nodes % 100000 == 1 && [g_prof_graphs[nn] intValue] == 3) {
+        FILE * f = fopen(getenv("GGML_METAL_OP_SEQ"), "w");
+        if (f) {
+            for (int i0 = 0; i0 < g_prof_n; i0 += GGML_METAL_PROF_PER_BUF) {
+                const int n = MIN(GGML_METAL_PROF_PER_BUF, g_prof_n - i0);
+                NSData * data = [g_prof_sbuf[i0/GGML_METAL_PROF_PER_BUF] resolveCounterRange:NSMakeRange(0, 2*n)];
+                const MTLCounterResultTimestamp * r = (const MTLCounterResultTimestamp *) data.bytes;
+                for (int j = 0; j < n; ++j) {
+                    fprintf(f, "%5d %8.2f  %s\n", i0 + j, (double)(r[2*j + 1].timestamp - r[2*j].timestamp)*g_prof_tick_ns*1e-3, g_prof_label[i0 + j]);
+                }
+            }
+            fclose(f);
+        }
+    }
+    g_prof_n = 0;
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
@@ -479,6 +661,38 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
     if (gf->n_nodes == 0) {
         return GGML_STATUS_SUCCESS;
+    }
+
+    g_mm_dispatch_count = 0;
+    g_mm_node_count     = 0;
+
+    // GGML_METAL_GPU_TIME: report the previous graph's GPU span (first GPU start to last GPU end over its
+    // command buffers) against the host time between consecutive graph_compute calls
+    if (getenv("GGML_METAL_GPU_TIME")) {
+        static double t_prev_host = 0.0;
+        static int    n_prev_nodes = 0;
+        const double t_host = ggml_time_us()*1e-6;
+        double t0 = 1e30, t1 = 0.0, busy = 0.0;
+        int n_done = 0;
+        for (int i = 0; i <= ctx->n_cb; ++i) {
+            id<MTLCommandBuffer> cb = ctx->cmd_bufs[i].obj;
+            if (!cb || [cb status] == MTLCommandBufferStatusNotEnqueued) {
+                continue;
+            }
+            [cb waitUntilCompleted];
+            if (cb.GPUEndTime > 0.0) {
+                t0 = MIN(t0, cb.GPUStartTime);
+                t1 = MAX(t1, cb.GPUEndTime);
+                busy += cb.GPUEndTime - cb.GPUStartTime;
+                n_done++;
+            }
+        }
+        if (n_done > 0 && t_prev_host > 0.0) {
+            GGML_LOG_INFO("%s: prev graph %d nodes: gpu span %.3f ms, cb busy sum %.3f ms, host interval %.3f ms\n",
+                    __func__, n_prev_nodes, (t1 - t0)*1e3, busy*1e3, (t_host - t_prev_host)*1e3);
+        }
+        t_prev_host  = ggml_time_us()*1e-6;
+        n_prev_nodes = gf->n_nodes;
     }
 
     // number of nodes encoded by the main thread (empirically determined)
@@ -730,8 +944,13 @@ ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx) {
 void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
     // when fusion stats are collected the graph must be encoded by a single thread so the
     // counters are race-free; override whatever the caller requested
-    if (ggml_metal_fusion_info_stats(ctx->finfo)) {
+    if (ggml_metal_fusion_info_stats(ctx->finfo) || getenv("GGML_METAL_OP_PROFILE")) {
         n_cb = 0;
+    }
+
+    // GGML_METAL_N_CB: override the number of encoder threads (diagnostic)
+    if (getenv("GGML_METAL_N_CB")) {
+        n_cb = atoi(getenv("GGML_METAL_N_CB"));
     }
 
     if (ctx->n_cb != n_cb) {
@@ -771,13 +990,27 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             ctx->capture_compute == 0,
             ctx->debug_graph);
 
+        const bool prof = ggml_metal_prof_enabled();
+        if (prof) {
+            ggml_metal_prof_init(cmd_buf.device);
+        }
+
+        int n_dispatch_local = 0;
         for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+            if (prof && g_prof_n < g_prof_max) {
+                ggml_metal_op_profile_encoder(ctx_op, cmd_buf, g_prof_sbuf[g_prof_n/GGML_METAL_PROF_PER_BUF], g_prof_n%GGML_METAL_PROF_PER_BUF);
+            }
             const int res = ggml_metal_op_encode(ctx_op, idx);
             if (res == 0) {
                 break;
             }
+            if (prof && g_prof_n < g_prof_max) {
+                ggml_metal_prof_label(g_prof_n++, ggml_metal_op_node_at(ctx_op, idx + res - 1), res);
+            }
 
             idx += res - 1;
+            // measurement (mirage-metal-assessment): count real dispatches against raw graph nodes
+            n_dispatch_local += 1;
         }
 
         ggml_metal_op_free(ctx_op);
@@ -785,7 +1018,26 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
         if (cb_idx < 2 || ctx->abort_callback == NULL) {
             [cmd_buf commit];
         }
+
+        if (prof) {
+            [cmd_buf waitUntilCompleted];
+            int64_t n_tok = 0; // ne1 of the first GET_ROWS (the token embedding lookup)
+            for (int i = 0; i < ctx->gf->n_nodes && !n_tok; ++i) {
+                if (ctx->gf->nodes[i]->op == GGML_OP_GET_ROWS) {
+                    n_tok = ctx->gf->nodes[i]->ne[1];
+                }
+            }
+            ggml_metal_prof_collect((int) (ctx->gf->n_nodes*100000 + n_tok), cmd_buf);
+        }
+
+        if (getenv("GGML_METAL_DISPATCH_COUNT")) {
+            // n_enc = compute encoders issued = real dispatches; raw = graph nodes in this split
+            GGML_LOG_INFO("%s: chunk %zu -> %d dispatches, %d raw graph nodes (x%.2f)\n", __func__, iter,
+                    n_dispatch_local, (int) (idx_end - idx_start),
+                    (double) (idx_end - idx_start) / (double) MAX(n_dispatch_local, 1));
+        }
     });
+
 }
 
 void ggml_metal_set_abort_callback(ggml_metal_t ctx, ggml_abort_callback abort_callback, void * user_data) {

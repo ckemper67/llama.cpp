@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <limits>
 #include <cmath>
+#include <set>
+#include <string>
 
 // threadgroups needed to fill the GPU
 // TODO: dedup
@@ -541,6 +543,19 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     }
 
     return n_fuse;
+}
+
+void ggml_metal_op_profile_encoder(ggml_metal_op_t ctx, ggml_metal_cmd_buf_t cmd_buf, void * sbuf, int sample_idx) {
+    ggml_metal_encoder_end_encoding(ctx->enc);
+    ggml_metal_encoder_free(ctx->enc);
+    ctx->enc = ggml_metal_encoder_init_sampled(cmd_buf, ctx->use_concurrency, sbuf, sample_idx);
+    if (ctx->mem_ranges) {
+        ggml_mem_ranges_reset(ctx->mem_ranges);
+    }
+}
+
+ggml_tensor * ggml_metal_op_node_at(ggml_metal_op_t ctx, int idx) {
+    return ctx->node(idx);
 }
 
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
@@ -3757,6 +3772,22 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     const int n_kv_max_padded = use_sparse ? GGML_PAD(n_kv_max_sparse, OP_FLASH_ATTN_EXT_VEC_NCPSG) : 0;
 
     const bool use_vec = ggml_metal_op_flash_attn_ext_use_vec(op);
+
+    // GGML_METAL_FA_DEBUG: print each distinct FA configuration once (diagnostic)
+    if (getenv("GGML_METAL_FA_DEBUG")) {
+        static std::set<std::string> seen;
+        char buf[512];
+        snprintf(buf, sizeof(buf), "q[%lld,%lld,%lld,%lld] k[%lld,%lld,%lld,%lld] %s v %s same=%d mask[%lld,%lld,%lld,%lld] sinks=%d rows=%d n_kv_max=%d sparse=%d vec=%d",
+            (long long) op->src[0]->ne[0], (long long) op->src[0]->ne[1], (long long) op->src[0]->ne[2], (long long) op->src[0]->ne[3],
+            (long long) op->src[1]->ne[0], (long long) op->src[1]->ne[1], (long long) op->src[1]->ne[2], (long long) op->src[1]->ne[3],
+            ggml_type_name(op->src[1]->type), ggml_type_name(op->src[2]->type), op->src[1]->data == op->src[2]->data,
+            op->src[3] ? (long long) op->src[3]->ne[0] : 0LL, op->src[3] ? (long long) op->src[3]->ne[1] : 0LL,
+            op->src[3] ? (long long) op->src[3]->ne[2] : 0LL, op->src[3] ? (long long) op->src[3]->ne[3] : 0LL,
+            op->src[4] != nullptr, has_rows, n_kv_max_sparse, use_sparse, use_vec);
+        if (seen.insert(buf).second) {
+            GGML_LOG_INFO("FA %s: %s\n", op->name, buf);
+        }
+    }
 
     // with kv_rows, the non-vec path gathers the referenced rows into a contiguous F16 buffer and
     // attends over it with the F16 kernel - quantized KV is first dequantized with the F16 pass

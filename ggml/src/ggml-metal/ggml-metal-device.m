@@ -833,7 +833,35 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
 struct ggml_metal_encoder {
     id<MTLComputeCommandEncoder> obj;
+    id<MTLFence> fence; // profiling: serialize encoders (see ggml_metal_encoder_init_sampled)
 };
+
+// GGML_METAL_OP_PROFILE: one encoder per encoded op with GPU timestamps at its start and end
+// (MTLCounterSamplingPointAtStageBoundary). a shared fence orders the encoders, so each sample
+// pair brackets exactly one op group
+ggml_metal_encoder_t ggml_metal_encoder_init_sampled(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent, void * sbuf, int sample_idx) {
+    static id<MTLFence> fence = nil;
+
+    ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
+
+    id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+    if (!fence) {
+        fence = [cmd_buf.device newFence];
+    }
+
+    MTLComputePassDescriptor * desc = [MTLComputePassDescriptor computePassDescriptor];
+    desc.dispatchType = concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+    desc.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>) sbuf;
+    desc.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2*sample_idx;
+    desc.sampleBufferAttachments[0].endOfEncoderSampleIndex   = 2*sample_idx + 1;
+
+    res->obj   = [cmd_buf computeCommandEncoderWithDescriptor:desc];
+    res->fence = fence;
+    [res->obj retain];
+    [res->obj waitForFence:fence];
+
+    return res;
+}
 
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
     ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
@@ -898,6 +926,9 @@ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
 }
 
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
+    if (encoder->fence) {
+        [encoder->obj updateFence:encoder->fence];
+    }
     [encoder->obj endEncoding];
 }
 

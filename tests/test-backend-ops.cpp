@@ -233,7 +233,8 @@ static void init_tensor_kq_mask_sparse(ggml_tensor * tensor, int64_t n_kv_max) {
     std::mt19937 gen(0x5A17);
     for (int64_t row = 0; row < nrows; ++row) {
         std::shuffle(order.begin(), order.end(), gen);
-        const int64_t count = n_kv_max - row % std::min<int64_t>(n_kv_max, 17);
+        int64_t count = n_kv_max - row % std::min<int64_t>(n_kv_max, 17);
+        if (getenv("TEST_FA_SPARSE_COUNT")) { count = std::min<int64_t>(count, atoi(getenv("TEST_FA_SPARSE_COUNT"))); } // diagnostic: fewer live keys than n_kv_max
         std::sort(order.begin(), order.begin() + count);
         for (int64_t i = 0; i < count; ++i) {
             data_f32[row*ne0 + order[i]] = -0.03125f * (1 + (i + row) % 7);
@@ -1607,6 +1608,9 @@ struct test_case {
             }
 
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
+            if (getenv("TEST_PRINT_ERR")) { // diagnostic: print every error, not only failures
+                printf("[err %s = %.3e] ", t1->name, err);
+            }
             if (err > ud->tc->max_err(ud->backend1)) {
                 printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
                 //for (int i = 0; i < (int) f1.size(); i++) {
@@ -9147,6 +9151,10 @@ struct test_flash_attn_ext : public test_case {
                 } else {
                     init_tensor_kq_mask(t);
                 }
+            } else if (strcmp(t->name, "q") == 0 && getenv("TEST_FA_Q_RANGE")) {
+                // diagnostic: peaked score distributions (TEST_FA_Q_RANGE=a draws q from [-a, a])
+                const float a = atof(getenv("TEST_FA_Q_RANGE"));
+                init_tensor_uniform(t, -a, a);
             } else {
                 init_tensor_uniform(t);
             }
@@ -13562,6 +13570,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // LoRA at prefill: B is [rank, n_out], so K = rank
     for (int64_t k : {16, 32, 48, 64}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 2048, 512, k, {1, 1}, {1, 1}));
+    }
+
+    // DSV4-Flash decode shapes: routed experts (256, top-6; gate/up iq2_xxs 4096 -> 2048, down q2_K 2048 -> 4096)
+    // and the q8_0 attention projections, at one token
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 256, 6, false, 2048, 1, 4096));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K,    GGML_TYPE_F32, 256, 6, false, 4096, 1, 2048));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32768, 1, 1024, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  4096, 1, 8192, {1, 1}, {1, 1}));
+
+    // DSV4 decode attention: 64 query heads on 1 KV head (MQA), head size 512, K == V
+    for (int64_t kv : {160, 640, 1024}) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                        GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
     }
 
     // DSV4_HC_PRE: n_tokens 1 is decode, 128 and 512 are prompt batches
