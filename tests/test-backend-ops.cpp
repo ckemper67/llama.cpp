@@ -4747,6 +4747,68 @@ struct test_dsv4_hc_comb : public test_dsv4_hc {
     }
 };
 
+// GGML_OP_DSV4_COMP_POOL: KV compressor pooling over gathered state rows (state as a strided view)
+struct test_dsv4_comp_pool : public test_case {
+    const int64_t d;
+    const int32_t ratio;
+    const bool    overlap;
+    const int64_t n_state;
+    const int64_t n_cur;
+    const int64_t n_blocks;
+
+    std::string vars() override {
+        return VARS_TO_STR6(d, ratio, overlap, n_state, n_cur, n_blocks);
+    }
+
+    test_dsv4_comp_pool(int64_t d = 512, int32_t ratio = 4, bool overlap = true, int64_t n_state = 8, int64_t n_cur = 1, int64_t n_blocks = 1)
+        : d(d), ratio(ratio), overlap(overlap), n_state(n_state), n_cur(n_cur), n_blocks(n_blocks) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t w = overlap ? 2*d : d;
+
+        ggml_tensor * kv_all    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w, n_state + 3);
+        ggml_tensor * score_all = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w, n_state + 3);
+        ggml_set_name(kv_all, "kv_all");
+        ggml_set_name(score_all, "score_all");
+
+        ggml_tensor * kv_state    = ggml_view_2d(ctx, kv_all,    w, n_state, kv_all->nb[1],    kv_all->nb[1]);
+        ggml_tensor * score_state = ggml_view_2d(ctx, score_all, w, n_state, score_all->nb[1], score_all->nb[1]);
+
+        ggml_tensor * kv_cur    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w, n_cur);
+        ggml_tensor * score_cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w, n_cur);
+        ggml_set_name(kv_cur, "kv_cur");
+        ggml_set_name(score_cur, "score_cur");
+
+        ggml_tensor * idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (overlap ? 2 : 1)*ratio*n_blocks);
+        ggml_set_name(idxs, "idxs");
+
+        ggml_tensor * out = ggml_dsv4_comp_pool(ctx, kv_state, kv_cur, score_state, score_cur, idxs, ratio, overlap);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(7);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "idxs") == 0) {
+                // any state or cur row, and with overlap the zero row (n_state + n_cur) now and then
+                const int64_t n_rows = n_state + n_cur + (overlap ? 1 : 0);
+                std::uniform_int_distribution<int32_t> dist(0, (int32_t) n_rows - 1);
+                std::vector<int32_t> data(t->ne[0]);
+                for (auto & v : data) {
+                    v = dist(gen);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strncmp(t->name, "score", 5) == 0) {
+                init_tensor_uniform(t, -6.0f, 6.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_dsv4_hc_pre : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_hc;
@@ -10696,6 +10758,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_comb(n_tokens, 20));
     }
 
+    test_cases.emplace_back(new test_dsv4_comp_pool(512, 4,   true,  8,   1, 1));  // CSA compressor, decode
+    test_cases.emplace_back(new test_dsv4_comp_pool(128, 4,   true,  8,   1, 1));  // indexer compressor, decode
+    test_cases.emplace_back(new test_dsv4_comp_pool(512, 4,   true,  8,  16, 5));  // several blocks
+    test_cases.emplace_back(new test_dsv4_comp_pool(512, 128, false, 128, 1, 1));  // HCA compressor, decode
+    test_cases.emplace_back(new test_dsv4_comp_pool(512, 128, false, 128, 64, 2));
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));
     test_cases.emplace_back(new test_dsv4_hc_pre(128, 4, 257));

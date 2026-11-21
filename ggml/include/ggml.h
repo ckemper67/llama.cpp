@@ -412,6 +412,7 @@ extern "C" {
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
+        GGML_OP_DSV4_COMP_POOL,
         GGML_OP_TOP_K_MASK,
 
         GGML_OP_UNARY,
@@ -2466,6 +2467,23 @@ extern "C" {
             struct ggml_tensor  * base,
             float                 eps,
             int32_t               n_iter);
+
+    // comp_pool: the DeepSeek-V4 KV compressor's softmax-weighted pooling over gathered state rows.
+    //   kv_state, score_state [w, n_state] and kv_cur, score_cur [w, n_cur] form the virtual rows
+    //   [state..., cur...]; with overlap, row n_state + n_cur is a zero row (score -inf).
+    //   idxs [n_idx] (I32) picks the rows. overlap: w = 2*d, n_idx = 2*ratio*n_blocks, block b pools
+    //   rows idxs[b*ratio + j] (columns 0..d) and idxs[ratio*n_blocks + b*ratio + j] (columns d..2d);
+    //   otherwise w = d, n_idx = ratio*n_blocks and block b pools rows idxs[b*ratio + j].
+    //   result [d, n_blocks]: per column, sum over the pooled rows of kv*softmax(score)
+    GGML_API struct ggml_tensor * ggml_dsv4_comp_pool(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * kv_state,
+            struct ggml_tensor  * kv_cur,
+            struct ggml_tensor  * score_state,
+            struct ggml_tensor  * score_cur,
+            struct ggml_tensor  * idxs,
+            int32_t               ratio,
+            bool                  overlap);
 
     // hc_pre: x [n_embd, hc, n_tokens], weights [hc, n_tokens] -> [n_embd, n_tokens]
     //   result[i, t] = sum_h x[i, h, t]*weights[h, t]

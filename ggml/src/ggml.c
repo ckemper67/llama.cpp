@@ -1096,6 +1096,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_COMB",
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
+    "DSV4_COMP_POOL",
     "TOP_K_MASK",
 
     "UNARY",
@@ -1114,7 +1115,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 99, "GGML_OP_COUNT != 99");
+static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1209,6 +1210,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_comb(mixes, scale, base)",
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
+    "dsv4_comp_pool(kv_state, kv_cur, score_state, score_cur, idxs)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
 
     "unary(x)",
@@ -1227,7 +1229,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 99, "GGML_OP_COUNT != 99");
+static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6387,6 +6389,48 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[1] = k;
     result->src[2] = weights;
     result->src[3] = mask;
+
+    return result;
+}
+
+// ggml_dsv4_comp_pool
+
+struct ggml_tensor * ggml_dsv4_comp_pool(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * kv_state,
+        struct ggml_tensor  * kv_cur,
+        struct ggml_tensor  * score_state,
+        struct ggml_tensor  * score_cur,
+        struct ggml_tensor  * idxs,
+        int32_t               ratio,
+        bool                  overlap) {
+    GGML_ASSERT(kv_state->type == GGML_TYPE_F32 && kv_cur->type == GGML_TYPE_F32);
+    GGML_ASSERT(score_state->type == GGML_TYPE_F32 && score_cur->type == GGML_TYPE_F32);
+    GGML_ASSERT(idxs->type == GGML_TYPE_I32 && ggml_is_vector(idxs) && ggml_is_contiguous(idxs));
+    GGML_ASSERT(kv_cur->ne[0] == kv_state->ne[0] && score_state->ne[0] == kv_state->ne[0] && score_cur->ne[0] == kv_state->ne[0]);
+    GGML_ASSERT(score_state->ne[1] == kv_state->ne[1] && score_cur->ne[1] == kv_cur->ne[1]);
+    GGML_ASSERT(kv_state->nb[0] == sizeof(float) && kv_cur->nb[0] == sizeof(float));
+    GGML_ASSERT(score_state->nb[0] == sizeof(float) && score_cur->nb[0] == sizeof(float));
+    GGML_ASSERT(ratio > 0);
+
+    const int64_t w = kv_state->ne[0];
+    const int64_t d = overlap ? w/2 : w;
+    const int64_t n_blocks = idxs->ne[0]/(overlap ? 2*ratio : ratio);
+
+    GGML_ASSERT(!overlap || w % 2 == 0);
+    GGML_ASSERT(n_blocks > 0 && idxs->ne[0] == n_blocks*(overlap ? 2*ratio : ratio));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, n_blocks);
+
+    ggml_set_op_params_i32(result, 0, ratio);
+    ggml_set_op_params_i32(result, 1, overlap ? 1 : 0);
+
+    result->op     = GGML_OP_DSV4_COMP_POOL;
+    result->src[0] = kv_state;
+    result->src[1] = kv_cur;
+    result->src[2] = score_state;
+    result->src[3] = score_cur;
+    result->src[4] = idxs;
 
     return result;
 }

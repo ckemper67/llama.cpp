@@ -431,3 +431,89 @@ typedef decltype(kernel_geglu_quick<float>) kernel_geglu_quick_t;
 
 template [[host_name("kernel_geglu_quick_f32")]] kernel kernel_geglu_quick_t kernel_geglu_quick<float>;
 template [[host_name("kernel_geglu_quick_f16")]] kernel kernel_geglu_quick_t kernel_geglu_quick<half>;
+
+// DeepSeek-V4 hyper-connection gate, MUL + ADD + SIGMOID + SCALE fused: y = s*sigmoid(x*a + b) + c,
+// a a scalar, b one value per column; x rows may be strided (slices of the mixes), y is contiguous
+kernel void kernel_dsv4_hc_gate(
+        constant ggml_metal_kargs_hc_gate & args,
+        device const char  * x,
+        device const float * a,
+        device const float * b,
+        device       float * dst,
+        uint tpig[[thread_position_in_grid]]) {
+    if (tpig >= (uint) (args.ne0*args.ne1)) {
+        return;
+    }
+
+    const int i0 = tpig % args.ne0;
+    const int i1 = tpig / args.ne0;
+
+    // no contraction: each step rounds like the separate MUL / ADD / SIGMOID / SCALE kernels
+    {
+#pragma clang fp contract(off)
+    const float m = ((device const float *) (x + i1*args.nb01))[i0]*a[0];
+    const float v = m + b[i0];
+    const float g = 1 / (1 + exp(-v));
+
+    dst[tpig] = args.s*g + args.c;
+    }
+}
+
+// DeepSeek-V4 KV compressor pooling (GGML_OP_DSV4_COMP_POOL): one simdgroup per 32 columns of a block
+// (adjacent lanes read adjacent columns of a pooled row); the pooled rows are resolved into
+// (source, row, column offset) by the lanes, then one online-softmax pass reads each score and kv once
+kernel void kernel_dsv4_comp_pool_f32(
+        constant ggml_metal_kargs_dsv4_comp_pool & args,
+        device const char * kv_state,
+        device const char * kv_cur,
+        device const char * score_state,
+        device const char * score_cur,
+        device const int  * idxs,
+        device       float * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    threadgroup int src_row[256]; // >= 0: state row, < 0: -(cur row + 1); INT_MAX: zero row
+    threadgroup int src_col[256];
+
+    const int b      = tgpig.y;
+    const int n_pool = args.overlap ? 2*args.ratio : args.ratio;
+
+    for (int j = tiisg; j < n_pool; j += 32) {
+        const int id = args.overlap && j >= args.ratio ? idxs[args.ratio*args.n_blocks + b*args.ratio + j - args.ratio] : idxs[b*args.ratio + j];
+        src_row[j] = id < args.n_state ? id : (id < args.n_state + args.n_cur ? -(id - args.n_state + 1) : INT_MAX);
+        src_col[j] = args.overlap && j >= args.ratio ? args.d : 0;
+    }
+
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int c = tgpig.x*32 + tiisg;
+    if (c >= args.d) {
+        return;
+    }
+
+    float m   = -INFINITY;
+    float sum = 0.0f;
+    float acc = 0.0f;
+
+    for (int j = 0; j < n_pool; ++j) {
+        const int r = src_row[j];
+        if (r == INT_MAX) {
+            continue; // zero row: kv 0, score -inf
+        }
+        const int col = src_col[j] + c;
+        const float s = r >= 0 ? ((device const float *) (score_state + (uint64_t) r*args.nb_ss))[col]
+                               : ((device const float *) (score_cur   + (uint64_t) (-r - 1)*args.nb_sc))[col];
+        const float v = r >= 0 ? ((device const float *) (kv_state + (uint64_t) r*args.nb_ks))[col]
+                               : ((device const float *) (kv_cur   + (uint64_t) (-r - 1)*args.nb_kc))[col];
+
+        const float mn = max(m, s);
+        const float f  = exp(m - mn);
+        const float e  = exp(s - mn);
+
+        sum = sum*f + e;
+        acc = acc*f + v*e;
+        m   = mn;
+    }
+
+    dst[(uint64_t) b*args.d + c] = acc/sum;
+}
