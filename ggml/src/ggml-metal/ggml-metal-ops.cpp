@@ -1679,7 +1679,11 @@ int ggml_metal_op_dsv4_comp_pool(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]),  5);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),          6);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, (args.d + 31)/32, args.n_blocks, 1, 32, 1, 1);
+    // long pools (HCA, 128 rows) are split over 8 simdgroups per 32 columns; short ones keep the sequential pass
+    const int n_pool = args.overlap ? 2*args.ratio : args.ratio;
+    const int ns     = n_pool >= 64 ? 8 : 1;
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (args.d + 31)/32, args.n_blocks, 1, 32, ns, 1);
 
     return 1;
 }

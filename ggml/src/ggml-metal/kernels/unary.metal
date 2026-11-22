@@ -461,7 +461,10 @@ kernel void kernel_dsv4_hc_gate(
 
 // DeepSeek-V4 KV compressor pooling (GGML_OP_DSV4_COMP_POOL): one simdgroup per 32 columns of a block
 // (adjacent lanes read adjacent columns of a pooled row); the pooled rows are resolved into
-// (source, row, column offset) by the lanes, then one online-softmax pass reads each score and kv once
+// (source, row, column offset) by the lanes, then one online-softmax pass reads each score and kv once.
+// Long pools (the HCA's 128 rows) are split over the ntg.y simdgroups of a threadgroup: simdgroup s takes the
+// rows s, s + ntg.y, ..., and the partial softmax states are merged in simdgroup order. With one simdgroup
+// the result is the plain sequential pass.
 kernel void kernel_dsv4_comp_pool_f32(
         constant ggml_metal_kargs_dsv4_comp_pool & args,
         device const char * kv_state,
@@ -471,48 +474,90 @@ kernel void kernel_dsv4_comp_pool_f32(
         device const int  * idxs,
         device       float * dst,
         uint3  tgpig[[threadgroup_position_in_grid]],
-        ushort tiisg[[thread_index_in_simdgroup]]) {
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3  ntg[[threads_per_threadgroup]]) {
     threadgroup int src_row[256]; // >= 0: state row, < 0: -(cur row + 1); INT_MAX: zero row
     threadgroup int src_col[256];
+    threadgroup float part_m[8][32];
+    threadgroup float part_s[8][32];
+    threadgroup float part_a[8][32];
 
     const int b      = tgpig.y;
     const int n_pool = args.overlap ? 2*args.ratio : args.ratio;
+    const int ns     = ntg.y;
 
-    for (int j = tiisg; j < n_pool; j += 32) {
+    for (int j = sgitg*32 + tiisg; j < n_pool; j += 32*ns) {
         const int id = args.overlap && j >= args.ratio ? idxs[args.ratio*args.n_blocks + b*args.ratio + j - args.ratio] : idxs[b*args.ratio + j];
         src_row[j] = id < args.n_state ? id : (id < args.n_state + args.n_cur ? -(id - args.n_state + 1) : INT_MAX);
         src_col[j] = args.overlap && j >= args.ratio ? args.d : 0;
     }
 
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (ns == 1) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 
     const int c = tgpig.x*32 + tiisg;
-    if (c >= args.d) {
-        return;
-    }
 
     float m   = -INFINITY;
     float sum = 0.0f;
     float acc = 0.0f;
 
-    for (int j = 0; j < n_pool; ++j) {
-        const int r = src_row[j];
-        if (r == INT_MAX) {
-            continue; // zero row: kv 0, score -inf
+    if (c < args.d) {
+        for (int j = sgitg; j < n_pool; j += ns) {
+            const int r = src_row[j];
+            if (r == INT_MAX) {
+                continue; // zero row: kv 0, score -inf
+            }
+            const int col = src_col[j] + c;
+            const float s = r >= 0 ? ((device const float *) (score_state + (uint64_t) r*args.nb_ss))[col]
+                                   : ((device const float *) (score_cur   + (uint64_t) (-r - 1)*args.nb_sc))[col];
+            const float v = r >= 0 ? ((device const float *) (kv_state + (uint64_t) r*args.nb_ks))[col]
+                                   : ((device const float *) (kv_cur   + (uint64_t) (-r - 1)*args.nb_kc))[col];
+
+            const float mn = max(m, s);
+            const float f  = exp(m - mn);
+            const float e  = exp(s - mn);
+
+            sum = sum*f + e;
+            acc = acc*f + v*e;
+            m   = mn;
         }
-        const int col = src_col[j] + c;
-        const float s = r >= 0 ? ((device const float *) (score_state + (uint64_t) r*args.nb_ss))[col]
-                               : ((device const float *) (score_cur   + (uint64_t) (-r - 1)*args.nb_sc))[col];
-        const float v = r >= 0 ? ((device const float *) (kv_state + (uint64_t) r*args.nb_ks))[col]
-                               : ((device const float *) (kv_cur   + (uint64_t) (-r - 1)*args.nb_kc))[col];
+    }
 
-        const float mn = max(m, s);
-        const float f  = exp(m - mn);
-        const float e  = exp(s - mn);
+    if (ns > 1) {
+        part_m[sgitg][tiisg] = m;
+        part_s[sgitg][tiisg] = sum;
+        part_a[sgitg][tiisg] = acc;
 
-        sum = sum*f + e;
-        acc = acc*f + v*e;
-        m   = mn;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sgitg != 0) {
+            return;
+        }
+
+        m   = -INFINITY;
+        sum = 0.0f;
+        acc = 0.0f;
+        for (int k = 0; k < ns; ++k) {
+            const float mk = part_m[k][tiisg];
+            if (mk == -INFINITY) {
+                continue; // no rows of this simdgroup
+            }
+            const float mn = max(m, mk);
+            const float f  = exp(m  - mn);
+            const float g  = exp(mk - mn);
+
+            sum = sum*f + part_s[k][tiisg]*g;
+            acc = acc*f + part_a[k][tiisg]*g;
+            m   = mn;
+        }
+    }
+
+    if (c >= args.d) {
+        return;
     }
 
     dst[(uint64_t) b*args.d + c] = acc/sum;

@@ -270,3 +270,14 @@ Search: K=1024 splitk with 7 kernel ops runs > 15 min (was 20 s with 5 ops, mlp 
   units (kernel_concat_v16): 11.4 us. test-backend-ops CONCAT 238/238 OK.
   d=4096 tg32, 3 interleaved rounds: busy 30.35 -> 29.89 ms (-0.46 ms, -1.5%); pp512 unchanged.
   Greedy 128 identical twice, decode KLD identical.
+- Small-segment chains, step 6: DSV4_COMP_POOL. The HCA pool (ratio 128) ran one simdgroup per 32
+  columns with a sequential online softmax over the 128 pooled rows: 16 simdgroups on the whole GPU,
+  ~42 us. Issuing the loads in batches ahead of the (order-preserving) updates made it slower
+  (16/8/4 rows per batch: 1.94/1.53/1.41 ms vs 1.19 ms per step serial), so load latency was not the
+  limit. Now pools of >= 64 rows are split over 8 simdgroups (rows s, s+8, ...) and the partial
+  softmax states are merged in simdgroup order; short pools (CSA/indexer, <= 16 rows) keep the
+  sequential pass and stay bit-identical. Serial profile 1.19 -> 0.66 ms per step.
+  d=4096 tg32, 3 interleaved rounds: busy 29.96 -> 29.47 ms (-0.49 ms, -1.6%).
+  Not bit-identical (summation order of the HCA pools): decode KLD 0.008414 vs 0.008388 before
+  (+-0.0007), same top 96.383% unchanged; batched perplexity 3.7813 vs 3.7746 (+-0.13); greedy 128
+  diverges at a near tie (line 2), both continuations coherent; all runs repeat exactly.
