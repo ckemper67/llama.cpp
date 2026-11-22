@@ -641,6 +641,25 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
     int32_t ne00_arg = ne00;
     int32_t ne10_arg = ne10;
     int32_t ne0_arg  = ne0;
+
+    // contiguous rows whose bytes and starts are multiples of 16: copy 16-byte chunks (a chunk never straddles
+    // the two sources, since the rows of each are whole chunks)
+    const size_t ts = ggml_type_size(op->type);
+    const ggml_metal_buffer_id bid0 = ggml_metal_get_buffer_id(op->src[0]);
+    const ggml_metal_buffer_id bid1 = ggml_metal_get_buffer_id(op->src[1]);
+    const ggml_metal_buffer_id bidd = ggml_metal_get_buffer_id(op);
+    const bool v16 = !is_q && nb00 == ts && nb10 == ts && nb0 == ts &&
+        (ne00*ts) % 16 == 0 && (ne10*ts) % 16 == 0 && (ne0*ts) % 16 == 0 &&
+        nb01 % 16 == 0 && nb02 % 16 == 0 && nb03 % 16 == 0 &&
+        nb11 % 16 == 0 && nb12 % 16 == 0 && nb13 % 16 == 0 &&
+        nb1  % 16 == 0 && nb2  % 16 == 0 && nb3  % 16 == 0 &&
+        bid0.offs % 16 == 0 && bid1.offs % 16 == 0 && bidd.offs % 16 == 0;
+    if (v16) {
+        ne00_arg = (int32_t) (ne00*ts/16);
+        ne10_arg = (int32_t) (ne10*ts/16);
+        ne0_arg  = (int32_t) (ne0*ts/16);
+    }
+
     if (is_q) {
         const int32_t blck = ggml_blck_size(op->type);
         GGML_ASSERT(ne00 % blck == 0);
@@ -701,7 +720,14 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
         /*.nc0  =*/ nc0,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_concat(lib, op->type);
+    if (v16) {
+        args.nb00 = 16;
+        args.nb10 = 16;
+        args.nb0  = 16;
+    }
+
+    auto pipeline = v16 ? ggml_metal_library_get_pipeline_flash_attn_ext_mqa_named(lib, "kernel_concat_v16")
+                        : ggml_metal_library_get_pipeline_concat(lib, op->type);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);

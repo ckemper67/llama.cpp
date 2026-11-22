@@ -263,3 +263,10 @@ Search: K=1024 splitk with 7 kernel ops runs > 15 min (was 20 s with 5 ops, mlp 
   3 runs out of 3, decode KLD 0.008388 twice, batched perplexity (ub 512) identical twice.
   Lesson: a fused kernel's output is allocated after its intermediates' inputs are dead; check that it
   does not alias anything the kernel reads, and run the correctness checks more than once.
+- Small-segment chains, step 5: CONCAT copied one element per thread (2-byte loads for the f16 K cache).
+  hca_k_all concatenates the raw window K (768 rows) and the compressed K (256 rows at d=4096) into a
+  1 MB tensor every token: 19.7 us, ~50 GB/s, and it grows with the context. When the rows are
+  contiguous and their sizes and starts are multiples of 16 bytes, the same kernel now runs on 16-byte
+  units (kernel_concat_v16): 11.4 us. test-backend-ops CONCAT 238/238 OK.
+  d=4096 tg32, 3 interleaved rounds: busy 30.35 -> 29.89 ms (-0.46 ms, -1.5%); pp512 unchanged.
+  Greedy 128 identical twice, decode KLD identical.

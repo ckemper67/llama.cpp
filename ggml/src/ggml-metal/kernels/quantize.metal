@@ -223,6 +223,8 @@ typedef decltype(kernel_concat<float>) kernel_concat_t;
 
 template [[host_name("kernel_concat_f32")]]  kernel kernel_concat_t kernel_concat<float>;
 template [[host_name("kernel_concat_f16")]]  kernel kernel_concat_t kernel_concat<half>;
+// any type with contiguous, 16-byte aligned rows: concat moves bytes, 16 at a time
+template [[host_name("kernel_concat_v16")]]  kernel kernel_concat_t kernel_concat<uint4>;
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_concat_bf16")]] kernel kernel_concat_t kernel_concat<bfloat>;
 #endif
