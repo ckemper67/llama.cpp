@@ -245,3 +245,21 @@ Search: K=1024 splitk with 7 kernel ops runs > 15 min (was 20 s with 5 ops, mlp 
   topk_mask_eq.c (~/work/dsv4-kern/llama_hc): bit-identical masks for 300..16384 columns and 1..7 rows;
   with forced ties at <= 2048 columns the bitonic sort picks a different tied column (unstable),
   above 2048 the separate path is the same radix select and matches.
+- Small-segment chains, step 4: the attn_wo_a copy. In decode the permute of attn_wo_a moves a size-1
+  dimension, so CONT copies 32 KB into the same layout (12 us, 43 per step).
+  First try, in the model (reshape instead of cont when contiguous): -0.41 ms, but greedy became
+  nondeterministic. RESHAPE replaces CONT one for one, so the decode graph has the prefill graph's node
+  count and ggml-alloc reuses the prefill plan without re-planning; in that plan the attn_wo_a result is
+  dead after the CONT and its memory reused, while in decode attn_out still reads it through the view.
+  Reverted: the graph must keep one topology for every batch size.
+  Second try, in the encoder (GGML_METAL_FUSION_MUL_MAT_CONT=0 disables): MUL_MAT + CONT of a view
+  with the mat-mul's own layout; the mat-vec writes the CONT's buffer (dst alias) and the copy is
+  skipped. The CONT is allocated after the mat-mul's inputs are dead, so it can be one of them: the
+  first version raced (decode KLD 0.0087..0.0093 run to run, also with concurrency off). Guard: the
+  CONT must not overlap the mat-mul's sources. The same aliasing can hit the earlier fusions (the
+  hc_pre_norm output vs the hc_pre weights, the top-k mask vs the scores): same guard added there.
+  All still fire at every site in decode (86, 21, 43).
+  d=4096 tg32, 3 interleaved rounds: busy 30.92 -> 30.41 ms (-0.51 ms, -1.6%). Greedy 128 identical
+  3 runs out of 3, decode KLD 0.008388 twice, batched perplexity (ub 512) identical twice.
+  Lesson: a fused kernel's output is allocated after its intermediates' inputs are dead; check that it
+  does not alias anything the kernel reads, and run the correctness checks more than once.
