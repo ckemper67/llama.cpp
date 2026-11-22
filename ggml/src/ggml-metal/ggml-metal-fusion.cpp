@@ -399,11 +399,15 @@ static bool ggml_metal_fusion_check_rms_norm_mul_mv(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
-    GGML_UNUSED(mode);
+    // not packed for the graph optimizer: as one unit the pair changed its greedy reorder elsewhere (the MoE
+    // gate/up segment split in two, +16 us per layer); unpacked, the reorder is unchanged and the norm and
+    // the mat-vec stay adjacent, so the encoders still fuse them
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return false;
+    }
 
-    // opt-in with GGML_METAL_FUSION_HC_MIX=1: ~0.9 ms per decode step faster with concurrency disabled,
-    // but with concurrency the unfused pair already overlaps its neighbors and the fusion measured no gain
-    static const bool enabled = getenv("GGML_METAL_FUSION_HC_MIX") && atoi(getenv("GGML_METAL_FUSION_HC_MIX")) != 0;
+    // GGML_METAL_FUSION_HC_MIX=0 disables (A/B)
+    static const bool enabled = !(getenv("GGML_METAL_FUSION_HC_MIX") && atoi(getenv("GGML_METAL_FUSION_HC_MIX")) == 0);
     if (!enabled) {
         return false;
     }

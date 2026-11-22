@@ -491,7 +491,7 @@ static inline void ggml_metal_dispatch_stats_add(int n_nodes) {
 #define GGML_METAL_PROF_PER_BUF 2048 // a sample buffer holds at most 32 KB of timestamps
 static id<MTLCounterSampleBuffer> g_prof_sbuf[GGML_METAL_PROF_MAX/GGML_METAL_PROF_PER_BUF];
 static bool g_prof_ready = false;
-static char  g_prof_label[GGML_METAL_PROF_MAX][128];
+static char  g_prof_label[GGML_METAL_PROF_MAX][512];
 static int   g_prof_n = 0;
 static int   g_prof_max = 0; // op groups per graph the sample buffer holds
 static NSMutableDictionary * g_prof_acc = nil;    // "n_nodes|label" -> [total_ns, calls]
@@ -598,6 +598,32 @@ static void ggml_metal_prof_label(int i, struct ggml_tensor * t, int n_fused) {
         snprintf(g_prof_label[i], 128, "%s+%d %s %s", ggml_op_desc(t), n_fused - 1, name, shape);
     } else {
         snprintf(g_prof_label[i], 128, "%s %s %s", ggml_op_desc(t), name, shape);
+    }
+}
+
+// GGML_METAL_OP_PROFILE=seg: time concurrent segments instead of ops - a new encoder only where the
+// concurrent encoding puts a barrier, so ops between barriers still overlap and the segment times add
+// up to the graph's critical path. the label lists the segment's op groups.
+static bool ggml_metal_prof_seg(void) {
+    static int en = -1;
+    if (en < 0) {
+        const char * v = getenv("GGML_METAL_OP_PROFILE");
+        en = v && strcmp(v, "seg") == 0;
+    }
+    return en;
+}
+
+static void ggml_metal_prof_label_append(int i, struct ggml_tensor * t, int n_fused) {
+    char lab[128];
+    memcpy(lab, g_prof_label[i], sizeof(lab));
+    const size_t n = strlen(g_prof_label[i]);
+    ggml_metal_prof_label(i, t, n_fused);
+    char op[128];
+    memcpy(op, g_prof_label[i], sizeof(op));
+    memcpy(g_prof_label[i], lab, sizeof(lab));
+    g_prof_label[i][n] = 0;
+    if (n + 3 < sizeof(g_prof_label[i])) {
+        snprintf(g_prof_label[i] + n, sizeof(g_prof_label[i]) - n, "%s%s", n ? " | " : "", op);
     }
 }
 
@@ -995,17 +1021,34 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             ggml_metal_prof_init(cmd_buf.device);
         }
 
+        const bool seg = prof && ggml_metal_prof_seg();
+        int seg_cur = -1; // seg: the sample slot of the open segment
+
         int n_dispatch_local = 0;
         for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
-            if (prof && g_prof_n < g_prof_max) {
+            if (seg) {
+                if (g_prof_n < g_prof_max && (seg_cur < 0 || ggml_metal_op_needs_barrier(ctx_op, idx))) {
+                    ggml_metal_op_profile_encoder(ctx_op, cmd_buf, g_prof_sbuf[g_prof_n/GGML_METAL_PROF_PER_BUF], g_prof_n%GGML_METAL_PROF_PER_BUF);
+                    seg_cur = g_prof_n++;
+                    g_prof_label[seg_cur][0] = 0;
+                }
+            } else if (prof && g_prof_n < g_prof_max) {
                 ggml_metal_op_profile_encoder(ctx_op, cmd_buf, g_prof_sbuf[g_prof_n/GGML_METAL_PROF_PER_BUF], g_prof_n%GGML_METAL_PROF_PER_BUF);
             }
             const int res = ggml_metal_op_encode(ctx_op, idx);
             if (res == 0) {
                 break;
             }
-            if (prof && g_prof_n < g_prof_max) {
-                ggml_metal_prof_label(g_prof_n++, ggml_metal_op_node_at(ctx_op, idx + res - 1), res);
+            struct ggml_tensor * last = ggml_metal_op_node_at(ctx_op, idx + res - 1);
+            const bool real = !ggml_is_empty(last) && last->op != GGML_OP_NONE && last->op != GGML_OP_VIEW &&
+                last->op != GGML_OP_RESHAPE && last->op != GGML_OP_TRANSPOSE && last->op != GGML_OP_PERMUTE &&
+                (last->flags & GGML_TENSOR_FLAG_COMPUTE);
+            if (seg) {
+                if (seg_cur >= 0 && real) {
+                    ggml_metal_prof_label_append(seg_cur, last, res);
+                }
+            } else if (prof && g_prof_n < g_prof_max) {
+                ggml_metal_prof_label(g_prof_n++, last, res);
             }
 
             idx += res - 1;

@@ -30,6 +30,7 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 // GGML_METAL_OP_PROFILE: replace the op's encoder with one that samples GPU timestamps
 void                 ggml_metal_op_profile_encoder(ggml_metal_op_t ctx, ggml_metal_cmd_buf_t cmd_buf, void * sbuf, int sample_idx);
 struct ggml_tensor * ggml_metal_op_node_at(ggml_metal_op_t ctx, int idx);
+bool                 ggml_metal_op_needs_barrier(ggml_metal_op_t ctx, int idx);
 
 //
 // available ops:

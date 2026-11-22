@@ -184,3 +184,18 @@ Search: K=1024 splitk with 7 kernel ops runs > 15 min (was 20 s with 5 ops, mlp 
   unfused pair already overlaps its neighbors and that latency was hidden. Left opt-in; not
   checked with KLD/greedy on the model (kernel-level error only). Lesson: the like-for-like bench
   must use the real graph's concurrency, not dependent serial dispatches.
+- Correction (segment profile, GGML_METAL_OP_PROFILE=seg: a timed encoder per concurrent segment,
+  i.e. only where the encoder puts a barrier, so the segment times add up to the critical path;
+  sum 36.8 ms vs 33.0 ms real busy, ~2.3 us per extra encoder boundary): the unfused hc norm
+  (11.6 us) and mat-vec (13.3 us) are each a serial segment of their own - nothing overlapped them.
+  The fusion did remove them (fused 13.3 us), but packing the pair as one unit for the graph
+  optimizer changed its greedy reorder elsewhere: 1624 -> 1688 segments, the MoE
+  probs|gate_id|up_id|gate|up segment (127 us) split into 63.6 + 79.7 us, hc_post|hc_comb|hc_pre
+  split in two. Fix: the pattern returns false in STRUCTURAL mode (not packed for the reorder);
+  the reorder is unchanged and the pair stays adjacent, so the encoders still fuse it (86 of 87).
+  Segments 1624 -> 1537, sum 36.81 -> 36.22 ms.
+  End to end d=4096 tg32, 3 interleaved rounds: busy 33.02 -> 32.39 ms (-0.63 ms, -1.9%, every
+  round), tg 28.25 -> 29.09. Decode KLD vs kl_dec_base: 0.0084 +- 0.0008 (unfused, same build:
+  0.0080 +- 0.0007), same top 96.4 vs 96.6%; greedy 128 on prompt4k byte-identical. Now on by
+  default (GGML_METAL_FUSION_HC_MIX=0 disables).
+  Lesson: a new fusion pattern also changes the optimizer's packing; check the segment count.
