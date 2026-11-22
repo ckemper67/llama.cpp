@@ -232,3 +232,16 @@ Search: K=1024 splitk with 7 kernel ops runs > 15 min (was 20 s with 5 ops, mlp 
   rounds: busy 32.16 -> 31.86 ms (-0.30 ms, -0.9%). pp512 unchanged (284.0).
   Lesson: in the small segments the kernel's own latency (one threadgroup, load pattern) is most of
   the cost, not the barrier; profiled time minus ~2.3 us is the real time of a segment.
+- Small-segment chains, step 3: TOP_K + CONT + TOP_K_MASK fused (kernel_top_k_mask_select,
+  GGML_METAL_FUSION_TOP_K_MASK=0 disables). In the CSA layers the lightning indexer picks the top 512
+  of the compressed positions and the picks only build the attention mask, so their order does not
+  matter: one threadgroup per row finds the k-th key with the radix select of kernel_top_k_f32_i32
+  and writes mask[c] or -inf by comparing; ties at the threshold go to the lowest columns. Replaces
+  the bitonic top-k (36.7 us at 1024 scores) + copy (11.1) + mask fill/scatter (12.0) with one
+  15.4 us kernel, 21 sites per step; segments 1411 -> 1369.
+  d=4096 tg32, 3 interleaved rounds: busy 31.98 -> 30.84 ms (-1.14 ms, -3.6%), tg 29.3 -> 30.3.
+  pp512 unchanged. Greedy 128 (4k prompt: ~1024 candidates, selection active) byte-identical, decode
+  KLD identical (at c=2048 every candidate is picked, so it does not exercise the selection).
+  topk_mask_eq.c (~/work/dsv4-kern/llama_hc): bit-identical masks for 300..16384 columns and 1..7 rows;
+  with forced ties at <= 2048 columns the bitonic sort picks a different tied column (unstable),
+  above 2048 the separate path is the same radix select and matches.
