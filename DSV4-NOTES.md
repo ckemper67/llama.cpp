@@ -281,3 +281,12 @@ Search: K=1024 splitk with 7 kernel ops runs > 15 min (was 20 s with 5 ops, mlp 
   Not bit-identical (summation order of the HCA pools): decode KLD 0.008414 vs 0.008388 before
   (+-0.0007), same top 96.383% unchanged; batched perplexity 3.7813 vs 3.7746 (+-0.13); greedy 128
   diverges at a near tie (line 2), both continuations coherent; all runs repeat exactly.
+- Small-segment chains, step 7: ADD ffn_out + DSV4_HC_POST fused (kernel_dsv4_hc_post_add_f32,
+  GGML_METAL_FUSION_ADD_HC_POST=0 disables): the hc post adds the MoE output and the shared expert
+  itself (one float add, as the binary kernel). The aliasing guard rejected 18 of 43 sites (the post's
+  output reuses a dead summand); with one token a summand that is exactly one row of the output is
+  harmless (each element is read, then overwritten, by the same thread), so that case is allowed;
+  all 43 fire. Segments 1326 -> 1283.
+  d=4096 tg32, 3 interleaved rounds: busy 29.44 -> 29.34 ms (-0.09 ms, -0.3%, every round).
+  Greedy 128 identical twice (to the comp-pool build), decode KLD 0.008414 twice, batched
+  perplexity 3.7813 twice.
