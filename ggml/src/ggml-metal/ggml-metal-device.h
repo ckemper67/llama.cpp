@@ -338,6 +338,11 @@ void * ggml_metal_device_get_queue(ggml_metal_device_t dev); // id<MTLCommandQue
 
 ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev);
 
+// a uint32 counter in a persistent zero-initialized device buffer; a kernel that takes one must
+// leave it at 0 when it completes
+#define GGML_METAL_N_COUNTERS 16384
+struct ggml_metal_buffer_id ggml_metal_device_get_counter(ggml_metal_device_t dev, int slot);
+
 void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset);
 void ggml_metal_device_rsets_rm (ggml_metal_device_t dev, ggml_metal_rset_t rset);
 

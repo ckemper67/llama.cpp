@@ -83,6 +83,12 @@ struct ggml_metal_op {
         return ggml_graph_node(gf, idxs[i]);
     }
 
+    // raw graph index of the i-th encoded node
+    int node_idx(int i) const {
+        assert(i >= 0 && i < (int) idxs.size());
+        return idxs[i];
+    }
+
     // consult the fusion table for the longest pattern starting at i0
     // returns the matching pattern (nullptr if no fusion) and sets *n_out to the number of nodes
     const ggml_metal_fusion * can_fuse(int i0, enum ggml_metal_fusion_mode mode, int * n_out) const {
@@ -4988,6 +4994,15 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
 
+        // DeepSeek-V4 hyper-connection mixes: rms_norm -> mul_mat (one row)
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_RMS_NORM_MUL_MV) {
+            const int res = ggml_metal_op_rms_norm_mul_mv_fused(ctx, idx);
+            if (res > 0) {
+                ctx->count_fusions(fusion);
+                return res;
+            }
+        }
+
         if (fusion && (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_NORM_MUL || ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_NORM_MUL_ADD)) {
             n_fuse = n;
 
@@ -5621,6 +5636,54 @@ int ggml_metal_op_hc_gate_fused(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_dispatch_threadgroups(enc, (n + nth - 1)/nth, 1, 1, nth, 1, 1);
 
     return 4;
+}
+
+// Dispatch kernel_rms_norm_mul_mv_f16_f32 for the matched rms_norm -> mul_mat pair. idx points at the
+// rms_norm; its (otherwise unused) dst holds the per-threadgroup partials. Returns 0 if the device
+// cannot run the kernel's 1024-thread threadgroups (the caller then encodes the ops separately).
+int ggml_metal_op_rms_norm_mul_mv_fused(ggml_metal_op_t ctx, int idx) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    ggml_tensor * norm = ctx->node(idx + 0);
+    ggml_tensor * mm   = ctx->node(idx + 1);
+
+    const ggml_tensor * x = norm->src[0];
+    const ggml_tensor * w = mm->src[0];
+
+    auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_mqa_named(lib, "kernel_rms_norm_mul_mv_f16_f32");
+    if (ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < 1024) {
+        return 0;
+    }
+
+    // the encode loop pre-checked the rms_norm only, check the mul_mat too
+    if (!ggml_metal_op_concurrency_check(ctx, mm)) {
+        ggml_metal_op_concurrency_reset(ctx);
+    }
+
+    float eps;
+    memcpy(&eps, norm->op_params, sizeof(float));
+
+    ggml_metal_kargs_rms_norm_mul_mv args = {
+        /*.ne00 =*/ (int32_t) x->ne[0],
+        /*.ne01 =*/ (int32_t) w->ne[1],
+        /*.nb01 =*/ w->nb[1],
+        /*.eps  =*/ eps,
+    };
+
+    GGML_ASSERT((x->ne[0]/256)*w->ne[1]*sizeof(float) <= ggml_nbytes(norm));
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),    1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),    2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(norm), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm),   4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_device_get_counter(ctx->dev, ctx->node_idx(idx)), 5);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, x->ne[0]/256, 1, 1, 1024, 1, 1);
+
+    return 2;
 }
 
 int ggml_metal_op_snake_fused(ggml_metal_op_t ctx, int idx) {

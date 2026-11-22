@@ -44,6 +44,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
     GGML_METAL_FUSION_HC_GATE,      // MUL + ADD + SIGMOID + SCALE (DeepSeek-V4 hyper-connection gates)
+    GGML_METAL_FUSION_RMS_NORM_MUL_MV, // RMS_NORM + MUL_MAT f16 for one row (DeepSeek-V4 hyper-connection mixes)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

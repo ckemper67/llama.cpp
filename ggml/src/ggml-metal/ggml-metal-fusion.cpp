@@ -388,6 +388,43 @@ static bool ggml_metal_fusion_check_hc_gate(
         ggml_is_contiguous(scl);
 }
 
+// RMS_NORM + MUL_MAT for a single row with a few-row f16 matrix: the DeepSeek-V4 hyper-connection
+// mixes rms_norm(flat[16384]) @ hc_fn[16384, 24]; kernel_rms_norm_mul_mv_f16_f32 splits K by 256.
+// The two nodes differ in shape, so the generic element-wise chain check does not apply
+// (unsafe = true) and the subgraph check runs here.
+static bool ggml_metal_fusion_check_rms_norm_mul_mv(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(mode);
+
+    // opt-in with GGML_METAL_FUSION_HC_MIX=1: ~0.9 ms per decode step faster with concurrency disabled,
+    // but with concurrency the unfused pair already overlaps its neighbors and the fusion measured no gain
+    static const bool enabled = getenv("GGML_METAL_FUSION_HC_MIX") && atoi(getenv("GGML_METAL_FUSION_HC_MIX")) != 0;
+    if (!enabled) {
+        return false;
+    }
+
+    const ggml_tensor * norm = nodes[0];
+    const ggml_tensor * mm   = nodes[1];
+    const ggml_tensor * x    = norm->src[0];
+    const ggml_tensor * w    = mm->src[0];
+
+    const int64_t K = x->ne[0];
+
+    return mm->src[1] == norm &&
+        x->type == GGML_TYPE_F32 && norm->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F16 &&
+        ggml_nrows(x) == 1 && ggml_is_contiguous(x) && ggml_is_contiguous(norm) &&
+        K % 256 == 0 && w->ne[0] == K && w->ne[1] <= 32 && w->ne[2] == 1 && w->ne[3] == 1 &&
+        w->nb[0] == sizeof(ggml_fp16_t) && w->nb[1] % 8 == 0 &&
+        ggml_nrows(mm) == 1 && ggml_is_contiguous(mm) &&
+        // the norm output is used by the mul_mat only and is not a graph output
+        ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 2, fusion->ops.data(), &node_idxs[idx + 1], 1);
+}
+
 #define GGML_METAL_TOPK_MOE_MAX_EXPERTS 1024
 
 static const std::vector<ggml_op> ops_topk_moe = {
@@ -875,6 +912,7 @@ static const std::vector<ggml_op> ops_add_6 = { GGML_OP_ADD, GGML_OP_ADD, GGML_O
 static const std::vector<ggml_op> ops_add_7 = { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_OP_SQR, GGML_OP_MUL, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_hc_gate = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
+static const std::vector<ggml_op> ops_rms_norm_mul_mv = { GGML_OP_RMS_NORM, GGML_OP_MUL_MAT };
 
 static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
 
@@ -928,6 +966,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SNAKE, ops_snake, {}, false, ggml_metal_fusion_check_snake },
 
     { GGML_METAL_FUSION_HC_GATE, ops_hc_gate, {}, false, ggml_metal_fusion_check_hc_gate },
+    { GGML_METAL_FUSION_RMS_NORM_MUL_MV, ops_rms_norm_mul_mv, {}, true, ggml_metal_fusion_check_rms_norm_mul_mv },
 
     { GGML_METAL_FUSION_GDN_CACHE, ops_gdn_cache, {}, true, ggml_metal_fusion_check_gdn_cache },
 

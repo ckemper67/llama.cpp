@@ -564,6 +564,13 @@ typedef struct {
 } ggml_metal_kargs_hc_gate;
 
 typedef struct {
+    int32_t  ne00; // K: norm row width = matrix row width
+    int32_t  ne01; // N: matrix rows (outputs), <= 32
+    uint64_t nb01; // matrix row stride (bytes)
+    float    eps;
+} ggml_metal_kargs_rms_norm_mul_mv;
+
+typedef struct {
     int32_t  d;
     int32_t  n_blocks;
     int32_t  n_state;

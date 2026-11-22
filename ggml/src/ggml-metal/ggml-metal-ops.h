@@ -99,6 +99,7 @@ int ggml_metal_op_conv_transpose_1d (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_conv_transpose_2d (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_col2im_1d         (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_hc_gate_fused(ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_rms_norm_mul_mv_fused(ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_dsv4_comp_pool(ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_snake_fused       (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_upscale           (ggml_metal_op_t ctx, int idx);

@@ -951,6 +951,10 @@ struct ggml_metal_device {
 
     // virtual address for GPU memory allocations
     atomic_uintptr_t addr_virt;
+
+    // zero-initialized counters for kernels whose last threadgroup finishes the work (each such kernel
+    // resets its counter before it exits); one slot per graph node index modulo GGML_METAL_N_COUNTERS
+    id<MTLBuffer> mtl_counters;
 };
 
 //
@@ -1157,6 +1161,9 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 }
 
                 dev->addr_virt = 0x000000400ULL;
+
+                dev->mtl_counters = [dev->mtl_device newBufferWithLength:GGML_METAL_N_COUNTERS*sizeof(uint32_t) options:MTLResourceStorageModeShared];
+                memset(dev->mtl_counters.contents, 0, GGML_METAL_N_COUNTERS*sizeof(uint32_t));
 
                 dev->props.device = device;
 
@@ -1420,6 +1427,11 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
             dev->mtl_queue = nil;
         }
 
+        if (dev->mtl_counters) {
+            [dev->mtl_counters release];
+            dev->mtl_counters = nil;
+        }
+
         if (dev->mtl_device) {
             [dev->mtl_device release];
             dev->mtl_device = nil;
@@ -1435,6 +1447,12 @@ void * ggml_metal_device_get_obj(ggml_metal_device_t dev) {
 
 void * ggml_metal_device_get_queue(ggml_metal_device_t dev) {
     return dev->mtl_queue;
+}
+
+struct ggml_metal_buffer_id ggml_metal_device_get_counter(ggml_metal_device_t dev, int slot) {
+    struct ggml_metal_buffer_id res = { (void *) dev->mtl_counters, (size_t) (slot % GGML_METAL_N_COUNTERS)*sizeof(uint32_t) };
+
+    return res;
 }
 
 ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev) {

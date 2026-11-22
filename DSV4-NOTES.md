@@ -163,3 +163,24 @@ Search: K=1024 splitk with 7 kernel ops runs > 15 min (was 20 s with 5 ops, mlp 
   288 s - the best graphs are predicted at ~9.95-10.6 us, just over 1.25x the floor estimate; round 1
   (14.36) streams them first (cheapest estimate 9.95 us, 18 graphs). 479 graphs after 87 min, round
   5. Next: start the budget higher (1.5x) to skip the empty round; profile the streamed order.
+- Like-for-like check (~/work/dsv4-kern/llama_hc/hcbench.c: llama.cpp's own kernels, 200 dependent
+  repetitions per graph, 8 rotated x/W copies, GGML_METAL_CONCURRENCY_DISABLE=1, GPU span from
+  GGML_METAL_GPU_TIME): K=16384 RMS_NORM 7.74 + MUL_MAT 7.79 = 15.5 us per pair; K=1024 7.2 us;
+  a 32-element op alone 3.8 us (per dependent dispatch). Mirage mgrun, same session: 10.4 us
+  (mugraph_84) and 3.8 us (K=1024). Mirage wins by ~5 us per call (~0.44 ms per decode step at 86
+  calls). The earlier "~8.4 us work" subtracted a harness floor per op; that latency is paid per
+  dependent dispatch in the real graph too.
+- Port (kernel_rms_norm_mul_mv_f16_f32, fusion GGML_METAL_FUSION_RMS_NORM_MUL_MV, opt-in with
+  GGML_METAL_FUSION_HC_MIX=1): mugraph_84's structure in ggml-metal - K/256 threadgroups of 1024
+  threads, each recomputes the row's sum of squares, each simdgroup n < N dots a 256-wide slice,
+  partials go to the norm's (now dead) dst, the last threadgroup (atomic counter in a persistent
+  zeroed device buffer, one slot per node index, self-resetting) sums them. hcbench: K=16384 N=24
+  9.17 vs 15.54 us, N=4 8.70 vs 15.49, K=1024 6.58 vs 7.14; max rel err vs f64 1.6e-5 (unfused
+  2.35e-5). Fires 87x per decode step (86 hc_fn mixes + the output HC).
+  End to end, d=4096 tg32, interleaved: concurrency on (default) busy 33.07 -> 33.05 ms, tg
+  28.46 -> 28.35 (3 rounds, noise); concurrency off 38.16 -> 37.28 ms (-0.88 ms), tg 24.98 -> 25.66.
+  Serial op profile: 87 RMS_NORM (~11.4 us each) + hc MUL_MAT 1126 us -> fused 1171 us, op sum
+  47.06 -> 46.02 ms. So the fusion removes ~1 ms of serial work, but in the concurrent graph the
+  unfused pair already overlaps its neighbors and that latency was hidden. Left opt-in; not
+  checked with KLD/greedy on the model (kernel-level error only). Lesson: the like-for-like bench
+  must use the real graph's concurrency, not dependent serial dispatches.
