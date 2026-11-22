@@ -350,7 +350,10 @@ static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
             continue;
         }
 
-        if (mr.p0 < cmp.p1 && mr.p1 >= cmp.p0) {
+        // [p0, p1) is half-open: ranges that only touch (one ends where the other begins) do not overlap.
+        // with >= here, adjacent allocations (common with the linear allocator) forced barriers, e.g. the
+        // DSV4 MoE up projection waited for gate because its input buffer ends where gate's output begins
+        if (mr.p0 < cmp.p1 && mr.p1 > cmp.p0) {
             if (mrs->debug > 2) {
                 GGML_LOG_DEBUG("%s: the %s range buf=%lld, [%lld, %lld) overlaps with a previous %s range buf=%lld, [%lld, %lld)\n",
                         __func__,
@@ -433,7 +436,18 @@ struct node_info {
     }
 };
 
-static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node_info> & nodes) {
+// a packed MUL_MAT + ADD with nothing between them (the ADD consumes the mat-mul) - the reorder may hoist the
+// mat-mul without the ADD
+static bool ggml_metal_node_is_mul_mat_add(const node_info & node) {
+    if (node.op() != GGML_OP_MUL_MAT || node.fused.size() != 1) {
+        return false;
+    }
+    const ggml_tensor * add = node.fused[0];
+    return add->op == GGML_OP_ADD && (add->src[0] == node.node || add->src[1] == node.node);
+}
+
+// nodes may grow: a split pack appends its hoisted head
+static std::vector<int> ggml_metal_graph_optimize_reorder(std::vector<node_info> & nodes) {
     // helper to add node src and dst ranges
     const auto & h_add = [](ggml_mem_ranges_t mrs, const node_info & node) {
         // only external sources matter: sources produced by the fused group are internal
@@ -542,6 +556,9 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
 
     const int n = nodes.size();
 
+    // split packs append to nodes: no reallocation, node0 and node1 below are references into it
+    nodes.reserve(2*n);
+
     std::vector<int> res;
     res.reserve(n);
 
@@ -599,6 +616,22 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
 
                     // mark as used, so we skip re-processing it later
                     used[i1] = true;
+                } else if (ggml_metal_node_is_mul_mat_add(node1) &&
+                           h_check(mrs0, node_info{ node1.node, {} }) && h_check(mrs1, node_info{ node1.node, {} })) {
+                    // the ADD is what blocks the pack (its other operand is still pending): hoist the mat-mul alone
+                    // and leave the ADD (with any views) in place. the fused add saves one small op at 2-16 rows and
+                    // nothing at one row, less than overlapping the mat-mul (DSV4: the shared expert's ffn_down with
+                    // the routed experts). only hazards decide, so every row count gets the same order
+                    node_info head = { node1.node,     {} };
+                    node_info tail = { node1.fused[0], {} };
+
+                    h_add(mrs0, head);
+                    nodes.push_back(head);
+                    used.push_back(true);
+                    res.push_back((int) nodes.size() - 1);
+
+                    nodes[i1] = tail;
+                    h_add(mrs1, nodes[i1]);
                 } else {
                     // expand the set of nodes that haven't been processed yet
                     h_add(mrs1, node1);

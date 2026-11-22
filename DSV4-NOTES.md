@@ -199,3 +199,22 @@ Search: K=1024 splitk with 7 kernel ops runs > 15 min (was 20 s with 5 ops, mlp 
   0.0080 +- 0.0007), same top 96.4 vs 96.6%; greedy 128 on prompt4k byte-identical. Now on by
   default (GGML_METAL_FUSION_HC_MIX=0 disables).
   Lesson: a new fusion pattern also changes the optimizer's packing; check the segment count.
+- Small-segment chains, step 1 (segment profile, d=4096): the critical path is 430 weight/attention
+  segments (25.1 ms) + 1107 small latency-bound segments (11.2 ms profiled, ~8.6 ms real).
+  Two scheduling fixes, no math change:
+  - ggml_mem_ranges_check treated [p0, p1) ranges that only touch as overlapping (p1 >= p0).
+    The linear allocator places buffers back to back, so the encoder put false barriers between
+    independent ops, e.g. the MoE up projection after gate (its input ends where gate's output
+    begins). Now p1 > p0. Upstream has the same test.
+  - The reorder packs MUL_MAT + ADD at every row count (so ubatch sizes share one order and one
+    allocation; test-metal-graph-optimize checks it), but the packed ffn_shexp + ffn_out could not
+    be hoisted past the routed experts' output sum (ffn_out reads it): one serial segment per layer.
+    The reorder now splits a blocked pack when the mat-mul alone could move: the mat-mul is hoisted,
+    the ADD stays. Hazards only, so the order is still row-independent; the ADD no longer fuses
+    there (one small op at 2-16 rows, nothing at one row).
+    (Not packing at src1 rows == 1 measured -0.60 ms instead of -0.29, but breaks the shared order.)
+  Segments 1537 -> 1494, profile sum 36.22 -> 35.85 ms. End to end d=4096 tg32, 3 interleaved
+  rounds: busy 32.43 -> 32.13 ms (-0.29 ms, -0.9%); pp512 277.8 -> 283.5 (+2.0%, the half-open
+  fix). Greedy 128 byte-identical, decode KLD identical (0.008388).
+  Lesson: an encoder barrier the reorder did not plan comes from real addresses (allocation);
+  GGML_METAL_GRAPH_DEBUG=3 prints the overlapping ranges.
