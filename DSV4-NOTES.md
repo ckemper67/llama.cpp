@@ -290,3 +290,12 @@ Search: K=1024 splitk with 7 kernel ops runs > 15 min (was 20 s with 5 ops, mlp 
   d=4096 tg32, 3 interleaved rounds: busy 29.44 -> 29.34 ms (-0.09 ms, -0.3%, every round).
   Greedy 128 identical twice (to the comp-pool build), decode KLD 0.008414 twice, batched
   perplexity 3.7813 twice.
+- Small-segment chains, step 8: LIGHTNING_INDEXER in decode. kernel_lightning_indexer tiles 64 keys
+  per threadgroup (16 threadgroups at 1024 keys) and walks the 64 heads in 8 serial steps (stage Q,
+  barrier, 8x8 products, barrier). kernel_lightning_indexer_dec (one or two query tokens): one
+  threadgroup per 8 keys, one simdgroup per 8-head tile, all tiles at once; the same tile products,
+  then one lane per key sums ReLU(qk)*w over the heads in the original order, so the scores are
+  bit-identical. 36 -> 16.3 us (segment profile, 21 sites). test-backend-ops LIGHTNING_INDEXER
+  192/192; prefill keeps the batched kernel.
+  d=4096 tg32, 3 interleaved rounds: busy 29.31 -> 29.07 ms (-0.25 ms, -0.8%); pp512 unchanged.
+  Greedy 128 and decode KLD identical, each twice.

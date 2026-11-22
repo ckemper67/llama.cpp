@@ -1512,11 +1512,30 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m),  4);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
 
+    // decode (one or two query tokens): one threadgroup per 8 keys with all head tiles at once
+    const int nh = (int) q->ne[1];
+    if (q->ne[2] <= 2 && nh % OP_LIGHTNING_INDEXER_NHPTG == 0 && nh <= 256) {
+        auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, true);
+
+        const int    nsg  = nh/OP_LIGHTNING_INDEXER_NHPTG;
+        const size_t smem = sizeof(uint16_t)*(OP_LIGHTNING_INDEXER_NKPSG + nh)*OP_LIGHTNING_INDEXER_DK +
+                            sizeof(float)*(nh + nh*OP_LIGHTNING_INDEXER_NKPSG);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(smem, 16), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc,
+                (k->ne[2] + OP_LIGHTNING_INDEXER_NKPSG - 1)/OP_LIGHTNING_INDEXER_NKPSG,
+                q->ne[2], q->ne[3], 32, nsg, 1);
+
+        return 1;
+    }
+
     const int nsg   = OP_LIGHTNING_INDEXER_NSG;
     const int nkptg = OP_LIGHTNING_INDEXER_NKPSG*nsg;
     const int nbptg = OP_LIGHTNING_INDEXER_NBPTG;
 
-    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op);
+    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, false);
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
     ggml_metal_encoder_dispatch_threadgroups(enc,

@@ -558,6 +558,140 @@ template [[host_name("kernel_lightning_indexer_q5_0")]] kernel kernel_lightning_
 template [[host_name("kernel_lightning_indexer_q5_1")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q5_1, 2, dequantize_q5_1>;
 template [[host_name("kernel_lightning_indexer_q8_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q8_0, 2, dequantize_q8_0>;
 
+// lightning indexer for a few query tokens (decode): one threadgroup per 8 keys with one simdgroup per 8 query
+// heads, so all head tiles run at once instead of one after another. The tile products are the ones of
+// kernel_lightning_indexer, and one lane per key then sums ReLU(qk)*w over the heads in the same order, so the
+// scores are bit-identical. Needs NH % 8 == 0 and NH <= 256.
+template<
+    typename kd4x4_t,
+    short nl_k,
+    void (*deq_k)(device const kd4x4_t *, short, thread half4x4 &)>
+kernel void kernel_lightning_indexer_dec(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        threadgroup  half * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3  ntg[[threads_per_threadgroup]]) {
+    constexpr short DK    = OP_LIGHTNING_INDEXER_DK;
+    const     short NH    = FC_lightning_indexer_nh;
+    constexpr short NHPTG = OP_LIGHTNING_INDEXER_NHPTG; // heads per simdgroup tile
+    constexpr short NKPSG = OP_LIGHTNING_INDEXER_NKPSG; // keys per threadgroup
+
+    constexpr short DK4  = DK/4;
+    constexpr short DK8  = DK/8;
+    constexpr short DK16 = DK/16;
+
+    const short NTG = ntg.x*ntg.y;
+
+    const int i_stream = tgpig.z;
+    const int i_kv     = tgpig.x*NKPSG;
+
+    threadgroup half    * sk   = shmem;                                 // [NKPSG][DK]
+    threadgroup half4x4 * sk4x4 = (threadgroup half4x4 *) sk;
+    threadgroup half4   * sq4  = (threadgroup half4 *) (sk + NKPSG*DK); // [NH][DK]
+    threadgroup half    * sq   = (threadgroup half  *) sq4;
+    threadgroup float   * sw   = (threadgroup float *) (sq + NH*DK);    // [NH]
+    threadgroup float   * sqk  = sw + NH;                               // [NH/NHPTG][NHPTG][NKPSG]
+
+    for (short i = tiitg; i < NKPSG*DK16; i += NTG) {
+        const short ik  = i/DK16;
+        const short i16 = i%DK16;
+
+        half4x4 tmp;
+
+        if (i_kv + ik < args.n_kv) {
+            device const kd4x4_t * kr = (device const kd4x4_t *) (k + (i_kv + ik)*args.nbk2 + i_stream*args.nbk3);
+
+            deq_k(kr + i16/nl_k, i16%nl_k, tmp);
+        } else {
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                tmp[j] = half4(0.0h);
+            }
+        }
+
+        sk4x4[i] = tmp;
+    }
+
+    const int ib = tgpig.y; // one query token per threadgroup row
+    {
+        device const char * pq = q + ib*args.nbq2 + i_stream*args.nbq3;
+        device const char * pw = w + ib*args.nbw1 + i_stream*args.nbw3;
+
+        for (short i = tiitg; i < NH*DK4; i += NTG) {
+            const short ih = i/DK4;
+            const short i4 = i%DK4;
+
+            device const float4 * q4 = (device const float4 *) (pq + ih*args.nbq1);
+
+            sq4[ih*DK4 + i4] = half4(q4[i4]);
+        }
+        for (short i = tiitg; i < NH; i += NTG) {
+            sw[i] = ((device const float *) pw)[i];
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // simdgroup s: heads [8*s, 8*s + 8) x the 8 keys
+        {
+            simdgroup_float8x8 mqk = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+            FOR_UNROLL (short i = 0; i < DK8; ++i) {
+                simdgroup_half8x8 mk;
+                simdgroup_half8x8 mq;
+
+                simdgroup_load(mk, sk + 8*i, DK, 0, true);
+                simdgroup_load(mq, sq + sgitg*NHPTG*DK + 8*i, DK, 0, false);
+                simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+            }
+
+            simdgroup_store(mqk, sqk + sgitg*NHPTG*NKPSG, NKPSG, 0, false);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // one lane per key: ReLU, head weight, summed over the heads in order
+        if (sgitg == 0 && tiisg < NKPSG) {
+            float score = 0.0f;
+            for (short t = 0; t < NH/NHPTG; ++t) {
+                threadgroup const float * pqk = sqk + t*NHPTG*NKPSG;
+                FOR_UNROLL (short ih = 0; ih < NHPTG; ++ih) {
+                    score += max(pqk[ih*NKPSG + tiisg], 0.0f)*sw[t*NHPTG + ih];
+                }
+            }
+
+            const int ik = i_kv + tiisg;
+            if (ik < args.n_kv) {
+                device const half  * pm = (device const half  *) (m   + ib*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
+                device       float * pd = (device       float *) (dst + ib*args.nb1  + i_stream*args.nb3);
+
+                pd[ik] = score + (float) pm[ik];
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_lightning_indexer_dec<half4x4, 1, dequantize_f16>) kernel_lightning_indexer_dec_t;
+
+template [[host_name("kernel_lightning_indexer_dec_f32")]]  kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<float4x4, 1, dequantize_f32>;
+template [[host_name("kernel_lightning_indexer_dec_f16")]]  kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<half4x4,  1, dequantize_f16>;
+
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_lightning_indexer_dec_bf16")]] kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<bfloat4x4, 1, dequantize_bf16>;
+#endif
+
+template [[host_name("kernel_lightning_indexer_dec_q4_0")]] kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<block_q4_0, 2, dequantize_q4_0>;
+template [[host_name("kernel_lightning_indexer_dec_q4_1")]] kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<block_q4_1, 2, dequantize_q4_1>;
+template [[host_name("kernel_lightning_indexer_dec_q5_0")]] kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<block_q5_0, 2, dequantize_q5_0>;
+template [[host_name("kernel_lightning_indexer_dec_q5_1")]] kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<block_q5_1, 2, dequantize_q5_1>;
+template [[host_name("kernel_lightning_indexer_dec_q8_0")]] kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<block_q8_0, 2, dequantize_q8_0>;
+
 // decode attention for one query token with many query heads per K/V head (DeepSeek-V4: 64 heads on
 // one KV head, head size 512, K == V). the vec kernel walks the keys once per query head; here a
 // threadgroup takes 8 query heads of one KV head and a contiguous range of 16-key blocks (one of nwg
