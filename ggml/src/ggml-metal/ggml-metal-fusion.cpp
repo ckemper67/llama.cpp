@@ -388,6 +388,59 @@ static bool ggml_metal_fusion_check_hc_gate(
         ggml_is_contiguous(scl);
 }
 
+// DSV4_HC_PRE + RMS_NORM + MUL: the hyper-connection pre mix of the 4 streams followed by the layer norm;
+// kernel_dsv4_hc_pre_rms_norm_mul_f32 runs one threadgroup per token with one float4 per thread. Not packed for
+// the graph optimizer (STRUCTURAL), so the reorder is unchanged; the three nodes are adjacent there anyway
+static bool ggml_metal_fusion_check_dsv4_hc_pre_norm(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return false;
+    }
+
+    // GGML_METAL_FUSION_HC_PRE_NORM=0 disables (A/B)
+    static const bool enabled = !(getenv("GGML_METAL_FUSION_HC_PRE_NORM") && atoi(getenv("GGML_METAL_FUSION_HC_PRE_NORM")) == 0);
+    if (!enabled) {
+        return false;
+    }
+
+    const ggml_tensor * hc   = nodes[0];
+    const ggml_tensor * norm = nodes[1];
+    const ggml_tensor * mul  = nodes[2];
+
+    const ggml_tensor * x = hc->src[0];
+    const ggml_tensor * w = hc->src[1];
+
+    if (norm->src[0] != hc || (mul->src[0] != norm && mul->src[1] != norm)) {
+        return false;
+    }
+    const ggml_tensor * nw = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+
+    const int64_t n_embd = x->ne[0];
+
+    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || nw->type != GGML_TYPE_F32 ||
+        hc->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (x->ne[1] != 4 || x->ne[3] != 1 || n_embd % 4 != 0 || n_embd/4 > 1024 ||
+        x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 || x->nb[2] % 16 != 0) {
+        return false;
+    }
+    // y is [n_embd, n_tokens]; the norm weight is one contiguous row broadcast over the tokens
+    if (hc->ne[0] != n_embd || hc->ne[1] != x->ne[2] || hc->ne[2] != 1 || hc->ne[3] != 1 ||
+        !ggml_are_same_shape(norm, hc) || !ggml_are_same_shape(mul, hc) ||
+        nw->ne[0] != n_embd || ggml_nrows(nw) != 1 || !ggml_is_contiguous(nw) || !ggml_is_contiguous_rows(mul) ||
+        mul->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), &node_idxs[idx + 2], 1);
+}
+
 // RMS_NORM + MUL_MAT for a single row with a few-row f16 matrix: the DeepSeek-V4 hyper-connection
 // mixes rms_norm(flat[16384]) @ hc_fn[16384, 24]; kernel_rms_norm_mul_mv_f16_f32 splits K by 256.
 // The two nodes differ in shape, so the generic element-wise chain check does not apply
@@ -916,6 +969,7 @@ static const std::vector<ggml_op> ops_add_6 = { GGML_OP_ADD, GGML_OP_ADD, GGML_O
 static const std::vector<ggml_op> ops_add_7 = { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_OP_SQR, GGML_OP_MUL, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_hc_gate = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
+static const std::vector<ggml_op> ops_dsv4_hc_pre_norm = { GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_rms_norm_mul_mv = { GGML_OP_RMS_NORM, GGML_OP_MUL_MAT };
 
 static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
@@ -971,6 +1025,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_HC_GATE, ops_hc_gate, {}, false, ggml_metal_fusion_check_hc_gate },
     { GGML_METAL_FUSION_RMS_NORM_MUL_MV, ops_rms_norm_mul_mv, {}, true, ggml_metal_fusion_check_rms_norm_mul_mv },
+    { GGML_METAL_FUSION_DSV4_HC_PRE_NORM, ops_dsv4_hc_pre_norm, {}, true, ggml_metal_fusion_check_dsv4_hc_pre_norm },
 
     { GGML_METAL_FUSION_GDN_CACHE, ops_gdn_cache, {}, true, ggml_metal_fusion_check_gdn_cache },
 

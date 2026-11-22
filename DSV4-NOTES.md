@@ -218,3 +218,17 @@ Search: K=1024 splitk with 7 kernel ops runs > 15 min (was 20 s with 5 ops, mlp 
   fix). Greedy 128 byte-identical, decode KLD identical (0.008388).
   Lesson: an encoder barrier the reorder did not plan comes from real addresses (allocation);
   GGML_METAL_GRAPH_DEBUG=3 prints the overlapping ranges.
+- Small-segment chains, step 2: DSV4_HC_PRE + RMS_NORM + MUL fused (kernel_dsv4_hc_pre_rms_norm_mul_f32,
+  GGML_METAL_FUSION_HC_PRE_NORM=0 disables): one threadgroup per token, the thread count of
+  ggml_metal_op_norm, y kept in registers. Fires at all 86 sites (attn and ffn); the chain is adjacent
+  after the reorder, so it is not packed (STRUCTURAL false). Segments 1494 -> 1411.
+  Bit-identical to the separate kernels (hcpre_eq.c in ~/work/dsv4-kern/llama_hc: fused vs
+  GGML_METAL_FUSION_HC_PRE_NORM=0 output, cmp): fast math had computed (y*w)*scale instead of
+  (y*scale)*w (found by emulating candidate orders in float32); #pragma clang fp reassociate(off)
+  on the store fixes it. Greedy 128 byte-identical, decode KLD identical (0.008388).
+  First version: busy -0.04 ms only - the profile overstates a removed segment (each profiled
+  segment carries ~2.3 us of encoder overhead), and the one-threadgroup fused kernel did 16 strided
+  scalar loads per thread (11.5 us). One float4 per stream: 9.1 us; d=4096 tg32, 3 interleaved
+  rounds: busy 32.16 -> 31.86 ms (-0.30 ms, -0.9%). pp512 unchanged (284.0).
+  Lesson: in the small segments the kernel's own latency (one threadgroup, load pattern) is most of
+  the cost, not the barrier; profiled time minus ~2.3 us is the real time of a segment.
