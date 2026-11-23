@@ -30,10 +30,31 @@ _E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, 
 _EXPERT_CHUNK_ROWS = 128
 
 
-def _dequant_expert_chunk(weight: Callable[[], Tensor], scale: Callable[[], Tensor], amax: Callable[[], Tensor] | None, denominator: Callable[[], Tensor] | None, name: str, expert: int, rows: slice) -> np.ndarray:
-    # Fresh lazy tensors release their mappings after each chunk instead of caching the layer.
-    packed = LazyTorchTensor.to_eager(weight().view(torch.uint8)[expert, rows]).numpy()
-    scales = LazyTorchTensor.to_eager(scale().view(torch.uint8)[expert, rows]).numpy()
+class _ExpertSource:
+    """A packed expert tensor and its scale, mapped once for all of the tensor's chunks and unmapped after its last one.
+
+    Mapping the whole tensor for every chunk costs tens of milliseconds per mapping (about 60 ms for 170 MB on macOS),
+    which made the conversion take hours; one mapping per tensor still keeps at most one layer mapped."""
+
+    def __init__(self, weight: Callable[[], Tensor], scale: Callable[[], Tensor], n_chunks: int):
+        self._weight, self._scale, self._n_chunks = weight, scale, n_chunks
+        self._arrays: tuple[np.ndarray, np.ndarray] | None = None
+        self._left = 0
+
+    def rows(self, expert: int, rows: slice) -> tuple[np.ndarray, np.ndarray]:
+        if self._arrays is None:
+            self._arrays = tuple(LazyTorchTensor.to_eager(gen().view(torch.uint8)).numpy() for gen in (self._weight, self._scale))  # type: ignore[assignment]
+            self._left = self._n_chunks
+        assert self._arrays is not None
+        packed, scales = (a[expert, rows].copy() for a in self._arrays)
+        self._left -= 1
+        if self._left == 0:
+            self._arrays = None
+        return packed, scales
+
+
+def _dequant_expert_chunk(source: _ExpertSource, amax: Callable[[], Tensor] | None, denominator: Callable[[], Tensor] | None, name: str, expert: int, rows: slice) -> np.ndarray:
+    packed, scales = source.rows(expert, rows)
     if amax is not None:
         block_scale = _E4M3[scales]
         if np.isnan(block_scale).any():
@@ -65,18 +86,21 @@ def _dequant_expert_chunk(weight: Callable[[], Tensor], scale: Callable[[], Tens
     return values
 
 
-def _pack_nvfp4_expert_chunk(weight: Callable[[], Tensor], scale: Callable[[], Tensor], name: str, expert: int, rows: slice) -> np.ndarray:
+def _pack_nvfp4_expert_chunk(source: _ExpertSource, name: str, expert: int, rows: slice) -> np.ndarray:
     # Lossless repack into block_nvfp4; the per-expert amax/denominator becomes the .scale tensor.
-    packed = LazyTorchTensor.to_eager(weight().view(torch.uint8)[expert, rows])
-    scales = LazyTorchTensor.to_eager(scale()[expert, rows])
-    s = scales.view(torch.uint8).numpy()
+    packed, s = source.rows(expert, rows)
     if np.any((s & 0x7F) == 0x7F):
         raise ValueError(f"Inkling2: {name}_scale expert {expert}: E4M3FN NaN")
     if np.any(s & 0x80):
         # block_nvfp4 stores unsigned E4M3 scales
         raise ValueError(f"Inkling2: {name}_scale expert {expert}: negative E4M3 block scale")
-    raw, _ = ModelBase._nvfp4_pack(packed, scales)
-    return raw
+    # same layout as ModelBase._nvfp4_pack: 4 scales then 32 bytes per 64 weights, and within each 16-weight
+    # sub-block the low nibbles hold weights 0..7 and the high nibbles weights 8..15
+    n_rows, n_blocks = s.shape
+    vals = np.stack([packed & 0x0F, packed >> 4], axis=-1).reshape(n_rows, n_blocks, 16)
+    qs = vals[:, :, :8] | (vals[:, :, 8:] << 4)
+    raw = np.concatenate([s.reshape(n_rows, n_blocks // 4, 4), qs.reshape(n_rows, n_blocks // 4, 32)], axis=-1)
+    return raw.reshape(n_rows, -1)
 
 
 def _is_inkling2(dir_model: Path) -> bool:
@@ -184,6 +208,8 @@ class Inkling2Model(TextModel):
             # with the default outtype, NVFP4 experts are repacked as NVFP4 (cols is a multiple of the 64-weight block)
             native = nvfp4 and self._outtype_auto and cols % 64 == 0
             chunks: list[Callable[[], np.ndarray]] = []
+            n_chunks = experts * (2 if w13 else 1) * -(-(rows // 2 if w13 else rows) // _EXPERT_CHUNK_ROWS)
+            source = _ExpertSource(weight, scale, n_chunks)
             for expert in range(experts):
                 for half in range(2 if w13 else 1):
                     for start in range(0, rows // 2 if w13 else rows, _EXPERT_CHUNK_ROWS):
@@ -191,9 +217,10 @@ class Inkling2Model(TextModel):
                         # The same packed row slice selects the weight and its scale groups.
                         row_slice = slice(2 * start + half, 2 * stop + half, 2) if w13 else slice(start, stop)
                         if native:
-                            chunks.append(partial(_pack_nvfp4_expert_chunk, weight, scale, name, expert, row_slice))
+                            chunks.append(partial(_pack_nvfp4_expert_chunk, source, name, expert, row_slice))
                         else:
-                            chunks.append(partial(_dequant_expert_chunk, weight, scale, amax, denominator, name, expert, row_slice))
+                            chunks.append(partial(_dequant_expert_chunk, source, amax, denominator, name, expert, row_slice))
+            assert len(chunks) == n_chunks
             if native:
                 assert amax is not None and denominator is not None
                 byte_shape = gguf.quant_shape_to_byte_shape(shape, gguf.GGMLQuantizationType.NVFP4)
