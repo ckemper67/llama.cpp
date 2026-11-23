@@ -378,6 +378,108 @@ void dequantize_mxfp4_t4(device const block_mxfp4 * xb, short il, thread type4 &
     reg[3] = d * kvalues_mxfp4_f[(q2[4*il4 + 3] >> shr) & 0x0F];
 }
 
+// decode the E2M1 value in the low nibble of n, scaled by 2^-14, without a lookup table: the 3 magnitude bits
+// land in the fp16 exponent/mantissa (e=0 gives the 0.5 subnormal). same decode as MLX's fp4_e2m1
+static inline half mxfp4_dq1(uint32_t n) {
+    const half c = as_type<half>(ushort((n & 7) << 9));
+    return (n & 8) ? -c : c;
+}
+
+// low / high nibbles of the 4 bytes of w, in byte order, scaled by 2^-14
+static inline float4 mxfp4_lo4(uint32_t w) {
+    return float4(mxfp4_dq1(w), mxfp4_dq1(w >> 8), mxfp4_dq1(w >> 16), mxfp4_dq1(w >> 24));
+}
+
+static inline float4 mxfp4_hi4(uint32_t w) {
+    return float4(mxfp4_dq1(w >> 4), mxfp4_dq1(w >> 12), mxfp4_dq1(w >> 20), mxfp4_dq1(w >> 28));
+}
+
+// il is the 16-weight sub-block: the low nibbles of its 8 bytes are weights 0..7, the high nibbles weights 8..15.
+// blocks are 36 bytes, so the quant words are 4-byte aligned
+template <typename type4x4>
+void dequantize_nvfp4(device const block_nvfp4 * xb, short il, thread type4x4 & reg) {
+    device const uint32_t * q4 = (device const uint32_t *) (xb->qs + 8*il);
+
+    const uint32_t w0 = q4[0];
+    const uint32_t w1 = q4[1];
+
+    // 16384 undoes the 2^-14 of the decode
+    const float d = ue4m3_to_fp32(xb->d[il])*16384.0f;
+
+    reg = (type4x4) float4x4(d*mxfp4_lo4(w0), d*mxfp4_lo4(w1), d*mxfp4_hi4(w0), d*mxfp4_hi4(w1));
+}
+
+// il is the chunk of 4 weights, 4 chunks per sub-block
+template <typename type4>
+void dequantize_nvfp4_t4(device const block_nvfp4 * xb, short il, thread type4 & reg) {
+    const short is = il/4;
+    const short iw = il%4;
+
+    const uint32_t w = *((device const uint32_t *) (xb->qs + 8*is + 4*(iw%2)));
+
+    const float d = ue4m3_to_fp32(xb->d[is])*16384.0f;
+
+    reg = (type4) (d*(iw >= 2 ? mxfp4_hi4(w) : mxfp4_lo4(w)));
+}
+
+// 16 consecutive F8_E4M3 weights, the "block" of the F8_E4M3 matrix kernels
+typedef struct {
+    uint8_t qs[16];
+} block_f8x16;
+
+typedef struct {
+    uint8_t qs[4];
+} block_f8x4;
+
+template <typename type4x4>
+void dequantize_f8_e4m3(device const block_f8x16 * xb, short il, thread type4x4 & reg) {
+    device const uint32_t * q4 = (device const uint32_t *) xb->qs;
+
+    float4x4 reg_f;
+
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t w = q4[i];
+        reg_f[i] = 256.0f*float4(f8_e4m3_to_fp16_s8(w), f8_e4m3_to_fp16_s8(w >> 8), f8_e4m3_to_fp16_s8(w >> 16), f8_e4m3_to_fp16_s8(w >> 24));
+    }
+
+    reg = (type4x4) reg_f;
+}
+
+template <typename type4>
+void dequantize_f8_e4m3_t4(device const block_f8x4 * xb, short il, thread type4 & reg) {
+    const uint32_t w = *((device const uint32_t *) xb->qs);
+
+    reg = (type4) (256.0f*float4(f8_e4m3_to_fp16_s8(w), f8_e4m3_to_fp16_s8(w >> 8), f8_e4m3_to_fp16_s8(w >> 16), f8_e4m3_to_fp16_s8(w >> 24)));
+}
+
+// il is the 16-weight half of a 32-weight sub-block
+template <typename type4x4>
+void dequantize_mxfp8(device const block_mxfp8 * xb, short il, thread type4x4 & reg) {
+    device const uint32_t * q4 = (device const uint32_t *) (xb->qs[il/2] + 16*(il%2));
+
+    // 256 undoes the 2^-8 of the decode
+    const float d = e8m0_to_fp32(xb->e[il/2])*256.0f;
+
+    float4x4 reg_f;
+
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t w = q4[i];
+        reg_f[i] = d*float4(f8_e4m3_to_fp16_s8(w), f8_e4m3_to_fp16_s8(w >> 8), f8_e4m3_to_fp16_s8(w >> 16), f8_e4m3_to_fp16_s8(w >> 24));
+    }
+
+    reg = (type4x4) reg_f;
+}
+
+// il is the chunk of 4 weights, 8 chunks per sub-block
+template <typename type4>
+void dequantize_mxfp8_t4(device const block_mxfp8 * xb, short il, thread type4 & reg) {
+    const uint32_t w = *((device const uint32_t *) (xb->qs[il/8] + 4*(il%8)));
+
+    const float d = e8m0_to_fp32(xb->e[il/8])*256.0f;
+
+    reg = (type4) (d*float4(f8_e4m3_to_fp16_s8(w), f8_e4m3_to_fp16_s8(w >> 8), f8_e4m3_to_fp16_s8(w >> 16), f8_e4m3_to_fp16_s8(w >> 24)));
+}
+
 template <typename type4x4>
 void dequantize_q2_K(device const block_q2_K *xb, short il, thread type4x4 & reg) {
     const float d = xb->d;

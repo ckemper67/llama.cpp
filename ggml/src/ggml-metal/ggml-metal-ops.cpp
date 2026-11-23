@@ -1244,7 +1244,8 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
     auto pipeline = ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type);
 
     ggml_metal_kargs_get_rows args = {
-        /*.ne00t =*/ ggml_is_quantized(op->src[0]->type) ? ne00/16 : ne00,
+        // F8_E4M3 rows are dequantized in chunks of 16 like the quantized types
+        /*.ne00t =*/ ggml_is_quantized(op->src[0]->type) || op->src[0]->type == GGML_TYPE_F8_E4M3 ? ne00/16 : ne00,
         /*.ne00  =*/ ne00,
         /*.nb01  =*/ nb01,
         /*.nb02  =*/ nb02,
@@ -2775,6 +2776,9 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
            op->src[0]->type == GGML_TYPE_Q5_1 ||
            op->src[0]->type == GGML_TYPE_Q8_0 ||
            op->src[0]->type == GGML_TYPE_MXFP4 ||
+           op->src[0]->type == GGML_TYPE_NVFP4 ||
+           op->src[0]->type == GGML_TYPE_F8_E4M3 ||
+           op->src[0]->type == GGML_TYPE_MXFP8 ||
            op->src[0]->type == GGML_TYPE_IQ4_NL ||
            false) && (ne11 >= 2 && ne11 <= 8)
          ) ||

@@ -68,6 +68,21 @@ static inline float e8m0_to_fp32(uint8_t x) {
     return as_type<float>(bits);
 }
 
+// UE4M3 block scale of NVFP4, matching ggml_ue4m3_to_fp32 but without its 0.5 factor (kvalues_mxfp4_f holds the
+// E2M1 values themselves). the 7 low bits land in the fp16 exponent/mantissa (e=0 gives the fp16 subnormal) and
+// 256 undoes the exponent bias difference. the sign bit is ignored and 0x7F decodes to 0, as on the CPU
+static inline float ue4m3_to_fp32(uint8_t x) {
+    const float d = (float) as_type<half>(ushort((x & 0x7F) << 7)) * 256.0f;
+    return x == 0x7F ? 0.0f : d;
+}
+
+// OCP FP8 E4M3 element, same decode as ggml_f8_e4m3_to_fp32. 0x7F and 0xFF set the top fp16 exponent bit and decode
+// to NaN. the value is scaled by 2^-8 so that it can be fused with the scale of a block
+static inline half f8_e4m3_to_fp16_s8(uint32_t x) {
+    const ushort v = x & 0x7F;
+    return as_type<half>(ushort((v << 7) | (((v + 1) >> 7) << 14) | ((x & 0x80) << 8)));
+}
+
 static inline float dot(float x, float y) {
     return x*y;
 }
