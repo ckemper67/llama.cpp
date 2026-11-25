@@ -84,6 +84,16 @@ bool ggml_metal_op_mul_mat_id_use_src1_f16(const struct ggml_tensor * op, const 
         ggml_nbytes(src1) >= ggml_metal_tuning::mul_mm_src1_f16_min(props->device_id);
 }
 
+// the tiles of kernel_mul_mm_id gather their 32 src1 rows by id: rows 4 KB (down) to 8 KB (gate, up) apart, a pattern
+// that cost the down projection 40% of its time at 2048 tokens. with the f16 copy ordered like the id list a tile reads
+// contiguous rows (GGML_METAL_MUL_MM_ID_SORT_DISABLE=1 turns it off). only for a src1 with a row per used expert: for
+// gate and up (one row per token, broadcast over the experts) the copy is 6x larger than src1 and measured no faster
+bool ggml_metal_op_mul_mat_id_use_src1_sorted(const struct ggml_tensor * op, const struct ggml_metal_device_props * props) {
+    static const bool disabled = getenv("GGML_METAL_MUL_MM_ID_SORT_DISABLE") != nullptr;
+
+    return !disabled && op->src[1]->ne[1] > 1 && ggml_metal_op_mul_mat_id_use_src1_f16(op, props);
+}
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];

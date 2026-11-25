@@ -10718,6 +10718,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {32, 1}, 640, 1, true, false, 0.0f, 0.0f, GGML_PREC_F32,
                                                     GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+    // routed experts with an f32 src1 large enough for the f16 copy in id-list order (4 MB on an M1 Ultra): the down
+    // projection (a src1 row per used expert) and gate/up (one row per token)
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K,    GGML_TYPE_F32, 64, 6, true,  256, 512,  2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 64, 6, false, 256, 1024, 4096));
+
     // the same for a prompt batch: several query tokens, each with its own key list (CSA layers at prefill)
     for (int64_t nb : {2, 8, 33}) {
         for (int64_t kv : {1024, 2048}) {
