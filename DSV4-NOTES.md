@@ -299,3 +299,73 @@ Search: K=1024 splitk with 7 kernel ops runs > 15 min (was 20 s with 5 ops, mlp 
   192/192; prefill keeps the batched kernel.
   d=4096 tg32, 3 interleaved rounds: busy 29.31 -> 29.07 ms (-0.25 ms, -0.8%); pp512 unchanged.
   Greedy 128 and decode KLD identical, each twice.
+
+## Plan for 2026-11-22
+
+State at the end of 2026-11-21: tg32 33.8 / 32.8 / 31.7 t/s at d=0 / 4096 / 16384, GPU busy 29.07 ms per
+token at d=4096 (33.02 at the start of the small-segment work). Bandwidth floor 9.57 GB/token -> 13.4 ms.
+Segment profile (segseq19): 351 weight/attention segments 21.5 ms + 932 small segments 10.9 ms
+profiled (~8.8 ms real). A llama-server for other work runs on 127.0.0.1:8000 (PID 39784) and must be
+stopped for any measurement.
+
+Floors per segment (weight bytes from the gguf header, 714 GB/s):
+
+| segment (per layer)                    | bytes    | floor  | measured | x floor |
+|----------------------------------------|----------|--------|----------|---------|
+| MoE gate+up, 6 experts, IQ2_XXS        | 26.0 MB  | 36 us  | 111 us   | 3.1     |
+| MoE down (+ shexp), 6 experts, Q2_K    | 16.5 MB  | 23 us  | 56 us    | 2.4     |
+| shexp gate+up, Q8_0                    | 17.8 MB  | 25 us  | 32 us    | 1.3     |
+| attn_q_b, Q8_0                         | 35.7 MB  | 50 us  | 78 us    | 1.6     |
+| attn_output_a / _b, Q8_0               | 35.7 MB  | 50 us  | 57/59 us | 1.15    |
+| FA CSA (kv 1792) / HCA (kv 1024)       | 1.8/1 MB | ~3 us  | 100/64 us| compute/latency bound |
+
+Order (by expected gain; each step: interleaved 3-round A/B on GPU busy, correctness checks run twice,
+commit when verified):
+
+1. Morning setup (30 min): stop the server, quiet machine; baseline segment profile and A/B at d=4096
+   and d=16384. Add a bytes column to GGML_METAL_OP_PROFILE=seg (weight + activation bytes per
+   segment, time over floor) so the gap ledger is printed, not hand-computed.
+2. MoE expert mat-vecs (gap ~4 ms per token): kernel_mul_mv_id for IQ2_XXS (gate/up) and Q2_K (down)
+   run at ~33-40% of bandwidth. Read the ISA (applegpu disassembler) before concluding: IQ2_XXS
+   grid/sign lookups may make it ALU- or table-bound on M1; check rows per simdgroup, threadgroups
+   for 6 experts x 2048 rows, whether gate and up are one dispatch. Candidates: fused gate+up
+   kernel reading both experts' rows per x load, more rows per threadgroup, dequant via threadgroup
+   tables. Bit-identity is not required if KLD stays at the floor (~0.0084 +- 0.0007).
+3. Flash attention decode (gap ~2-3 ms): kernel_flash_attn_ext_mqa_f16_dk512 at 100 us for 1792 keys
+   x 64 heads is ~8x its compute floor. Profile the split count (nwg), the gather of sparse keys, and
+   the reduce pass; HCA (dense, 1024 keys) at 64 us likewise.
+4. attn_q_b (1.6x floor): check why one Q8_0 mat-vec of 35.7 MB is slower than attn_output_a/b.
+5. Small segments, if time remains (~1-2 ms reachable): hc mixes still 13.8 us x 86 (1.2 ms; fold the
+   hc gate / HC_PRE into the mix kernel's last threadgroup), moe_logits -> softplus/top-k chain,
+   csa/hca state kv+score pairs, hc_post|comb|pre gates.
+6. Mirage track (parallel, no GPU while measuring): the segment profile + bytes ledger as Mirage's
+   input; re-fit the launch term L to in-situ segment cost (~5-8 us); acceptance = segment count and
+   in-graph busy both drop; later, emit ggml-metal fusion entries from Mirage graphs.
+
+Rules carried over from today: keep one graph topology for every batch size (ggml-alloc reuses the
+plan); a fused kernel's output must not alias anything it reads (allocated after the intermediates'
+inputs die); new fusion patterns must not be packed for the reorder unless the segment count is
+checked; run greedy / KLD / batched perplexity twice; the segment profile overstates small segments
+by ~2.3 us each, the A/B decides.
+
+## Prefill study, 2026-11-25 (M1 Ultra, ds4f-q2.gguf, llama-bench -fa 1 -ub 512)
+
+Baseline 36c66236d: pp512 284.5, pp2048 265.4 t/s (ds4: 186 at 512, 241.5 at 2048; ds4-bench --gen-tokens 0).
+Op profile (GGML_METAL_OP_PROFILE=1, pp512, 1842 ms/graph): MoE gate+up+down 888 ms (48%, 7.3-8 TFLOPS),
+attn_wo_a 293 ms (16%, 5 TFLOPS), FA 144+42 ms, attn_out 98 ms (15 TFLOPS), hc_mixes 53 ms.
+ub 2048 vs 512, per token: moe gate/up 30% cheaper (tile padding: ~12 tokens per expert at 512), but
+moe down 1.8x worse and attn_wo_a 1.3x worse; FA grows with kv.
+
+Step 1, attn_wo_a: same FLOPs as attn_out (34 GFLOP/layer) but 2.4x slower. src1 is the permuted
+[4096, nt, 8] view of the attention output, token stride 128 KB (power of two): test-backend-ops
+test_dsv4_wo_a 6.4 TFLOPS (permuted) vs 15.5 (contiguous), 4.5 vs 16.1 at 2048 tokens. A CONT in the
+model fixes it (2.42 ms) but would add a copy to decode; instead the existing f16 src1 copy of
+kernel_mul_mm (ggml_metal_op_mul_mat_use_src1_f16) now also takes batched src1 when it is not
+contiguous (kernel_mul_mm_cvt_f32_f16 reads nb11/nb12/nb13, 2D grid row x batch).
+Test: 5.38 -> 2.28 ms (512), 30.5 -> 8.9 ms (2048). End to end, 3 interleaved rounds (disable with
+GGML_METAL_MUL_MM_SRC1_F16_DISABLE=1): pp512 281.9 -> 316.5 (+12.3%), pp2048 264.0 -> 293.6 (+11.2%).
+Batched perplexity (ub 512, 4 chunks) identical, twice. test-backend-ops MUL_MAT 2673/2673, MUL_MAT_ID ok.
+Critical path (GGML_METAL_OP_PROFILE=seg, 1624 ms): attn_wo_a was a serial segment of its own, so the
+whole 197 ms came off the end-to-end time. Now: MoE segments (gate+up with the shared expert gate/up
+overlapped, 653 ms; down + shexp, 302 ms) 59%, FA 190 ms 12%, attn_out+hc_comb 100 ms, wo_a 96 ms,
+hc_mixes 52 ms (86 serial segments, 600 us each vs ~50 us memory floor), small ops ~14%.
