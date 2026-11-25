@@ -399,3 +399,24 @@ Batched perplexity 7.0707 vs 7.0777 (ub 2048, 2 chunks; different summation orde
 hsk=512: 148/148 against the CPU, including new prefill cases (nb 2, 8, 33, 32; kv 768..2048; n_kv_max 384/640; sinks).
 Profile at ub 2048 now (5212 ms/graph): MoE gate+up+down 50% (2581 ms), FA 13% (sparse 484 + dense HCA 191 ms),
 attn_wo_a 7%, attn_out 7%, then small ops. Next: the routed-expert kernels.
+
+Step 4, routed experts at prefill. Real routing (llama-imatrix expert counts, one 2048-token chunk, 43 layers, 12288
+selections per layer): 218-256 experts used per layer, tiles of 32 entries 73% full (86% with the half-tile skip the
+kernel already has, 93% at a granularity of 8), and strongly skewed in the later layers: the busiest 10% of the experts
+take 43-60% of the tokens, one expert got 1578 of the 2048. test-backend-ops uses uniform random ids, which have no token
+locality, so its MUL_MAT_ID numbers (gate 4.6, down 11.8 TFLOPS at 2048) do not describe the model (11.5 and 8.5).
+Dense kernel_mul_mm on the same weight types and shapes: iq2_xxs 13.5, q2_K 14.9, q8_0 15.6 TFLOPS at 2048 tokens: gate/up
+(11.5 / 0.86 utilization = 13.4) are at dense parity, so the 2 bit dequantization is not the limit. down was 33% below it.
+Experiment (wrong results): replace the id lookup with idb + lr1 (consecutive src1 rows and consecutive output rows):
+down 24.1 -> 14.4 ms, gate/up 18.0 -> 15.3 ms per layer. The gather of 32 scattered 4-8 KB rows per tile costs.
+Fix for down: kernel_mul_mm_id_cvt_f32_f16 writes the f16 copy of src1 in the order of the id list (position p takes the
+row of entry ids[p], after kernel_mul_mm_id_map0; scratch of ne20*ne21 + n_expert rows) and kernel_mul_mm_id reads y
+linearly from idb + lr1 (function constant FC_mul_mm_id_sorted, FC_MUL_MM + 8). Only for a src1 with a row per used
+expert (ne11 > 1, the down projection): for gate/up the copy is 6x larger and measured no faster (17.97 -> 18.2 ms).
+GGML_METAL_MUL_MM_ID_SORT_DISABLE=1 turns it off. ub 2048: ffn_moe_down 24.1 -> 16.7 ms per layer, graph 5212 -> 4897 ms.
+llama-bench, 2 rounds interleaved: ub 2048 pp2048 395.2 -> 421.1 t/s (+6.6%); ub 512 pp512 341.8 -> 341.9, pp2048
+328.6 -> 328.5 (neutral). Batched perplexity identical at ub 512 and 2048. test-backend-ops MUL_MAT_ID 1086/1086
+(new cases with a src1 large enough for the copy: q2_K down shape, iq2_xxs gate shape).
+Left: the output scatter (the hack's remaining gain: gate/up 2.7 ms, down 2.3 ms per layer) and tile padding (93% at
+granularity 8 against 86%); both would need the MoE intermediates kept in id-list order across gate/up/swiglu/down, a
+graph change.
