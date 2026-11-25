@@ -553,6 +553,8 @@ typedef struct {
     float    scale;
     int32_t  n_kv_max_padded;
     int32_t  has_sinks;
+    uint64_t nb01;
+    uint64_t nb31;
 } ggml_metal_kargs_flash_attn_ext_mqa;
 
 typedef struct {

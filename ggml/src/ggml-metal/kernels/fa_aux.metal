@@ -884,6 +884,206 @@ kernel void kernel_flash_attn_ext_mqa_f16_dk512(
     }
 }
 
+// prompt attention of kernel_flash_attn_ext_mqa_f16_dk512: many query tokens, the sparse key list of every
+// token read through its index list (kernel_flash_attn_ext_vec_idx: finite mask entries, ascending, padded
+// with -1). a threadgroup takes 8 query heads of one token and walks its list in blocks of 16 keys, staged
+// in threadgroup memory because the rows are scattered; the rest is the decode kernel. there are no key
+// splits: the result is normalized and written to dst directly
+kernel void kernel_flash_attn_ext_mqa_prefill_f16_dk512(
+        constant ggml_metal_kargs_flash_attn_ext_mqa & args,
+        device const char * q,
+        device const char * k,
+        device const char * mask,
+        device const char * sinks,
+        device const char * idx,
+        device       char * dst,
+        threadgroup  half * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short D   = 512;
+    constexpr short D4  = D/4;
+    constexpr short DS  = D/4;  // head-dimension slice of a simdgroup
+    constexpr short NT  = DS/8; // 8x8 tiles per slice
+    constexpr short R   = 8;    // query heads per threadgroup
+    constexpr short C   = 16;   // keys per block
+    constexpr short LK  = D + 8; // row stride of the staged keys (halfs): offset the rows in the banks
+
+    const int ih0 = tgpig.x*R;
+    const int iq1 = tgpig.y;
+    const int iq3 = tgpig.z;
+
+    const int ik2 = ih0/(args.ne02/args.ne_12_2);
+    const int ik3 = iq3/(args.ne03/args.ne_12_3);
+
+    threadgroup float * ss  = (threadgroup float *) shmem;              // [4][C][R] partial scores
+    threadgroup half  * sp  = (threadgroup half  *) (ss + 4*C*R);       // [R][C] probabilities
+    threadgroup float * sf  = (threadgroup float *) (sp + R*C);         // [R][R] diagonal rescale
+    threadgroup int   * sr  = (threadgroup int   *) (sf + R*R);         // [C] key rows of the block
+    threadgroup float * sm  = (threadgroup float *) (sr + C);           // [C] their mask values
+    threadgroup half  * sk  = (threadgroup half  *) (sm + C);           // [C][LK] staged keys
+    threadgroup half  * sqt = sk;                                       // [D][R] queries, transposed (setup only)
+
+    for (int i = tiitg; i < R*D; i += 128) {
+        const int r = i/D;
+        const int d = i%D;
+        sqt[d*R + r] = (half) ((device const float *) (q + (uint64_t) iq1*args.nb01 + (ih0 + r)*args.nb02 + iq3*args.nb03))[d];
+    }
+    if (tiitg < R*R) {
+        sf[tiitg] = 0.0f;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const short d1 = sgitg*DS;
+
+    simdgroup_half8x8 mq[NT];
+    for (short t = 0; t < NT; ++t) {
+        simdgroup_load(mq[t], sqt + (d1 + 8*t)*R, R);
+    }
+
+    simdgroup_float8x8 lo[NT];
+    for (short t = 0; t < NT; ++t) {
+        lo[t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+
+    // softmax state: thread -> (row r, column c) of the R x C score block
+    const short r = tiitg/C;
+    const short c = tiitg%C;
+
+    float M = -FLT_MAX/2;
+    float S = 0.0f;
+
+    device const half * pm = (device const half *) (mask + (uint64_t) iq1*args.nb31 + (iq3%args.ne33)*args.nb33);
+    device const int  * pi = (device const int  *) idx + (((int64_t) iq3*args.ne32)*args.ne31 + iq1)*args.n_kv_max_padded;
+
+    device const char * kbase = k + ik2*args.nb12 + ik3*args.nb13;
+
+    for (int kb = 0; kb < args.n_kv_max_padded; kb += C) {
+        threadgroup_barrier(mem_flags::mem_threadgroup); // the previous block is done with sk / ss / sp / sf / sr / sm
+
+        if (tiitg < C) {
+            const int row = pi[kb + tiitg];
+            sr[tiitg] = row;
+            sm[tiitg] = row >= 0 ? (float) pm[row] : -INFINITY;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sr[0] < 0) {
+            break; // the list is compact: no keys left
+        }
+
+        // stage the 16 key rows, one half4 per thread and row
+        for (short j = 0; j < C; ++j) {
+            const int row = sr[j];
+            half4 v = 0.0h;
+            if (row >= 0) {
+                v = ((device const half4 *) (kbase + (uint64_t) row*args.nb11))[tiitg];
+            }
+            ((threadgroup half4 *) (sk + j*LK))[tiitg] = v;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_half8x8 mk0[NT];
+        simdgroup_half8x8 mk1[NT];
+        for (short t = 0; t < NT; ++t) {
+            simdgroup_load(mk0[t], sk + 0*LK + d1 + 8*t, LK);
+            simdgroup_load(mk1[t], sk + 8*LK + d1 + 8*t, LK);
+        }
+
+        simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        for (short t = 0; t < NT; ++t) {
+            simdgroup_multiply_accumulate(acc0, mk0[t], mq[t], acc0);
+            simdgroup_multiply_accumulate(acc1, mk1[t], mq[t], acc1);
+        }
+
+        simdgroup_store(acc0, ss + sgitg*C*R + 0*R, R);
+        simdgroup_store(acc1, ss + sgitg*C*R + 8*R, R);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // online softmax over the block (the 16 threads of a row are 16 adjacent simd lanes)
+        {
+            const float s = (ss[0*C*R + c*R + r] + ss[1*C*R + c*R + r] + ss[2*C*R + c*R + r] + ss[3*C*R + c*R + r])*args.scale
+                          + sm[c];
+
+            float mx = s;
+            mx = max(mx, simd_shuffle_xor(mx, 8));
+            mx = max(mx, simd_shuffle_xor(mx, 4));
+            mx = max(mx, simd_shuffle_xor(mx, 2));
+            mx = max(mx, simd_shuffle_xor(mx, 1));
+
+            const float Mn = max(M, mx);
+            const float p  = exp(s - Mn);
+
+            float ps = p;
+            ps += simd_shuffle_xor(ps, 8);
+            ps += simd_shuffle_xor(ps, 4);
+            ps += simd_shuffle_xor(ps, 2);
+            ps += simd_shuffle_xor(ps, 1);
+
+            const float f = exp(M - Mn);
+
+            S = S*f + ps;
+            M = Mn;
+
+            sp[r*C + c] = (half) p;
+            if (c == 0) {
+                sf[r*R + r] = f;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // O = diag(f)*O + P*V over the slice, V tiles == the K tiles already in registers
+        {
+            simdgroup_float8x8 mf;
+            simdgroup_half8x8  mp0;
+            simdgroup_half8x8  mp1;
+            simdgroup_load(mf,  sf, R);
+            simdgroup_load(mp0, sp,     C);
+            simdgroup_load(mp1, sp + 8, C);
+
+            for (short t = 0; t < NT; ++t) {
+                simdgroup_multiply(lo[t], mf, lo[t]);
+                simdgroup_multiply_accumulate(lo[t], mp0, mk0[t], lo[t]);
+                simdgroup_multiply_accumulate(lo[t], mp1, mk1[t], lo[t]);
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // attention sink of each head; O is scaled by diag(ms/S) on the way out
+    if (c == 0) {
+        float ms = 1.0f;
+        if (args.has_sinks) {
+            const float sv = ((device const float *) sinks)[ih0 + r];
+            const float Mn = max(M, sv);
+            ms = exp(M - Mn);
+            S  = S*ms + exp(sv - Mn);
+            M  = Mn;
+        }
+        sf[r*R + r] = S == 0.0f ? 0.0f : ms/S;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 mf;
+    simdgroup_load(mf, sf, R);
+
+    // dst is [D, heads, tokens, streams]: the 8 heads of the group are 8 consecutive rows
+    device float * o = (device float *) dst + (((uint64_t) iq3*args.nrows + iq1)*args.ne02 + ih0)*D + d1;
+    for (short t = 0; t < NT; ++t) {
+        simdgroup_multiply(lo[t], mf, lo[t]);
+        simdgroup_store(lo[t], o + 8*t, D);
+    }
+}
+
 // gather the sparse key list of kernel_flash_attn_ext_mqa_f16_dk512 into contiguous rows plus a
 // compact mask (-INF for padding), so the attention kernel always reads dense key blocks
 kernel void kernel_flash_attn_ext_mqa_gather(
