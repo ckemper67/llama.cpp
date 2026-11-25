@@ -383,3 +383,19 @@ each; graph 8069 -> 5801 ms together with step 1. llama-bench, interleaved:
 Batched perplexity identical at ub 512 and ub 2048, twice each. test-backend-ops MUL_MAT_ID 1084/1084.
 Critical path at ub 2048 is now FA (kv=2560, 51 ms per sparse layer, 18.5%), then MoE down 17.9%, gate+up 26.6%.
 Server note: ~/Models/models.ini runs the router with ubatch-size 2048, so the ub 2048 numbers are the ones that apply there.
+
+Step 3, sparse (CSA) flash attention at prefill: with a token batch, FA on the CSA layers (mask kv=768/2560, n_kv_max
+384/640) took the sparse path with the decode vec kernel, one query token per threadgroup on SIMD FMAs: 6.88 ms
+per layer at 512 tokens, 51.0 ms at 2048 (about 3.5 TFLOPS of useful work). kernel_flash_attn_ext_mqa_prefill_f16_dk512
+(fa_aux.metal) is the decode MQA kernel for many tokens: one threadgroup per (8 heads, token), the token's keys read
+through its index list (kernel_flash_attn_ext_vec_idx lists are compact, ascending, -1 padded: stop at the first
+all -1 block), 16-key blocks staged in threadgroup memory (rows padded by 8 halves against bank conflicts) because
+simdgroup_load cannot read scattered rows, the same 8x8 matrix products, softmax and sink handling, no key splits (nwg 1,
+no reduce pass, O/S written to dst directly). GGML_METAL_FA_MQA_PREFILL=0 disables it.
+Op profile: FA kv=2560 51.0 -> 23.0 ms per layer, kv=768 6.88 -> 3.08 ms. llama-bench, new vs disabled:
+  ub 512:  pp512 325.1 -> 342.1 (+5.2%), pp2048 301.0 -> 329.0 (+9.3%)
+  ub 2048: pp2048 355.1 -> 395.4 (+11.4%)
+Batched perplexity 7.0707 vs 7.0777 (ub 2048, 2 chunks; different summation order). test-backend-ops FLASH_ATTN_EXT
+hsk=512: 148/148 against the CPU, including new prefill cases (nb 2, 8, 33, 32; kv 768..2048; n_kv_max 384/640; sinks).
+Profile at ub 2048 now (5212 ms/graph): MoE gate+up+down 50% (2581 ms), FA 13% (sparse 484 + dense HCA 191 ms),
+attn_wo_a 7%, attn_out 7%, then small ops. Next: the routed-expert kernels.
