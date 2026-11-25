@@ -4747,6 +4747,50 @@ struct test_dsv4_hc_comb : public test_dsv4_hc {
     }
 };
 
+// attn_wo_a of DeepSeek V4: grouped q8_0 projection, src1 is a permuted (non-contiguous) view of the
+// attention output with one 4096-wide slice per group; src0 is [k, m, groups]
+struct test_dsv4_wo_a : public test_case {
+    const int64_t n_tokens;
+    const int     permuted; // 1: src1 as the model builds it (permute of [k, groups, n_tokens]), 0: contiguous [k, n_tokens, groups], 2: cont of the permute
+    const ggml_type type_a;
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_tokens, permuted, type_a);
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2ull * 1024 * n_tokens * 4096 * 8;
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_dsv4_wo_a(int64_t n_tokens = 512, int permuted = 1, ggml_type type_a = GGML_TYPE_Q8_0)
+        : n_tokens(n_tokens), permuted(permuted), type_a(type_a) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, type_a, 4096, 1024, 8);
+        ggml_set_name(a, "a");
+        ggml_tensor * b;
+        if (permuted) {
+            b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4096, 8, n_tokens);
+            ggml_set_name(b, "b");
+            b = ggml_permute(ctx, b, 0, 2, 1, 3);
+            if (permuted == 2) {
+                b = ggml_cont(ctx, b);
+            }
+        } else {
+            b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4096, n_tokens, 8);
+            ggml_set_name(b, "b");
+        }
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_DSV4_COMP_POOL: KV compressor pooling over gathered state rows (state as a strided view)
 struct test_dsv4_comp_pool : public test_case {
     const int64_t d;
@@ -10748,6 +10792,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 3}));   // ne[2] > 1 and ne[3] > 1
     }
 
+    // attn_wo_a, large enough for the f16 copy of src1 on M1 Ultra
+    test_cases.emplace_back(new test_dsv4_wo_a(512, 1));
+    test_cases.emplace_back(new test_dsv4_wo_a(512, 0));
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
     test_cases.emplace_back(new test_dsv4_hc_comb(257, 8));
@@ -13658,6 +13705,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K,    GGML_TYPE_F32, 256, 6, false, 4096, 1, 2048));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32768, 1, 1024, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  4096, 1, 8192, {1, 1}, {1, 1}));
+    // hyper-connection mixes: rms_norm over the 4 flattened streams, then hc_fn (f16, 24 outputs)
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {16384, 1, 1, 1}, false, 1e-6f));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 24, 1, 16384, {1, 1}, {1, 1}));
+
+    // DSV4 prompt batches: attn_wo_a (grouped q8_0, permuted src1) against the contiguous layout, and attn_out
+    for (int64_t n_tokens : {512, 2048}) {
+        test_cases.emplace_back(new test_dsv4_wo_a(n_tokens, 1));
+        test_cases.emplace_back(new test_dsv4_wo_a(n_tokens, 0));
+        test_cases.emplace_back(new test_dsv4_wo_a(n_tokens, 2));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, n_tokens, 8192, {1, 1}, {1, 1}));
+    }
 
     // DSV4 decode attention: 64 query heads on 1 KV head (MQA), head size 512, K == V
     for (int64_t kv : {160, 640, 1024}) {

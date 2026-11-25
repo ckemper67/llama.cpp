@@ -60,8 +60,11 @@ bool ggml_metal_op_mul_mat_use_src1_f16(const struct ggml_tensor * op, const str
     // bf16 src0 stages src1 as bfloat, there is no kernel_mul_mm_bf16_f16
     return !disabled && !props->has_tensor &&
         src1->type == GGML_TYPE_F32 && src0->type != GGML_TYPE_BF16 &&
-        src1->ne[2] == 1 && src1->ne[3] == 1 &&
-        src1->ne[0] % 4 == 0 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 &&
+        src1->ne[0] % 4 == 0 && src1->nb[0] == sizeof(float) &&
+        src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0 &&
+        // batched src1 only when it is strided (e.g. a permuted view with a power of two row stride, DSV4
+        // attn_wo_a: 5.4 -> 2.3 ms at 512 tokens); a dense batch reads as fast as its copy
+        (src1->ne[2]*src1->ne[3] == 1 || !ggml_is_contiguous(src1)) &&
         ggml_nbytes(src1) >= ggml_metal_tuning::mul_mm_src1_f16_min(props->device_id);
 }
 

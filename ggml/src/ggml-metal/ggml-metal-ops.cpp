@@ -2909,7 +2909,7 @@ size_t ggml_metal_op_mul_mat_extra_src1(const ggml_tensor * op, const ggml_metal
         return 0;
     }
 
-    return GGML_PAD(ggml_nbytes(op), 16) - ggml_nbytes(op) + ggml_type_size(GGML_TYPE_F16)*op->src[1]->ne[0]*op->src[1]->ne[1];
+    return GGML_PAD(ggml_nbytes(op), 16) - ggml_nbytes(op) + ggml_type_size(GGML_TYPE_F16)*op->src[1]->ne[0]*op->src[1]->ne[1]*op->src[1]->ne[2]*op->src[1]->ne[3];
 }
 
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
@@ -3108,7 +3108,11 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
 
             ggml_metal_kargs_mul_mm_cvt args_cvt = {
                 /*.ne10 =*/ ne10,
+                /*.ne11 =*/ ne11,
+                /*.ne12 =*/ ne12,
                 /*.nb11 =*/ nb11,
+                /*.nb12 =*/ nb12,
+                /*.nb13 =*/ nb13,
             };
 
             auto pipeline_cvt = ggml_metal_library_get_pipeline_mul_mm_cvt(lib);
@@ -3118,7 +3122,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_src1, 1);
             ggml_metal_encoder_set_buffer  (enc, bid_tmp,  2);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, ne11, 1, 1, 256, 1, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne11, ne12*ne13, 1, 256, 1, 1);
 
             // the mat-mat kernel has to wait for the f16 copy
             ggml_metal_op_concurrency_reset(ctx);

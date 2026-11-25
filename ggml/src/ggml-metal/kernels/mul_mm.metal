@@ -662,13 +662,19 @@ kernel void kernel_mul_mm_cvt_f32_f16(
         constant ggml_metal_kargs_mul_mm_cvt & args,
         device const char * src1,
         device       char * dst,
-        uint   tgpig[[threadgroup_position_in_grid]],
-        ushort tiitg[[thread_index_in_threadgroup]],
-        ushort   ntg[[threads_per_threadgroup]]) {
-    device const float4 * x = (device const float4 *) (src1 + tgpig*args.nb11);
-    device       half4  * y = (device       half4  *) (dst  + tgpig*args.ne10*sizeof(half));
+        uint2   tgpig[[threadgroup_position_in_grid]],
+        ushort2 tpitg[[thread_position_in_threadgroup]],
+        ushort2   ntg[[threads_per_threadgroup]]) {
+    const ushort tiitg = tpitg.x;
+    // one threadgroup per src1 row (x) and batch (y); the f16 copy is contiguous, batches back to back
+    const uint i11 = tgpig.x;
+    const uint i12 = tgpig.y % args.ne12;
+    const uint i13 = tgpig.y / args.ne12;
 
-    for (int i = tiitg; i < args.ne10/4; i += ntg) {
+    device const float4 * x = (device const float4 *) (src1 + i13*args.nb13 + i12*args.nb12 + i11*args.nb11);
+    device       half4  * y = (device       half4  *) (dst  + ((uint64_t) tgpig.y*args.ne11 + i11)*args.ne10*sizeof(half));
+
+    for (int i = tiitg; i < args.ne10/4; i += ntg.x) {
         y[i] = (half4) x[i];
     }
 }
