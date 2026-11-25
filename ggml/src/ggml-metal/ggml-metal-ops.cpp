@@ -3217,6 +3217,18 @@ size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
     return ggml_type_size(GGML_TYPE_I32)*(1 + 3*max_tiles);
 }
 
+size_t ggml_metal_op_mul_mat_id_extra_src1(const ggml_tensor * op, const ggml_metal_device_props * props) {
+    assert(op->op == GGML_OP_MUL_MAT_ID);
+
+    if (!ggml_metal_op_mul_mat_id_use_src1_f16(op, props)) {
+        return 0;
+    }
+
+    const ggml_tensor * src1 = op->src[1];
+
+    return 16 + ggml_type_size(GGML_TYPE_F16)*src1->ne[0]*src1->ne[1]*src1->ne[2];
+}
+
 size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
     assert(op->op == GGML_OP_MUL_MAT_ID);
 
@@ -3310,6 +3322,44 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, ne02, 1, 1);
         }
 
+        // large f32 src1: kernel_mul_mm_id reads an f16 copy of it, see ggml_metal_op_mul_mat_id_use_src1_f16
+        const bool src1_f16 = ggml_metal_op_mul_mat_id_use_src1_f16(op, props_dev);
+
+        uint64_t nb10_mm = nb10;
+        uint64_t nb11_mm = nb11;
+        uint64_t nb12_mm = nb12;
+        uint64_t nb13_mm = nb13;
+
+        if (src1_f16) {
+            ggml_metal_buffer_id bid_tmp = bid_ids;
+            bid_tmp.offs = GGML_PAD(bid_tmp.offs + ggml_metal_op_mul_mat_id_extra_ids(op), 16);
+
+            ggml_metal_kargs_mul_mm_cvt args_cvt = {
+                /*.ne10 =*/ ne10,
+                /*.ne11 =*/ ne11,
+                /*.ne12 =*/ ne12,
+                /*.nb11 =*/ nb11,
+                /*.nb12 =*/ nb12,
+                /*.nb13 =*/ nb13,
+            };
+
+            auto pipeline_cvt = ggml_metal_library_get_pipeline_mul_mm_cvt(lib);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline_cvt);
+            ggml_metal_encoder_set_bytes   (enc, &args_cvt, sizeof(args_cvt), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src1, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_tmp,  2);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne11, ne12, 1, 256, 1, 1);
+
+            bid_src1 = bid_tmp;
+
+            nb10_mm = ggml_type_size(GGML_TYPE_F16);
+            nb11_mm = nb10_mm*ne10;
+            nb12_mm = nb11_mm*ne11;
+            nb13_mm = nb12_mm*ne12;
+        }
+
         // zero the rows that no expert owns - disjoint from what kernel_mul_mm_id writes
         {
             ggml_metal_kargs_mul_mm_id_zero args = {
@@ -3333,7 +3383,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         ggml_metal_op_concurrency_reset(ctx);
 
         {
-            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op, src1_f16 ? GGML_TYPE_F16 : op->src[1]->type);
 
             ggml_metal_kargs_mul_mm_id args = {
                 /*.ne00  =*/ ne00,
@@ -3342,10 +3392,10 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
                 /*.nb02  =*/ nb02,
                 /*.nb03  =*/ nb03,
                 /*.ne11  =*/ ne11, // n_expert_used (bcast)
-                /*.nb10  =*/ nb10,
-                /*.nb11  =*/ nb11,
-                /*.nb12  =*/ nb12,
-                /*.nb13  =*/ nb13,
+                /*.nb10  =*/ nb10_mm,
+                /*.nb11  =*/ nb11_mm,
+                /*.nb12  =*/ nb12_mm,
+                /*.nb13  =*/ nb13_mm,
                 /*.ne20  =*/ ne20, // n_expert_used
                 /*.ne0   =*/ ne0,
                 /*.ne1   =*/ ne1,

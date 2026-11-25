@@ -13709,6 +13709,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {16384, 1, 1, 1}, false, 1e-6f));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 24, 1, 16384, {1, 1}, {1, 1}));
 
+    // DSV4 prompt batches: routed experts, gate/up (src1 broadcast over the 6 used experts) and down (one src1 row per
+    // used expert, 6x larger), for both expert types
+    for (int64_t n_tokens : {512, 2048}) {
+        for (ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_K}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 6, false, 2048, n_tokens, 4096));
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 6, true,  4096, n_tokens, 2048));
+        }
+    }
+
     // DSV4 prompt batches: attn_wo_a (grouped q8_0, permuted src1) against the contiguous layout, and attn_out
     for (int64_t n_tokens : {512, 2048}) {
         test_cases.emplace_back(new test_dsv4_wo_a(n_tokens, 1));

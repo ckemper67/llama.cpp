@@ -68,6 +68,22 @@ bool ggml_metal_op_mul_mat_use_src1_f16(const struct ggml_tensor * op, const str
         ggml_nbytes(src1) >= ggml_metal_tuning::mul_mm_src1_f16_min(props->device_id);
 }
 
+// the f32 src1 of the down projection of the routed experts is one row per (token, used expert), 6x the size of
+// the one of gate and up, and kernel_mul_mm_id gathers rows of it by id: at 2048 tokens that is 100 MB of f32
+// GGML_METAL_MUL_MM_ID_SRC1_F16_DISABLE=1 turns this off (for A/B comparisons)
+bool ggml_metal_op_mul_mat_id_use_src1_f16(const struct ggml_tensor * op, const struct ggml_metal_device_props * props) {
+    static const bool disabled = getenv("GGML_METAL_MUL_MM_ID_SRC1_F16_DISABLE") != nullptr;
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    return !disabled && !props->has_tensor && ggml_metal_op_mul_mat_id_use_mm(op, props->has_simdgroup_mm) &&
+        src1->type == GGML_TYPE_F32 && src0->type != GGML_TYPE_BF16 &&
+        src1->ne[3] == 1 &&
+        src1->ne[0] % 4 == 0 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
+        ggml_nbytes(src1) >= ggml_metal_tuning::mul_mm_src1_f16_min(props->device_id);
+}
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
