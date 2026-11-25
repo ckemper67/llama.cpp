@@ -369,3 +369,17 @@ Critical path (GGML_METAL_OP_PROFILE=seg, 1624 ms): attn_wo_a was a serial segme
 whole 197 ms came off the end-to-end time. Now: MoE segments (gate+up with the shared expert gate/up
 overlapped, 653 ms; down + shexp, 302 ms) 59%, FA 190 ms 12%, attn_out+hc_comb 100 ms, wo_a 96 ms,
 hc_mixes 52 ms (86 serial segments, 600 us each vs ~50 us memory floor), small ops ~14%.
+
+Step 2, MoE down at large ubatch: at ub 2048 MUL_MAT_ID ffn_moe_down cost 22 us/token against 12.6 at ub 512
+(45.9 ms/layer for 2048 tokens). Its src1 is one f32 row per (token, used expert): 100 MB at 2048 tokens, past the
+M1 Ultra system cache, and kernel_mul_mm_id gathers rows of it by id. Synthetic ids in test-backend-ops do not
+reproduce it (the real routing does); measured in the model. kernel_mul_mm_id now reads an f16 copy of a large
+f32 src1 too (ggml_metal_op_mul_mat_id_use_src1_f16, same threshold and cvt kernel as mul_mat, scratch after the
+id map; GGML_METAL_MUL_MM_ID_SRC1_F16_DISABLE=1 turns it off).
+ub 2048 op profile (pp2048): ffn_moe_down 1975 -> 1037 ms (24.1 ms/layer, 11.8 us/token), gate/up 851 -> 772 ms
+each; graph 8069 -> 5801 ms together with step 1. llama-bench, interleaved:
+  ub 512:  pp512 316.8 -> 324.9, pp2048 293.4 -> 301.1 (+2.6%, step 2 alone, 3 rounds)
+  ub 2048: pp2048 248.6 -> 355.0 t/s (+43%, steps 1+2 against both off; ub 512 baseline was 265.4, ds4 241.5)
+Batched perplexity identical at ub 512 and ub 2048, twice each. test-backend-ops MUL_MAT_ID 1084/1084.
+Critical path at ub 2048 is now FA (kv=2560, 51 ms per sparse layer, 18.5%), then MoE down 17.9%, gate+up 26.6%.
+Server note: ~/Models/models.ini runs the router with ubatch-size 2048, so the ub 2048 numbers are the ones that apply there.
