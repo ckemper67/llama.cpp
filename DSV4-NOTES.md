@@ -420,3 +420,22 @@ llama-bench, 2 rounds interleaved: ub 2048 pp2048 395.2 -> 421.1 t/s (+6.6%); ub
 Left: the output scatter (the hack's remaining gain: gate/up 2.7 ms, down 2.3 ms per layer) and tile padding (93% at
 granularity 8 against 86%); both would need the MoE intermediates kept in id-list order across gate/up/swiglu/down, a
 graph change.
+
+Step 5, multi-token steps (decode batches of 2-8 tokens: speculative verification, parallel slots). llama-bench -p k -d 4096,
+ms per step: k=1 31.1, 2 54.1, 3 59.5, 4 66.6, 6 82.4, 8 98.8 -- one token to two cost 23 ms, then about 7 ms per token.
+Op profile of the 2 token step against 1: CSA flash attention 118 -> 525 us per layer (+8.5 ms: the prefill MQA kernel
+launches 8 threadgroups per token, 16 for two tokens, each walking its whole key list) and hc_mixes 15 -> 50 us (+2.9 ms:
+the fused RMS_NORM + mat-vec covered one row only; 2 rows took the separate path, 4 rows less badly).
+Fixes:
+ - kernel_flash_attn_ext_mqa_prefill_f16_dk512 splits the key list over nwg threadgroups for up to 32 tokens
+   (nwg = 32/tokens, at most 16: about 256 threadgroups), partial O/S/M to the temp buffer and the decode path's
+   kernel_flash_attn_ext_mqa_reduce (rows = heads x tokens x streams); one split writes dst directly as before.
+   GGML_METAL_FA_MQA_PREFILL_SPLIT=0 disables. test-backend-ops FLASH_ATTN_EXT hsk=512 154/154 (nb 2, 3, 4, 8, 16, 33).
+ - kernel_rms_norm_mul_mv_f16_f32 takes up to 8 rows: grid (K/256, rows), partials per row, one counter, the last
+   threadgroup of the grid merges every row. Fusion check allows 1..8 rows (GGML_METAL_FUSION_HC_MIX=0 disables).
+   KL divergence fused vs unfused at 4 tokens per batch: 0.001, same top p 98.0%.
+ms per step at depth 4096 (flash attention splits, then plus hc_mix):
+  k=2 54.0 -> 46.3 -> 43.7;  k=3 59.2 -> 52.2 -> 51.1;  k=4 66.7 -> 60.0 -> 59.5;  k=8 98.7 -> 94.7 -> 94.1
+tg32 unchanged (34.1 / 33.1 t/s at depth 0 / 4096). MUL_MAT 2673/2673.
+What is left in a k-token step is the MoE mat-vec (mul_mv_id): gate 77 / 128 / 228 us at k = 1 / 2 / 4, about 3-4x
+its bandwidth floor and linear in k (each (token, expert) pair rereads its expert); then attn_wo_a / attn_out at 80-86 us.
