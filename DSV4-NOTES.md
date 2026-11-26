@@ -439,3 +439,21 @@ ms per step at depth 4096 (flash attention splits, then plus hc_mix):
 tg32 unchanged (34.1 / 33.1 t/s at depth 0 / 4096). MUL_MAT 2673/2673.
 What is left in a k-token step is the MoE mat-vec (mul_mv_id): gate 77 / 128 / 228 us at k = 1 / 2 / 4, about 3-4x
 its bandwidth floor and linear in k (each (token, expert) pair rereads its expert); then attn_wo_a / attn_out at 80-86 us.
+
+Step 6, DSpark speculative decoding in llama.cpp (2026-11-25). Drafter: singulared/DeepSeek-V4-Flash-0731-DSpark-GGUF,
+file DeepSeek-V4-Flash-0731-DSpark-Q2K-Q4K.gguf (8.41 GB, MIT, GGUF v3, arch dflash, 81 tensors, 3 blocks, block_size 5,
+target layers 41-43; Q2_K gate/up, Q4_K down, Q8_0 attention), saved in ~/Models/dwarfstar/dspark-singulared/. ds4's own
+support files (deepseek4-dspark, deepseek4_mtp_support) are a different format and do not load in llama.cpp. The target
+is ds4f-q2.gguf (the 0731 checkpoint); deepseek4.cpp already exports the layer inputs.
+  llama-server -m ds4f-q2.gguf -md <drafter> -ngl 99 -ngld 99 -fa on --spec-type draft-dspark --spec-draft-n-max N
+M1 Ultra, greedy, 400 tokens, llama-server /completion; plain decode 33.8 / 34.0 t/s (rewrite a file / write from scratch):
+  n_max 1: 38.2 (rewrite)
+  n_max 2: 45.3 (rewrite)
+  n_max 3: 51.8 / 57.9      accepted 286/336 and 298/303 drafted tokens
+  n_max 4: 53.8 / 63.3
+  n_max 5: 58.4 / 67.5      accepted 321/388 and 331/340   (+73% / +98%)
+Output at n_max 5: the from-scratch generation is byte-identical to plain decoding (2011 bytes); the rewrite diverges at a
+near tie (one space after a period) and stays coherent. Before the multi-token fixes (step 5) the same drafter would have
+paid 54 ms for a 2 token step instead of 43.7 ms. ds4's own DSpark on this machine: 25.9 against 27.8 t/s plain (slower).
+Not tried: n_max above 5 (block_size is 5), parallel slots with speculation, the BF16 drafter (10.9 GB, MXFP4 experts),
+agentic prompts with long contexts. The card's own numbers (n_max 2 best, +44%) are for an AMD gfx1151.
