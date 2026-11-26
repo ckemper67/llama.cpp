@@ -910,7 +910,10 @@ kernel void kernel_flash_attn_ext_mqa_prefill_f16_dk512(
     constexpr short C   = 16;   // keys per block
     constexpr short LK  = D + 8; // row stride of the staged keys (halfs): offset the rows in the banks
 
-    const int ih0 = tgpig.x*R;
+    // a few tokens: the key list is split over nwg threadgroups (the partial results are merged by
+    // kernel_flash_attn_ext_mqa_reduce), so the grid still fills the GPU
+    const int iwg = tgpig.x % args.nwg;
+    const int ih0 = (tgpig.x/args.nwg)*R;
     const int iq1 = tgpig.y;
     const int iq3 = tgpig.z;
 
@@ -960,7 +963,11 @@ kernel void kernel_flash_attn_ext_mqa_prefill_f16_dk512(
 
     device const char * kbase = k + ik2*args.nb12 + ik3*args.nb13;
 
-    for (int kb = 0; kb < args.n_kv_max_padded; kb += C) {
+    const int nblk = args.n_kv_max_padded/C;
+    const int bpw  = (nblk + args.nwg - 1)/args.nwg;
+    const int kb1  = min(args.n_kv_max_padded, (iwg + 1)*bpw*C);
+
+    for (int kb = iwg*bpw*C; kb < kb1; kb += C) {
         threadgroup_barrier(mem_flags::mem_threadgroup); // the previous block is done with sk / ss / sp / sf / sr / sm
 
         if (tiitg < C) {
@@ -1058,17 +1065,29 @@ kernel void kernel_flash_attn_ext_mqa_prefill_f16_dk512(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // attention sink of each head; O is scaled by diag(ms/S) on the way out
+    // dst is [D, heads, tokens, streams]: the 8 heads of the group are 8 consecutive rows
+    const uint64_t rid0 = ((uint64_t) iq3*args.ne01 + iq1)*args.ne02 + ih0;
+
+    // attention sink of each head, folded into split 0. one split: O is scaled by diag(ms/S) and written to dst; several:
+    // O is scaled by diag(ms) and written with S and M to the temp buffer, kernel_flash_attn_ext_mqa_reduce merges them
     if (c == 0) {
         float ms = 1.0f;
-        if (args.has_sinks) {
+        if (args.has_sinks && iwg == 0) {
             const float sv = ((device const float *) sinks)[ih0 + r];
             const float Mn = max(M, sv);
             ms = exp(M - Mn);
             S  = S*ms + exp(sv - Mn);
             M  = Mn;
         }
-        sf[r*R + r] = S == 0.0f ? 0.0f : ms/S;
+        if (args.nwg == 1) {
+            sf[r*R + r] = S == 0.0f ? 0.0f : ms/S;
+        } else {
+            sf[r*R + r] = ms;
+
+            device float * ssm = (device float *) dst + (uint64_t) args.nwg*args.nrows*D;
+            ssm[2*((uint64_t) iwg*args.nrows + rid0 + r) + 0] = S;
+            ssm[2*((uint64_t) iwg*args.nrows + rid0 + r) + 1] = M;
+        }
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1076,8 +1095,7 @@ kernel void kernel_flash_attn_ext_mqa_prefill_f16_dk512(
     simdgroup_float8x8 mf;
     simdgroup_load(mf, sf, R);
 
-    // dst is [D, heads, tokens, streams]: the 8 heads of the group are 8 consecutive rows
-    device float * o = (device float *) dst + (((uint64_t) iq3*args.nrows + iq1)*args.ne02 + ih0)*D + d1;
+    device float * o = (device float *) dst + ((uint64_t) iwg*args.nrows + rid0)*D + d1;
     for (short t = 0; t < NT; ++t) {
         simdgroup_multiply(lo[t], mf, lo[t]);
         simdgroup_store(lo[t], o + 8*t, D);

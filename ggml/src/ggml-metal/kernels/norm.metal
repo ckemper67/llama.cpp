@@ -369,7 +369,8 @@ kernel void kernel_group_norm_f32(
     }
 }
 
-// RMS_NORM + MUL_MAT for one row: dst[n] = sum_k x[k]*w[n][k] / sqrt(mean(x^2) + eps), w f16 [N, K]
+// RMS_NORM + MUL_MAT for a few rows (a decode token, or the tokens of a speculative verification step, up to 8):
+// dst[r][n] = sum_k x[r][k]*w[n][k] / sqrt(mean(x[r]^2) + eps), w f16 [N, K]
 // (the DeepSeek-V4 hyper-connection mixes, K = 16384, N = 24). Found by a Mirage superoptimizer
 // search: split K over K/256 threadgroups of 32 simdgroups; every threadgroup computes the sum of
 // squares over the whole row itself (no cross-threadgroup wait), simdgroup n takes the dot of its
@@ -379,11 +380,11 @@ kernel void kernel_rms_norm_mul_mv_f16_f32(
         constant ggml_metal_kargs_rms_norm_mul_mv & args,
         device const char  * src0,
         device const float * x,
-        coherent(device) device float * part, // [K/256, N] partials
+        coherent(device) device float * part, // [nrows, K/256, N] partials
         device       float * dst,
         device atomic_uint * cnt,             // 0 on entry, left at 0
-        uint   tgpig[[threadgroup_position_in_grid]],
-        uint   ntg  [[threadgroups_per_grid]],
+        uint2  tgpig[[threadgroup_position_in_grid]],
+        uint2  ntg2 [[threadgroups_per_grid]],
         ushort tpitg[[thread_index_in_threadgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]]) {
@@ -393,6 +394,13 @@ kernel void kernel_rms_norm_mul_mv_f16_f32(
 
     const int K = args.ne00;
     const int N = args.ne01;
+
+    // one threadgroup per (256-wide slice of K, row of x)
+    const int row = tgpig.y;
+    const int ngx = ntg2.x;
+    const uint ntg = ngx*ntg2.y;
+
+    x += (int64_t) row*K;
 
     float ss = 0.0f;
     for (int i = 4*tpitg; i < K; i += 4*1024) {
@@ -411,7 +419,7 @@ kernel void kernel_rms_norm_mul_mv_f16_f32(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const int k0 = 256*tgpig;
+    const int k0 = 256*tgpig.x;
     if (sgitg < N) {
         device const half * w = (device const half *) (src0 + sgitg*args.nb01) + k0;
         float acc = 0.0f;
@@ -420,7 +428,7 @@ kernel void kernel_rms_norm_mul_mv_f16_f32(
         }
         acc = simd_sum(acc);
         if (tiisg == 0) {
-            part[tgpig*N + sgitg] = acc*sscale;
+            part[((int64_t) row*ngx + tgpig.x)*N + sgitg] = acc*sscale;
         }
     }
 
@@ -435,14 +443,17 @@ kernel void kernel_rms_norm_mul_mv_f16_f32(
     }
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
 
+    // the last threadgroup of the grid merges the partials of every row
     if (sgitg < N) {
-        float acc = 0.0f;
-        for (uint g = tiisg; g < ntg; g += 32) {
-            acc += part[g*N + sgitg];
-        }
-        acc = simd_sum(acc);
-        if (tiisg == 0) {
-            dst[sgitg] = acc;
+        for (int r = 0; r < args.nrows; ++r) {
+            float acc = 0.0f;
+            for (int g = tiisg; g < ngx; g += 32) {
+                acc += part[((int64_t) r*ngx + g)*N + sgitg];
+            }
+            acc = simd_sum(acc);
+            if (tiisg == 0) {
+                dst[(int64_t) r*N + sgitg] = acc;
+            }
         }
     }
     if (tpitg == 0) {

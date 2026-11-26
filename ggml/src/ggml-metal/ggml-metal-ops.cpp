@@ -4557,6 +4557,13 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             !(getenv("GGML_METAL_FA_MQA_PREFILL") && atoi(getenv("GGML_METAL_FA_MQA_PREFILL")) == 0);
 
         if (use_mqa_prefill) {
+            // a few tokens fill too few threadgroups (8 per token) and each walks the whole list: split the list so that the grid
+            // has about 256 threadgroups, merged by kernel_flash_attn_ext_mqa_reduce (GGML_METAL_FA_MQA_PREFILL_SPLIT=0 disables)
+            const bool split_ok = !(getenv("GGML_METAL_FA_MQA_PREFILL_SPLIT") && atoi(getenv("GGML_METAL_FA_MQA_PREFILL_SPLIT")) == 0);
+            const int  nwg      = split_ok && ne01 <= 32 ? std::max(1, std::min(16, 32/(int) ne01)) : 1;
+
+            GGML_ASSERT(nwg == 1 || (size_t) nwg*ne01*ne02*ne03*(ne20 + 2)*sizeof(float) <= ggml_metal_op_flash_attn_ext_extra_tmp(op));
+
             ggml_metal_kargs_flash_attn_ext_mqa args = {
                 /*.ne02            =*/ ne02,
                 /*.ne03            =*/ ne03,
@@ -4572,13 +4579,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 /*.ne32            =*/ ne32,
                 /*.ne33            =*/ ne33,
                 /*.nb33            =*/ nb33,
-                /*.nrows           =*/ ne01, // query tokens per stream
-                /*.nwg             =*/ 1,
+                /*.nrows           =*/ ne1*ne2*ne3, // rows of dst
+                /*.nwg             =*/ nwg,
                 /*.scale           =*/ scale,
                 /*.n_kv_max_padded =*/ n_kv_max_padded,
                 /*.has_sinks       =*/ has_sinks,
                 /*.nb01            =*/ nb01,
                 /*.nb31            =*/ nb31,
+                /*.ne01            =*/ ne01,
             };
 
             if (need_sync) {
@@ -4599,10 +4607,23 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_src3, 3);
             ggml_metal_encoder_set_buffer  (enc, bid_src4, 4);
             ggml_metal_encoder_set_buffer  (enc, bid_idx,  5);
-            ggml_metal_encoder_set_buffer  (enc, bid_dst,  6);
+            ggml_metal_encoder_set_buffer  (enc, nwg > 1 ? bid_tmp : bid_dst, 6);
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, ne02/8, ne01, ne03, 32, 4, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, nwg*(ne02/8), ne01, ne03, 32, 4, 1);
+
+            if (nwg > 1) {
+                ggml_metal_op_concurrency_reset(ctx);
+
+                auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_mqa_named(lib, "kernel_flash_attn_ext_mqa_reduce");
+
+                ggml_metal_encoder_set_pipeline(enc, pipeline0);
+                ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
+                ggml_metal_encoder_set_buffer  (enc, bid_dst, 2);
+
+                ggml_metal_encoder_dispatch_threadgroups(enc, args.nrows, 1, 1, 128, 1, 1);
+            }
 
             return 1;
         }
@@ -4644,6 +4665,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 /*.has_sinks       =*/ has_sinks,
                 /*.nb01            =*/ nb01,
                 /*.nb31            =*/ nb31,
+                /*.ne01            =*/ ne01,
             };
 
             const size_t size_part = (size_t) 16*nrows*(ne20 + 2)*sizeof(float);
@@ -6062,9 +6084,11 @@ int ggml_metal_op_rms_norm_mul_mv_fused(ggml_metal_op_t ctx, int idx) {
         /*.ne01 =*/ (int32_t) w->ne[1],
         /*.nb01 =*/ w->nb[1],
         /*.eps  =*/ eps,
+        /*.nrows =*/ (int32_t) ggml_nrows(x),
     };
 
-    GGML_ASSERT((x->ne[0]/256)*w->ne[1]*sizeof(float) <= ggml_nbytes(norm));
+    GGML_ASSERT(ggml_nrows(x) >= 1 && ggml_nrows(x) <= 8);
+    GGML_ASSERT((x->ne[0]/256)*w->ne[1]*ggml_nrows(x)*sizeof(float) <= ggml_nbytes(norm));
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -6074,7 +6098,7 @@ int ggml_metal_op_rms_norm_mul_mv_fused(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm),   4);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_device_get_counter(ctx->dev, ctx->node_idx(idx)), 5);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, x->ne[0]/256, 1, 1, 1024, 1, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, x->ne[0]/256, ggml_nrows(x), 1, 1024, 1, 1);
 
     return 2;
 }

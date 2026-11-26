@@ -643,7 +643,7 @@ static bool ggml_metal_fusion_check_add_dsv4_hc_post(
            (!ggml_metal_fusion_overlap(post, b) || (one && ggml_metal_fusion_is_dst_row(post, b)));
 }
 
-// RMS_NORM + MUL_MAT for a single row with a few-row f16 matrix: the DeepSeek-V4 hyper-connection
+// RMS_NORM + MUL_MAT for up to 8 rows (a decode token or a speculative verification step) with a few-row f16 matrix: the DeepSeek-V4 hyper-connection
 // mixes rms_norm(flat[16384]) @ hc_fn[16384, 24]; kernel_rms_norm_mul_mv_f16_f32 splits K by 256.
 // The two nodes differ in shape, so the generic element-wise chain check does not apply
 // (unsafe = true) and the subgraph check runs here.
@@ -676,10 +676,10 @@ static bool ggml_metal_fusion_check_rms_norm_mul_mv(
 
     return mm->src[1] == norm &&
         x->type == GGML_TYPE_F32 && norm->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F16 &&
-        ggml_nrows(x) == 1 && ggml_is_contiguous(x) && ggml_is_contiguous(norm) &&
+        ggml_nrows(x) >= 1 && ggml_nrows(x) <= 8 && ggml_is_contiguous(x) && ggml_is_contiguous(norm) &&
         K % 256 == 0 && w->ne[0] == K && w->ne[1] <= 32 && w->ne[2] == 1 && w->ne[3] == 1 &&
         w->nb[0] == sizeof(ggml_fp16_t) && w->nb[1] % 8 == 0 &&
-        ggml_nrows(mm) == 1 && ggml_is_contiguous(mm) &&
+        ggml_nrows(mm) == ggml_nrows(x) && ggml_is_contiguous(mm) &&
         // the norm output is used by the mul_mat only and is not a graph output
         ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 2, fusion->ops.data(), &node_idxs[idx + 1], 1);
 }

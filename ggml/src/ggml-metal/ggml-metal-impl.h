@@ -555,6 +555,7 @@ typedef struct {
     int32_t  has_sinks;
     uint64_t nb01;
     uint64_t nb31;
+    int32_t  ne01;
 } ggml_metal_kargs_flash_attn_ext_mqa;
 
 typedef struct {
@@ -570,6 +571,7 @@ typedef struct {
     int32_t  ne01; // N: matrix rows (outputs), <= 32
     uint64_t nb01; // matrix row stride (bytes)
     float    eps;
+    int32_t  nrows; // rows of x (tokens), <= 8
 } ggml_metal_kargs_rms_norm_mul_mv;
 
 typedef struct {
