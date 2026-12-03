@@ -1144,7 +1144,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_Q8_0:
             {
-                nsg = N_SG_Q8_0;
+                static const int nsg_env = getenv("GGML_METAL_Q8_NSG") ? atoi(getenv("GGML_METAL_Q8_NSG")) : 0;
+                // simdgroups that split K over the same N_R0_Q8_0 rows (M1 Ultra, one token): a short K leaves one
+                // block slice per thread, so extra simdgroups only add the reduction: attn_q_b 32768 x 1024 75 -> 36 us
+                // with 1; wide matrices want 2 (4096 x 8192 45 -> 41 us); short rows with a long K want 4 (512 x 4096 8.2 -> 6.7 us)
+                const int nsg_auto = ne00 <= 1024 ? 1 : (ne01 <= 1024 ? 4 : N_SG_Q8_0);
+                nsg = nsg_env > 0 ? nsg_env : nsg_auto;
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;
             } break;

@@ -493,3 +493,12 @@ Left: Mirage's quant_gen search (decoders per machine) for q2_k / iq2_xxs; reali
   1.0 s instead of 106 s. A changed question after the shared prefix reused 35.4k tokens (7 s).
 - The first token text of a reused prefix can differ from the cold run (4 tail tokens are re-evaluated); the same happens
   with plain in-memory reuse without the disk tier, so it is not caused by it.
+
+## Step 9: q8_0 mat-vec, 4 rows per simdgroup, simdgroups by shape
+
+N_R0_Q8_0 2 -> 4, N_SG_Q8_0 4 -> 2; mul_mv picks 1 simdgroup for K <= 1024 (attn_q_b), 4 for rows <= 1024, else 2
+(GGML_METAL_Q8_NSG=n forces it). Row pointers are clamped to the last row so ne01 not a multiple of 4 is safe.
+Isolated (test-backend-ops perf): 32768 x 1024 75.3 -> 36.5 us, 4096 x 8192 45.3 -> 41.2, 4096 x 2048 15.7 -> 13.1 (nsg 1 -> 2),
+512 x 4096 8.2 -> 6.8. End to end tg32 @ d4096, interleaved A/B (DYLD_LIBRARY_PATH per copy: llama-bench has an absolute
+rpath into build/bin, so copied binaries silently load the same libraries without it): 32.47 -> 32.97 t/s (+1.5%).
+MUL_MAT q8_0 132/132 and MUL_MAT_ID 1086/1086 pass; greedy generation is still coherent ("The capital of France is Paris. It is located in the north-central part...").
