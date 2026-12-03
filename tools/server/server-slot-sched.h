@@ -96,6 +96,47 @@ struct server_prompt_cache {
     void update();
 };
 
+// a persistent tier for slot states: one state file and one token file per entry, found again by prompt prefix,
+// kept inside a size budget by dropping the least recently used entries
+struct server_kv_disk {
+    struct entry {
+        std::string   base; // path without extension, <base>.kv is the slot file, <base>.tok the packed tokens
+        server_tokens tokens;
+        size_t        bytes = 0;
+        int64_t       t_used = 0; // unix seconds, also the file mtime of the token file
+    };
+
+    std::string dir;
+    std::string tag; // identifies the model, entries of another model are not listed
+    size_t limit_bytes = 0; // 0 = no limit
+    int32_t min_tokens = 512;  // shorter prompts are not worth a file
+    int32_t min_step   = 2048; // new tokens that make a stored prompt worth another file
+
+    std::list<entry> entries;
+
+    bool enabled() const { return !dir.empty(); }
+
+    // creates the directory and lists the entries that belong to the tag
+    bool init(const std::string & dir, const std::string & tag, size_t limit_bytes);
+
+    size_t size() const;
+
+    // the entry sharing the longest prefix with the tokens, nullptr if none shares anything
+    entry * find_best(const server_tokens & tokens, size_t & n_lcp);
+
+    // true if no entry already holds all but min_step tokens of the prompt
+    bool wants(const server_tokens & tokens);
+
+    // names a new file for the tokens, the caller writes <base>.kv
+    std::string make_base(const server_tokens & tokens) const;
+
+    // registers a written <base>.kv, writes <base>.tok and drops entries the new one contains or that exceed the budget
+    bool add(const std::string & base, const server_tokens & tokens);
+
+    void touch(entry & e);
+    void remove(const std::string & base);
+};
+
 // what the scheduler needs to know about a slot
 struct server_slot_info {
     int id = -1;

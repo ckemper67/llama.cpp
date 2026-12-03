@@ -445,7 +445,15 @@ file DeepSeek-V4-Flash-0731-DSpark-Q2K-Q4K.gguf (8.41 GB, MIT, GGUF v3, arch dfl
 target layers 41-43; Q2_K gate/up, Q4_K down, Q8_0 attention), saved in ~/Models/dwarfstar/dspark-singulared/. ds4's own
 support files (deepseek4-dspark, deepseek4_mtp_support) are a different format and do not load in llama.cpp. The target
 is ds4f-q2.gguf (the 0731 checkpoint); deepseek4.cpp already exports the layer inputs.
-  llama-server -m ds4f-q2.gguf -md <drafter> -ngl 99 -ngld 99 -fa on --spec-type draft-dspark --spec-draft-n-max N
+  llama-server -m ds4f-q2.gguf -md <drafter> -ngl 99 -ngld 99 -fa on --spec-type draft-dspark --spec-draft-n-max N -c 32768 -np 1
+Without -c the context defaults to the model's 983808-token train length, 4 slots, and the KV plus the 81 GB target
+(89 GB of weights) puts wired memory at 120.6 GB on a 128 GiB M1 Ultra: past iogpu.wired_limit_mb (110 GB), so Metal
+prints "error: Insufficient Memory (00000008:***)" and every request 500s with "Compute error" (load still reports
+"model loaded"). -c 32768 -np 1 gives 92.5 GB wired, 22 GB free, 39.4 t/s on a 256 token greedy run (183/359 drafted
+tokens accepted), and holds at depth (16810 token prompt, 299 t/s prefill, 59.2 t/s decode). KV costs about 31 KiB per
+token (0.97 GB per 32k), so projected wired is 95.4 GB at 131072 and 99.3 GB at 262144, both under the 110 GB limit;
+524288 (107 GB) is the point where there is no headroom left. Only one instance of this model can run at a time.
+Default port 8080 also collides with the Signal gateway.
 M1 Ultra, greedy, 400 tokens, llama-server /completion; plain decode 33.8 / 34.0 t/s (rewrite a file / write from scratch):
   n_max 1: 38.2 (rewrite)
   n_max 2: 45.3 (rewrite)
@@ -457,3 +465,31 @@ near tie (one space after a period) and stays coherent. Before the multi-token f
 paid 54 ms for a 2 token step instead of 43.7 ms. ds4's own DSpark on this machine: 25.9 against 27.8 t/s plain (slower).
 Not tried: n_max above 5 (block_size is 5), parallel slots with speculation, the BF16 drafter (10.9 GB, MXFP4 experts),
 agentic prompts with long contexts. The card's own numbers (n_max 2 best, +44%) are for an AMD gfx1151.
+
+Step 7, IQ2_XXS mat-vec (MoE gate/up decode), hand experiments, none kept. test-backend-ops perf, MUL_MAT_ID iq2_xxs,
+256 experts, 6 used, m=2048 k=4096 n=1 (13 MB of weights): baseline 57.7 us (225 GB/s); Q2_K down shape (m=4096 k=2048) 47.2 us (340 GB/s).
+Isolation on the baseline kernel: loads only 24 us; no sign handling 48.9; table lookup replaced by arithmetic 62.7 (slower:
+the grid lookup is not the cost); neither table nor signs 50.1. So the cost is the multiply-accumulate with the int -> float
+convert (about 26 us above the loads), the signs add about 9 us, the table is cheap. At this size the kernel is limited by
+ALU work per weight, not by bandwidth: 2 bit weights are 4 per byte and M1 Ultra has about 26 ALU ops per byte of bandwidth.
+Variants (all correct, all slower): float4 grid table with a 16 entry sign table 108.7 us (8 KB table init per threadgroup,
+16 byte gathers); integer grid table, uchar4 -> float4 unpack, float4 sign-nibble table 72.8 us; bytes as half denormals
+(no convert, 2^24 applied once per 32 weights, sign bits ORed into bit 15 from a 4 byte mask table) 70.9 us -- the
+denormals survive on this GPU (tests pass) but the extra masks and loads cost more than the convert they save.
+Left: Mirage's quant_gen search (decoders per machine) for q2_k / iq2_xxs; realistic ceiling about 10-20% of the kernel
+(sign handling and convert), roughly 1 ms of the 31 ms decode token.
+
+## Step 8: persistent disk KV cache for llama-server
+
+`--kv-disk-dir PATH` and `--kv-disk-space-mb N` (default 16384, 0 = no limit; env LLAMA_ARG_KV_DISK_DIR / _SPACE_MB).
+- A finished request offers the slot state to the disk tier (slot file + checkpoints + draft state, same format as
+  `/slots/{id}?action=save`, plus a `.tok` file with the tokens). It is written only when the disk holds fewer than
+  min_step (2048) tokens of that prompt, and entries contained in a new one are deleted.
+- A new request restores the stored state sharing the longest prefix when that beats the slot's own prefix by 1024+ tokens.
+  The live state goes to the RAM prompt cache first if that is enabled.
+- Entries are tagged by model (desc, size, params, draft yes/no), listed again at startup, dropped LRU over the budget.
+- Not supported with multimodal input. Child/parent (n>1) tasks do not restore.
+- Measured (37.4k tokens, DSpark setup): save 123 ms (312 MiB), restore 89 ms; same prompt after a server restart
+  1.0 s instead of 106 s. A changed question after the shared prefix reused 35.4k tokens (7 s).
+- The first token text of a reused prefix can differ from the cold run (4 tail tokens are re-evaluated); the same happens
+  with plain in-memory reuse without the disk tier, so it is not caused by it.
