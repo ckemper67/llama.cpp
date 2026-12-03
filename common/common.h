@@ -732,6 +732,9 @@ struct common_params {
     bool log_json = false;
 
     std::string slot_save_path;
+
+    std::string kv_disk_dir;           // persistent prompt state cache, empty = disabled
+    int32_t     kv_disk_mib = 16384;   // size budget of the directory, 0 = no limit
     std::string media_path; // path to directory for loading media files
     bool media_allow_private_urls = false; // allow http(s) media URLs on local or private addresses
 
