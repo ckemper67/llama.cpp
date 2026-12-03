@@ -5,6 +5,11 @@
 #include "log.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 
 //
 // server_prompt
@@ -305,6 +310,201 @@ void server_prompt_cache::update() {
         SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB\n",
                 (const void *)&state, state.prompt.n_tokens(), state.prompt.checkpoints.size(), state.size() / (1024.0 * 1024.0));
     }
+}
+
+//
+// server_kv_disk
+//
+
+namespace fs = std::filesystem;
+
+static int64_t kv_disk_now() {
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+static size_t kv_disk_file_size(const std::string & path) {
+    std::error_code ec;
+    const auto n = fs::file_size(path, ec);
+    return ec ? 0 : (size_t) n;
+}
+
+bool server_kv_disk::init(const std::string & dir_new, const std::string & tag_new, size_t limit_new) {
+    dir         = dir_new;
+    tag         = tag_new;
+    limit_bytes = limit_new;
+    entries.clear();
+
+    if (dir.empty()) {
+        return false;
+    }
+
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec || !fs::is_directory(dir, ec)) {
+        SRV_ERR("kv disk cache: cannot use directory '%s'\n", dir.c_str());
+        dir.clear();
+        return false;
+    }
+
+    for (const auto & de : fs::directory_iterator(dir, ec)) {
+        const std::string name = de.path().filename().string();
+        if (name.size() < tag.size() + 5 || name.compare(0, tag.size(), tag) != 0 || de.path().extension() != ".tok") {
+            continue;
+        }
+
+        const std::string base = (de.path().parent_path() / de.path().stem()).string();
+
+        entry e;
+        e.base = base;
+
+        bool ok = false;
+        {
+            std::ifstream ifs(base + ".tok", std::ios::binary | std::ios::ate);
+            const size_t n = ifs ? (size_t) ifs.tellg() : 0;
+            if (n > 0 && n % sizeof(llama_token) == 0) {
+                llama_tokens packed(n / sizeof(llama_token));
+                ifs.seekg(0);
+                ifs.read(reinterpret_cast<char *>(packed.data()), n);
+                if (ifs) {
+                    try {
+                        e.tokens = server_tokens::deserialize(packed, false);
+                        ok = true;
+                    } catch (const std::exception &) {
+                    }
+                }
+            }
+        }
+
+        const size_t n_kv = kv_disk_file_size(base + ".kv");
+        if (!ok || n_kv == 0 || e.tokens.size() == 0) {
+            // unreadable or half written, nothing refers to it
+            fs::remove(base + ".kv", ec);
+            fs::remove(base + ".tok", ec);
+            continue;
+        }
+
+        e.bytes  = n_kv + kv_disk_file_size(base + ".tok");
+        e.t_used = (int64_t) std::chrono::duration_cast<std::chrono::seconds>(fs::last_write_time(base + ".tok", ec).time_since_epoch()).count();
+        entries.push_back(std::move(e));
+    }
+
+    entries.sort([](const entry & a, const entry & b) { return a.t_used < b.t_used; });
+
+    SRV_INF("kv disk cache: %zu entries, %.1f MiB in '%s' (limit %.1f MiB)\n",
+            entries.size(), size() / (1024.0 * 1024.0), dir.c_str(), limit_bytes / (1024.0 * 1024.0));
+
+    return true;
+}
+
+size_t server_kv_disk::size() const {
+    size_t res = 0;
+    for (const auto & e : entries) {
+        res += e.bytes;
+    }
+    return res;
+}
+
+server_kv_disk::entry * server_kv_disk::find_best(const server_tokens & tokens, size_t & n_lcp) {
+    entry * best = nullptr;
+    n_lcp = 0;
+    for (auto & e : entries) {
+        const size_t n = e.tokens.get_common_prefix(tokens);
+        if (n > n_lcp) {
+            n_lcp = n;
+            best  = &e;
+        }
+    }
+    return best;
+}
+
+bool server_kv_disk::wants(const server_tokens & tokens) {
+    if (!enabled() || (int32_t) tokens.size() < min_tokens) {
+        return false;
+    }
+    size_t n_lcp = 0;
+    find_best(tokens, n_lcp);
+    return (int64_t) tokens.size() - (int64_t) n_lcp >= min_step || n_lcp == 0;
+}
+
+std::string server_kv_disk::make_base(const server_tokens & tokens) const {
+    // FNV-1a over the packed tokens, plus the length and the time so that a rewrite never collides with a live file
+    const std::vector<char> packed = tokens.serialize();
+    uint64_t h = 1469598103934665603ull;
+    for (char c : packed) {
+        h = (h ^ (uint8_t) c) * 1099511628211ull;
+    }
+    char buf[64];
+    snprintf(buf, sizeof(buf), "-%016" PRIx64 "-%zu-%" PRId64, h, tokens.size(), kv_disk_now());
+    return (fs::path(dir) / (tag + buf)).string();
+}
+
+bool server_kv_disk::add(const std::string & base, const server_tokens & tokens) {
+    std::error_code ec;
+
+    const std::vector<char> packed = tokens.serialize();
+    const std::string tok_tmp = base + ".tok.tmp";
+    {
+        std::ofstream ofs(tok_tmp, std::ios::binary | std::ios::trunc);
+        ofs.write(packed.data(), packed.size());
+        if (!ofs) {
+            fs::remove(base + ".kv", ec);
+            fs::remove(tok_tmp, ec);
+            return false;
+        }
+    }
+    fs::rename(tok_tmp, base + ".tok", ec);
+    if (ec) {
+        fs::remove(base + ".kv", ec);
+        fs::remove(tok_tmp, ec);
+        return false;
+    }
+
+    // entries the new one contains are redundant
+    for (auto it = entries.begin(); it != entries.end();) {
+        if (it->tokens.get_common_prefix(tokens) == it->tokens.size()) {
+            fs::remove(it->base + ".kv", ec);
+            fs::remove(it->base + ".tok", ec);
+            it = entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    entry e;
+    e.base   = base;
+    e.tokens = tokens.clone();
+    e.bytes  = kv_disk_file_size(base + ".kv") + kv_disk_file_size(base + ".tok");
+    e.t_used = kv_disk_now();
+    entries.push_back(std::move(e));
+
+    while (limit_bytes > 0 && entries.size() > 1 && size() > limit_bytes) {
+        SRV_INF("kv disk cache: over budget, removing '%s' (%.1f MiB)\n", entries.front().base.c_str(), entries.front().bytes / (1024.0 * 1024.0));
+        fs::remove(entries.front().base + ".kv", ec);
+        fs::remove(entries.front().base + ".tok", ec);
+        entries.pop_front();
+    }
+
+    return true;
+}
+
+void server_kv_disk::touch(entry & e) {
+    e.t_used = kv_disk_now();
+    std::error_code ec;
+    fs::last_write_time(e.base + ".tok", fs::file_time_type::clock::now(), ec);
+    // keep the list ordered, oldest first
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (&*it == &e) {
+            entries.splice(entries.end(), entries, it);
+            break;
+        }
+    }
+}
+
+void server_kv_disk::remove(const std::string & base) {
+    std::error_code ec;
+    fs::remove(base + ".kv", ec);
+    fs::remove(base + ".tok", ec);
+    entries.remove_if([&](const entry & e) { return e.base == base; });
 }
 
 //
