@@ -1504,6 +1504,7 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
         /*.nbw3      =*/ w->nb[3],
         /*.nbm1      =*/ m->nb[1],
         /*.nbm3      =*/ m->nb[3],
+        /*.nkptg     =*/ 0,
     };
 
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(q),  1);
@@ -1512,20 +1513,33 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m),  4);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
 
-    // decode (one or two query tokens): one threadgroup per 8 keys with all head tiles at once
+    // decode and speculative verify (up to 8 query tokens, GGML_METAL_LID_DEC_MAX): one threadgroup per token
+    // and key range, Q kept in registers
     const int nh = (int) q->ne[1];
-    if (q->ne[2] <= 2 && nh % OP_LIGHTNING_INDEXER_NHPTG == 0 && nh <= 256) {
+    static const int dec_max = [] { const char * e = getenv("GGML_METAL_LID_DEC_MAX"); return e ? atoi(e) : 8; }();
+    if (q->ne[2] <= dec_max && nh % OP_LIGHTNING_INDEXER_NHPTG == 0 && nh <= 64) {
         auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, true);
 
+        constexpr int NKC = OP_LIGHTNING_INDEXER_NKC;
+        constexpr int DK  = OP_LIGHTNING_INDEXER_DK;
+
+        // enough threadgroups to fill the GPU, but each walks several chunks so the Q staging is amortized
+        static const int tg_target = [] { const char * e = getenv("GGML_METAL_LID_TG"); return e ? atoi(e) : 512; }();
+        const int n_kv     = (int) k->ne[2];
+        const int n_chunks = (n_kv + NKC - 1)/NKC;
+        const int n_tg_bs  = (int) (q->ne[2]*q->ne[3]);
+        const int cptg     = std::max(1, (n_chunks*n_tg_bs + tg_target - 1)/tg_target);
+        args.nkptg = cptg*NKC;
+
         const int    nsg  = nh/OP_LIGHTNING_INDEXER_NHPTG;
-        const size_t smem = sizeof(uint16_t)*(OP_LIGHTNING_INDEXER_NKPSG + nh)*OP_LIGHTNING_INDEXER_DK +
-                            sizeof(float)*(nh + nh*OP_LIGHTNING_INDEXER_NKPSG);
+        const size_t nreg = std::max<size_t>(sizeof(uint16_t)*nh*DK, sizeof(uint16_t)*NKC*DK + sizeof(float)*nh*NKC);
+        const size_t smem = nreg + sizeof(float)*nh;
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
         ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(smem, 16), 0);
         ggml_metal_encoder_dispatch_threadgroups(enc,
-                (k->ne[2] + OP_LIGHTNING_INDEXER_NKPSG - 1)/OP_LIGHTNING_INDEXER_NKPSG,
+                (n_kv + args.nkptg - 1)/args.nkptg,
                 q->ne[2], q->ne[3], 32, nsg, 1);
 
         return 1;

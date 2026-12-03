@@ -18,7 +18,7 @@ The csa_k_all CONCAT does not show up on the critical path (it overlaps the inde
 
 | # | item | critical-path gain (est) | evidence | status |
 |---|------|--------------------------|----------|--------|
-| 1 | CSA indexer chain at depth: lightning indexer scoring (213 us x 16 at 147k) + top-k mask (155 us x 16), fuse or speed up | top-k half DONE (+4.1% at 147k, 1.7 ms); indexer scoring open; up to 6.7 ms at 147k, so about 3 ms (+7% decode at depth) if half is recovered; nothing at shallow depth | segment profile: 7.3 ms vs 0.6 ms at 4k | partly done, scoring kernel next |
+| 1 | CSA indexer chain at depth: lightning indexer scoring (213 us x 16 at 147k) + top-k mask (155 us x 16), fuse or speed up | top-k half DONE (+4.1% at 147k, 1.7 ms); indexer scoring DONE (+6.4% tg / +4.6% 6-token verify at 147k); up to 6.7 ms at 147k, so about 3 ms (+7% decode at depth) if half is recovered; nothing at shallow depth | segment profile: 7.3 ms vs 0.6 ms at 4k | mostly done; scoring now compute-bound (73 us, about 9 TFLOPS), radix/tie paths left |
 | 2 | Verify-step profile at 147k (5-6 token step) | decides what speculation is worth at depth | n5 vs n4: a 5-token verify costs more than it earns on hard content | needs a profile first |
 | 3 | attn_wo_a (61 us x 43) and attn_out (65 us x 43, merged with hc_comb): q8_0 roofline check | 5.3 ms of the 4k step on the critical path; unknown headroom | segment profile; isolated 4096 x 8192 is 41 us | needs an isolated check |
 | 4 | CSA attention at kv=39424 (176 us vs 104 us at 4k) and HCA attention (137 us vs 79 us) | about 2.6 ms together at depth | segment profile | open, look at what the masked keys cost |
@@ -60,3 +60,6 @@ After each measurement, update the evidence column, move the item, and add a lin
   iq2_xxs dequant runs at about 90 GB/s vs 225 GB/s for the mat-vec, plus 15-45 us of scan/second-dispatch overhead.
   Committed opt-in (GGML_METAL_MMID_GRP=1, off by default). Revisit with fast few-row IQ2_XXS/Q2_K MMA decoders
   (Mirage quant_gen) or MMA only for experts with 3+ tokens. Next: lightning indexer scoring (item 1).
+- 2026-12-03: lightning indexer decode/verify kernel keeps Q in registers (was restaging all of Q per 8 keys) and also
+  takes 3-8 token verify steps: isolated 205 -> 73 us (1 token), 559 -> 325 us (6 tokens); tg32 @ d147456
+  25.10 -> 26.71 t/s (+6.4%), pp6 @ d147456 58.61 -> 61.32 t/s (+4.6%).

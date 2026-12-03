@@ -514,3 +514,23 @@ take the ranking path (240 / 180 us). Warp-aggregated histogram tried: slower (1
 End to end tg32 @ d147456 (llama-bench, 2 repeats): 23.72 -> 24.70 t/s (+4.1%).
 New tests: test_top_k_mask_select (whole-graph compare against CPU, several score distributions). Note the harness perf
 mode repeats only the last node, so it cannot time this chain; use a standalone benchmark.
+
+## Step 11: lightning indexer decode / verify kernel, Q in registers
+
+kernel_lightning_indexer_dec took one threadgroup per 8 keys and restaged all of Q (64 heads x 128, f32 -> half,
+32 KB read) for each of them: 16x more Q traffic than K. At 147k context (36864 compressed keys) that was 205 us per
+CSA layer for one token. Now one threadgroup per query token and range of keys (args.nkptg, about 512 threadgroups):
+Q is staged once, each simdgroup keeps Q^T of its 8 heads in registers, and the keys are walked in chunks of 32
+(stage, 4 independent 8x8 accumulators computing K*Q^T, one lane per key sums ReLU(qk)*w over the heads in order).
+It also takes 3-8 query tokens (DSpark verify), which used the batched prefill kernel before (GGML_METAL_LID_DEC_MAX,
+default 8).
+Isolated (test-backend-ops perf, kv 36864, 64 heads, f16 K): 1 token 205 -> 73 us, 2 tokens 400 -> 118, 6 tokens
+559 -> 325. Steps: Q in registers 205 -> 82; K*Q^T instead of Q*K^T (plain K tile loads, Q^T loaded transposed once)
+82 -> 73. Tried and dropped: f16 K tiles read straight from device memory (275 us, 8 simdgroups re-read each tile),
+2 tokens per threadgroup sharing the K chunk (177 vs 118 us), the threadgroup count (128..4096 all within 5%).
+Now the tile products dominate (68 us without K staging and the head sum): about 9 TFLOPS.
+New tests: few-token cases (1, 2, 3, 6, 8 tokens; 17 / 65 / 1000 / 4133 keys; f16 and q8_0; 1 and 4 streams);
+LIGHTNING_INDEXER 272/272; a sabotaged head sum fails 128 of them.
+End to end at d147456 (llama-bench, 2 repeats; A = libraries of the top-k commit via DYLD_LIBRARY_PATH, B = new):
+tg32 25.10 -> 26.71 t/s (+6.4%, 39.8 -> 37.4 ms per token); pp6 (DSpark-like 6-token verify step) 58.61 -> 61.32 t/s
+(+4.6%, 102.4 -> 97.8 ms per step).

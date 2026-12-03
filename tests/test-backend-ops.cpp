@@ -13834,6 +13834,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // few query tokens (decode / speculative verify): odd token counts and key counts that leave partial chunks
+    for (int kv : { 17, 65, 1000, 4133 }) {
+        for (int bs : { 1, 2, 3, 6, 8 }) {
+            for (auto [ns, nm] : { std::pair{1, 1}, std::pair{4, 1} }) {
+                for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                    test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, bs, ns, nm, type_K));
+                }
+            }
+        }
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -14502,6 +14513,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 512, 1));  // 4h PP-512
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 1024, 1)); // 4h PP-1024
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, true)); // KDA PP-64
+
+    // lightning_indexer, DeepSeek V4 Flash decode / DSpark verify at 147k context (36864 compressed keys)
+    for (int bs : { 1, 2, 6 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 64, 36864, bs, 1, 1, GGML_TYPE_F16));
+    }
 
     // lightning_indexer
     for (int kv : { 256, 4096, 65536 }) {

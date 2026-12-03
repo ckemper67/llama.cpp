@@ -558,10 +558,13 @@ template [[host_name("kernel_lightning_indexer_q5_0")]] kernel kernel_lightning_
 template [[host_name("kernel_lightning_indexer_q5_1")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q5_1, 2, dequantize_q5_1>;
 template [[host_name("kernel_lightning_indexer_q8_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q8_0, 2, dequantize_q8_0>;
 
-// lightning indexer for a few query tokens (decode): one threadgroup per 8 keys with one simdgroup per 8 query
-// heads, so all head tiles run at once instead of one after another. The tile products are the ones of
-// kernel_lightning_indexer, and one lane per key then sums ReLU(qk)*w over the heads in the same order, so the
-// scores are bit-identical. Needs NH % 8 == 0 and NH <= 256.
+// lightning indexer for a few query tokens (decode and speculative verify, up to 8 tokens). One threadgroup per
+// query token and range of args.nkptg keys, one simdgroup per 8 query heads. Each simdgroup keeps the 8 x DK slice
+// of Q^T of its heads in registers (staged once through threadgroup memory), then walks its key range in chunks of
+// NKC keys: stage the chunk, 8x8 tile products K*Q^T with one independent accumulator per 8-key tile, then one lane
+// per key sums ReLU(qk)*w over the heads in order (the order of kernel_lightning_indexer). An earlier version
+// restaged all of Q for every 8 keys, so it read 16x more Q than K (205 -> 73 us at 36864 keys, 64 heads).
+// threadgroup memory: max(NH*DK halves, NKC*DK halves + NH*NKC floats) + NH floats. Needs NH % 8 == 0, NH <= 64.
 template<
     typename kd4x4_t,
     short nl_k,
@@ -582,7 +585,7 @@ kernel void kernel_lightning_indexer_dec(
     constexpr short DK    = OP_LIGHTNING_INDEXER_DK;
     const     short NH    = FC_lightning_indexer_nh;
     constexpr short NHPTG = OP_LIGHTNING_INDEXER_NHPTG; // heads per simdgroup tile
-    constexpr short NKPSG = OP_LIGHTNING_INDEXER_NKPSG; // keys per threadgroup
+    constexpr short NKC   = OP_LIGHTNING_INDEXER_NKC;   // keys per chunk
 
     constexpr short DK4  = DK/4;
     constexpr short DK8  = DK/8;
@@ -591,35 +594,19 @@ kernel void kernel_lightning_indexer_dec(
     const short NTG = ntg.x*ntg.y;
 
     const int i_stream = tgpig.z;
-    const int i_kv     = tgpig.x*NKPSG;
+    const int ib       = tgpig.y; // query token
+    const int kv0      = tgpig.x*args.nkptg;
+    const int kv1      = min(kv0 + args.nkptg, args.n_kv);
 
-    threadgroup half    * sk   = shmem;                                 // [NKPSG][DK]
+    const int nreg = max(NH*DK*2, NKC*DK*2 + NH*NKC*4); // bytes of the shared region
+
+    threadgroup half    * sq    = shmem;                                    // [NH][DK]   (first)
+    threadgroup half4   * sq4   = (threadgroup half4   *) sq;
+    threadgroup half    * sk    = shmem;                                    // [NKC][DK]  (then)
     threadgroup half4x4 * sk4x4 = (threadgroup half4x4 *) sk;
-    threadgroup half4   * sq4  = (threadgroup half4 *) (sk + NKPSG*DK); // [NH][DK]
-    threadgroup half    * sq   = (threadgroup half  *) sq4;
-    threadgroup float   * sw   = (threadgroup float *) (sq + NH*DK);    // [NH]
-    threadgroup float   * sqk  = sw + NH;                               // [NH/NHPTG][NHPTG][NKPSG]
+    threadgroup float   * sqk   = (threadgroup float   *) (sk + NKC*DK);    // [NH][NKC]
+    threadgroup float   * sw    = (threadgroup float   *) ((threadgroup char *) shmem + nreg); // [NH]
 
-    for (short i = tiitg; i < NKPSG*DK16; i += NTG) {
-        const short ik  = i/DK16;
-        const short i16 = i%DK16;
-
-        half4x4 tmp;
-
-        if (i_kv + ik < args.n_kv) {
-            device const kd4x4_t * kr = (device const kd4x4_t *) (k + (i_kv + ik)*args.nbk2 + i_stream*args.nbk3);
-
-            deq_k(kr + i16/nl_k, i16%nl_k, tmp);
-        } else {
-            FOR_UNROLL (short j = 0; j < 4; ++j) {
-                tmp[j] = half4(0.0h);
-            }
-        }
-
-        sk4x4[i] = tmp;
-    }
-
-    const int ib = tgpig.y; // one query token per threadgroup row
     {
         device const char * pq = q + ib*args.nbq2 + i_stream*args.nbq3;
         device const char * pw = w + ib*args.nbw1 + i_stream*args.nbw3;
@@ -635,42 +622,77 @@ kernel void kernel_lightning_indexer_dec(
         for (short i = tiitg; i < NH; i += NTG) {
             sw[i] = ((device const float *) pw)[i];
         }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Q^T of this simdgroup's heads [8*sgitg, 8*sgitg + 8), kept in registers
+    simdgroup_half8x8 mq[DK8];
+    FOR_UNROLL (short i = 0; i < DK8; ++i) {
+        simdgroup_load(mq[i], sq + sgitg*NHPTG*DK + 8*i, DK, 0, true);
+    }
+
+    device const half * pm = (device const half *) (m   + ib*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
+    device      float * pd = (device      float *) (dst + ib*args.nb1  + i_stream*args.nb3);
+
+    for (int i_kv = kv0; i_kv < kv1; i_kv += NKC) {
+        threadgroup_barrier(mem_flags::mem_threadgroup); // Q loads / previous chunk done
+
+        for (short i = tiitg; i < NKC*DK16; i += NTG) {
+            const short ik  = i/DK16;
+            const short i16 = i%DK16;
+
+            half4x4 tmp;
+
+            if (i_kv + ik < kv1) {
+                device const kd4x4_t * kr = (device const kd4x4_t *) (k + (i_kv + ik)*args.nbk2 + i_stream*args.nbk3);
+
+                deq_k(kr + i16/nl_k, i16%nl_k, tmp);
+            } else {
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    tmp[j] = half4(0.0h);
+                }
+            }
+
+            sk4x4[i] = tmp;
+        }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // simdgroup s: heads [8*s, 8*s + 8) x the 8 keys
         {
-            simdgroup_float8x8 mqk = make_filled_simdgroup_matrix<float, 8>(0.0f);
-
-            FOR_UNROLL (short i = 0; i < DK8; ++i) {
-                simdgroup_half8x8 mk;
-                simdgroup_half8x8 mq;
-
-                simdgroup_load(mk, sk + 8*i, DK, 0, true);
-                simdgroup_load(mq, sq + sgitg*NHPTG*DK + 8*i, DK, 0, false);
-                simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+            simdgroup_float8x8 mqk[NKC/8];
+            FOR_UNROLL (short kt = 0; kt < NKC/8; ++kt) {
+                mqk[kt] = make_filled_simdgroup_matrix<float, 8>(0.0f);
             }
 
-            simdgroup_store(mqk, sqk + sgitg*NHPTG*NKPSG, NKPSG, 0, false);
+            FOR_UNROLL (short i = 0; i < DK8; ++i) {
+                FOR_UNROLL (short kt = 0; kt < NKC/8; ++kt) {
+                    simdgroup_half8x8 mk;
+
+                    simdgroup_load(mk, sk + kt*8*DK + 8*i, DK, 0, false);
+                    simdgroup_multiply_accumulate(mqk[kt], mk, mq[i], mqk[kt]); // [key][head]
+                }
+            }
+
+            FOR_UNROLL (short kt = 0; kt < NKC/8; ++kt) {
+                simdgroup_store(mqk[kt], sqk + sgitg*NHPTG*NKC + kt*8, NKC, 0, true); // -> [head][key]
+            }
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // one lane per key: ReLU, head weight, summed over the heads in order
-        if (sgitg == 0 && tiisg < NKPSG) {
+        if (tiitg < NKC) {
             float score = 0.0f;
             for (short t = 0; t < NH/NHPTG; ++t) {
-                threadgroup const float * pqk = sqk + t*NHPTG*NKPSG;
+                threadgroup const float * pqk = sqk + t*NHPTG*NKC;
                 FOR_UNROLL (short ih = 0; ih < NHPTG; ++ih) {
-                    score += max(pqk[ih*NKPSG + tiisg], 0.0f)*sw[t*NHPTG + ih];
+                    score += max(pqk[ih*NKC + tiitg], 0.0f)*sw[t*NHPTG + ih];
                 }
             }
 
-            const int ik = i_kv + tiisg;
-            if (ik < args.n_kv) {
-                device const half  * pm = (device const half  *) (m   + ib*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
-                device       float * pd = (device       float *) (dst + ib*args.nb1  + i_stream*args.nb3);
-
+            const int ik = i_kv + tiitg;
+            if (ik < kv1) {
                 pd[ik] = score + (float) pm[ik];
             }
         }
