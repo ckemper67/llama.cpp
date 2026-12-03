@@ -99,7 +99,27 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     const int64_t ne02 = op->src[0]->ne[2];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    static const int64_t ne21_min = [] { const char * e = getenv("GGML_METAL_MMID_MIN"); return e ? (int64_t) atoi(e) : (int64_t) 32; }();
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= ne21_min;
+}
+
+// grouped MUL_MAT_ID for 2-8 tokens (iq2_xxs / q2_K): tokens that share an expert decode its weights once.
+// off by default (slower than the plain kernel on real routing); GGML_METAL_MMID_GRP=1 enables it
+bool ggml_metal_op_mul_mat_id_use_grp(const struct ggml_tensor * op) {
+    static const bool enabled = [] { const char * e = getenv("GGML_METAL_MMID_GRP"); return e && atoi(e) != 0; }();
+
+    const ggml_tensor * src0 = op->src[0];
+    const int64_t n_used = op->src[2]->ne[0];
+    const int64_t n_tok  = op->src[2]->ne[1];
+
+    if (!enabled || op->src[1]->type != GGML_TYPE_F32 || n_tok < 2 || n_tok > 8 || n_used*n_tok > 64 || src0->ne[0] % 256 != 0) {
+        return false;
+    }
+    switch (src0->type) {
+        case GGML_TYPE_Q2_K:    return true;
+        case GGML_TYPE_IQ2_XXS: return src0->ne[0] >= 1024; // the non-split mat-vec layout
+        default:                return false;
+    }
 }
 
 // the most src1 rows of the few-row MMA kernels

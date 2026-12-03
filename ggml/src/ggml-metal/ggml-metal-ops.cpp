@@ -3461,7 +3461,9 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
         }
     } else {
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
+        const bool use_grp = ggml_metal_op_mul_mat_id_use_grp(op);
+
+        auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op, use_grp ? 1 : 0);
 
         const int nr0 = pipeline.nr0;
         const int nr1 = pipeline.nr1;
@@ -3515,6 +3517,16 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0 - 1)/(nr0), (_ne1 + nr1 - 1)/nr1, ne123, 32, nsg, 1);
         } else {
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0*nsg - 1)/(nr0*nsg), (_ne1 + nr1 - 1)/nr1, ne123, 32, nsg, 1);
+        }
+
+        if (use_grp) {
+            // experts with 2+ tokens: a separate kernel, so its registers do not limit the occupancy of the one above;
+            // the two write disjoint rows of dst
+            auto pipeline_grp = ggml_metal_library_get_pipeline_mul_mv_id(lib, op, 2);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline_grp);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline_grp.smem, 0);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + pipeline_grp.nr0 - 1)/pipeline_grp.nr0, 1, ne123, 32, pipeline_grp.nsg, 1);
         }
     }
 

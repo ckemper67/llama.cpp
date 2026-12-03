@@ -6078,6 +6078,48 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
     }
 };
 
+// MUL_MAT_ID with experts shared between tokens as in real routing: every token picks n_used distinct experts from a
+// pool of `pool` experts (pool 28 of 256, 6 used, 6 tokens: about 21 distinct experts per 36 pairs, as measured on DSV4)
+struct test_mul_mat_id_pool : public test_mul_mat_id {
+    const int pool;
+    test_mul_mat_id_pool(ggml_type type_a, ggml_type type_b, int n_mats, int n_used, bool b,
+            int64_t m, int64_t n, int64_t k, int pool)
+        : test_mul_mat_id(type_a, type_b, n_mats, n_used, b, m, n, k), pool(pool) {
+        GGML_ASSERT(n_used <= pool && pool <= n_mats);
+    }
+    std::string vars() override { return test_mul_mat_id::vars() + ",pool=" + std::to_string(pool); }
+    void init_ids(ggml_context * ctx) {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        std::vector<int32_t> all(n_mats);
+        for (int i = 0; i < n_mats; i++) { all[i] = i; }
+        std::shuffle(all.begin(), all.end(), rng);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32 || ggml_is_view_op(t->op)) {
+                continue;
+            }
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                std::vector<int32_t> pick(all.begin(), all.begin() + pool);
+                std::shuffle(pick.begin(), pick.end(), rng);
+                std::vector<int32_t> data(t->ne[0]);
+                for (int i = 0; i < t->ne[0]; i++) {
+                    data[i] = pick[i % pool];
+                }
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+            }
+        }
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+            }
+        }
+        init_ids(ctx);
+    }
+    void reinit_perf_iter(ggml_context * ctx) override { init_ids(ctx); }
+};
+
 // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -12452,6 +12494,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // few tokens (DSpark verify steps): grouped MUL_MAT_ID kernel for iq2_xxs / q2_K, heavy sharing (8 experts),
+    // pool sharing, no sharing (256 experts), broadcast and per-pair src1, skipped ids and repeated ids
+    for (ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_K}) {
+        for (int n : {2, 3, 6, 8}) {
+            for (bool broadcast : {false, true}) {
+                test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 8, 6, broadcast, 64, n, 1024));
+                test_cases.emplace_back(new test_mul_mat_id_pool(type, GGML_TYPE_F32, 64, 6, broadcast, 64, n, 1024, 10));
+            }
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 6, true, 64, n, 1024));
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 8, 6, false, 64, n, 1024, 0, false, true));
+            test_cases.emplace_back(new test_mul_mat_id_dup(type, GGML_TYPE_F32, 8, 6, false, 64, n, 1024));
+        }
+    }
+
     // Both experts receive every token
     for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K}) {
         for (int n : {64, 65}) {
@@ -13807,6 +13863,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // and the q8_0 attention projections, at one token
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 256, 6, false, 2048, 1, 4096));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K,    GGML_TYPE_F32, 256, 6, false, 4096, 1, 2048));
+    // DSpark verify steps (2-6 tokens): gate/up broadcast src1, down one src1 row per used expert
+    for (int64_t n_tokens : {2, 4, 6}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 256, 6, true,  2048, n_tokens, 4096));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K,    GGML_TYPE_F32, 256, 6, false, 4096, n_tokens, 2048));
+        test_cases.emplace_back(new test_mul_mat_id_pool(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 256, 6, true,  2048, n_tokens, 4096, 28));
+        test_cases.emplace_back(new test_mul_mat_id_pool(GGML_TYPE_Q2_K,    GGML_TYPE_F32, 256, 6, false, 4096, n_tokens, 2048, 28));
+        // one expert as a dense matrix: what a shared expert costs in the few-row MMA kernels
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 2048, n_tokens, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q2_K,    GGML_TYPE_F32, 4096, n_tokens, 2048, {1, 1}, {1, 1}));
+        // all tokens on the same 6 experts (the grouped kernel alone)
+        test_cases.emplace_back(new test_mul_mat_id_pool(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 256, 6, true,  2048, n_tokens, 4096, 6));
+        test_cases.emplace_back(new test_mul_mat_id_pool(GGML_TYPE_Q2_K,    GGML_TYPE_F32, 256, 6, false, 4096, n_tokens, 2048, 6));
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32768, 1, 1024, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  4096, 1, 8192, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  1024, 1, 4096, {1, 1}, {1, 1}));

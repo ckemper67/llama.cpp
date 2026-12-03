@@ -1432,7 +1432,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_metal_library_t lib, const ggml_tensor * op) {
+// grp: 0 = plain kernel_mul_mv_id, 1 = its single-token-expert half, 2 = the shared-expert half (ggml_metal_op_mul_mat_id_use_grp)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_metal_library_t lib, const ggml_tensor * op, int grp) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
 
@@ -1636,7 +1637,41 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             }
     };
 
-    snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+    if (grp == 1) {
+        snprintf(base, 256, "kernel_mul_mv_id_grp1_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+    } else if (grp == 2) {
+        // few-row MMA kernel over the tokens of each shared expert: nt 8-row tiles per threadgroup, nsg simdgroups split K
+        static const int mma_nt  = [] { const char * e = getenv("GGML_METAL_MMID_NT");  return e ? atoi(e) : 2; }();
+        static const int mma_nsg = [] { const char * e = getenv("GGML_METAL_MMID_NSG"); return e ? atoi(e) : 4; }();
+
+        snprintf(base, 256, "kernel_mul_mv_mma_id_%s_%s_nt%d", ggml_type_name(tsrc0), ggml_type_name(tsrc1), mma_nt);
+        snprintf(name, 256, "%s_nsg=%d", base, mma_nsg);
+
+        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+        if (!res.pipeline) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+            ggml_metal_cv_set_int32(cv, 0,       FC_MUL_MV_MMA + 4);
+            ggml_metal_cv_set_int16(cv, mma_nsg, FC_MUL_MV_MMA + 0);
+            ggml_metal_cv_set_int16(cv, 1,       FC_MUL_MV_MMA + 1);
+            ggml_metal_cv_set_int16(cv, 1,       FC_MUL_MV_MMA + 2);
+            ggml_metal_cv_set_int16(cv, 1,       FC_MUL_MV_MMA + 3);
+            ggml_metal_cv_set_bool (cv, false,   FC_MUL_MV_MMA + 5);
+
+            res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+            ggml_metal_cv_free(cv);
+        }
+
+        res.nsg  = mma_nsg;
+        res.nr0  = 8*mma_nt;
+        res.nr1  = 1;
+        res.smem = (size_t) mma_nsg*mma_nt*64*sizeof(float);
+
+        return res;
+    } else {
+        snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+    }
     snprintf(name, 256, "%s_nsg=%d_split=%d", base, nsg, split);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);

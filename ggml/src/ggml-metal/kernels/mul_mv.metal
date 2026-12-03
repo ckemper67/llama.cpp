@@ -3480,3 +3480,93 @@ template [[host_name("kernel_mul_mv_id_iq2_s_f32")]]   kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
 template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
 template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
+
+// grouped MUL_MAT_ID for few tokens (DSpark verify steps): one threadgroup per (row block, token-expert pair) as in
+// kernel_mul_mv_id, but only the first pair of each expert does work. Experts with one token: kernel_mul_mv_id_grp1 below;
+// experts with 2+ tokens: kernel_mul_mv_mma_id_* in mul_mv_mma.metal (weights decoded once for all their tokens).
+
+static inline int32_t mmv_grp_id(constant ggml_metal_kargs_mul_mv_id & args, device const char * ids, int p) {
+    return ((device const int32_t *) (ids + (p/args.nei0)*args.nbi1))[p%args.nei0];
+}
+
+static inline device float * mmv_grp_dst(constant ggml_metal_kargs_mul_mv_id & args, device char * dst, int p) {
+    const int iid1 = p/args.nei0;
+    const int idx  = p%args.nei0;
+    return (device float *) (dst + ((uint64_t) idx*args.ne0 + (uint64_t) iid1*args.ne1*args.ne0)*sizeof(float));
+}
+
+// pair q's expert sits in lane q%32 of word q/32 (at most 64 pairs). Returns the expert of pair p, or -2 when this
+// threadgroup has nothing to do (pair p skipped, or an earlier pair has the same expert); mask = pairs >= p of that expert
+static inline int32_t mmv_grp_lead(constant ggml_metal_kargs_mul_mv_id & args, device const char * ids, device char * dst,
+        int p, ushort tiitg, ushort nth, ushort tiisg, thread uint64_t & mask) {
+    const int npairs = args.nei0*args.nei1;
+    const int q0 = tiisg;
+    const int q1 = tiisg + 32;
+    const int32_t id0 = q0 < npairs ? mmv_grp_id(args, ids, q0) : -3;
+    const int32_t id1 = q1 < npairs ? mmv_grp_id(args, ids, q1) : -3;
+    const int32_t e0  = simd_shuffle(id0, (ushort) (p & 31));
+    const int32_t e1  = simd_shuffle(id1, (ushort) (p & 31));
+    const int32_t e   = p < 32 ? e0 : e1;
+    if (e == -1) {
+        device float * d = mmv_grp_dst(args, dst, p);
+        for (int i0 = tiitg; i0 < args.ne0; i0 += nth) {
+            d[i0] = 0.0f;
+        }
+        return -2;
+    }
+    if (simd_any((q0 < p && id0 == e) || (q1 < p && id1 == e))) {
+        return -2;
+    }
+    const uint64_t lo = (uint64_t) static_cast<simd_vote::vote_t>(simd_ballot(q0 >= p && id0 == e)) & 0xffffffffull;
+    const uint64_t hi = (uint64_t) static_cast<simd_vote::vote_t>(simd_ballot(q1 >= p && id1 == e)) & 0xffffffffull;
+    mask = lo | (hi << 32);
+    return e;
+}
+
+// a single token for this expert: the plain mat-vec impl, as kernel_mul_mv_id does it
+static inline ggml_metal_kargs_mul_mv mmv_grp_args1(constant ggml_metal_kargs_mul_mv_id & args) {
+    ggml_metal_kargs_mul_mv a = {
+        /*.ne00 =*/ args.ne00, /*.ne01 =*/ args.ne01, /*.ne02 =*/ 1,
+        /*.nb00 =*/ args.nb00, /*.nb01 =*/ args.nb01, /*.nb02 =*/ args.nb02, /*.nb03 =*/ args.nb02,
+        /*.ne10 =*/ args.ne10, /*.ne11 =*/ 1, /*.ne12 =*/ 1,
+        /*.nb10 =*/ args.nb10, /*.nb11 =*/ args.nb11, /*.nb12 =*/ args.nb12, /*.nb13 =*/ args.nb12,
+        /*.ne0  =*/ args.ne0, /*.ne1 =*/ 1, /*.nr0 =*/ args.nr0, /*.r2 =*/ 1, /*.r3 =*/ 1,
+    };
+    return a;
+}
+
+static inline int mmv_grp_q(uint64_t mask) {
+    const uint lo = (uint) mask;
+    return lo != 0 ? (int) ctz(lo) : 32 + (int) ctz((uint) (mask >> 32));
+}
+
+// the experts with a single token of a grouped MUL_MAT_ID: the plain mat-vec, skipping the shared experts
+template<mul_mv_disp_fn_t disp_fn>
+kernel void kernel_mul_mv_id_grp1(
+        constant ggml_metal_kargs_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    uint64_t mask = 0;
+    const int32_t e = mmv_grp_lead(args, ids, dst, tgpig.z, tiitg, ntg.x*ntg.y*ntg.z, tiisg, mask);
+    if (e < 0 || popcount(mask) != 1) {
+        return;
+    }
+    const int q = mmv_grp_q(mask);
+    disp_fn(mmv_grp_args1(args),
+            src0s + e*args.nb02,
+            src1 + ((q%args.nei0) % args.ne11)*args.nb11 + (q/args.nei0)*args.nb12,
+            (device char *) mmv_grp_dst(args, dst, q),
+            shmem, uint3(tgpig.x, 0, 0), tiitg, tiisg, sgitg);
+}
+
+template [[host_name("kernel_mul_mv_id_grp1_iq2_xxs_f32")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id_grp1<mmv_fn<kernel_mul_mv_iq2_xxs_f32_disp<ggml_metal_kargs_mul_mv>>>;
+template [[host_name("kernel_mul_mv_id_grp1_q2_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id_grp1<mmv_fn<kernel_mul_mv_q2_K_f32_impl   <N_R0_Q2_K>>>;
+

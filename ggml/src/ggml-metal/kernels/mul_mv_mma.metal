@@ -584,6 +584,165 @@ kernel void kernel_mul_mv_mma_gen(
     mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
 }
 
+// grouped MUL_MAT_ID for few tokens, the experts that 2+ tokens picked (kernel_mul_mv_id_grp1 in mul_mv.metal does the
+// experts with one token): grid (row tiles, 1, token-expert pairs); the first pair of an expert gathers the (up to 8 per
+// pass) tokens of that expert as the 8 B columns, so each weight is dequantized once for all of them. Pair q's expert is
+// read by lane q%32 (q < 64).
+static inline int32_t mma_id_get(constant ggml_metal_kargs_mul_mv_id & args, device const char * ids, int q) {
+    return ((device const int32_t *) (ids + (q/args.nei0)*args.nbi1))[q%args.nei0];
+}
+
+template<short NT, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &)>
+kernel void kernel_mul_mv_mma_id_gen(
+        constant ggml_metal_kargs_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_mma_nsg;
+
+    const int p      = tgpig.z;
+    const int npairs = args.nei0*args.nei1;
+    const int q0     = tiisg;
+    const int q1     = tiisg + 32;
+    const int32_t id0 = q0 < npairs ? mma_id_get(args, ids, q0) : -3;
+    const int32_t id1 = q1 < npairs ? mma_id_get(args, ids, q1) : -3;
+    const int32_t e0  = simd_shuffle(id0, (ushort) (p & 31));
+    const int32_t e1  = simd_shuffle(id1, (ushort) (p & 31));
+    const int32_t e   = p < 32 ? e0 : e1;
+    if (e < 0 || simd_any((q0 < p && id0 == e) || (q1 < p && id1 == e))) {
+        return;
+    }
+    const uint64_t lo = (uint64_t) static_cast<simd_vote::vote_t>(simd_ballot(q0 >= p && id0 == e)) & 0xffffffffull;
+    const uint64_t hi = (uint64_t) static_cast<simd_vote::vote_t>(simd_ballot(q1 >= p && id1 == e)) & 0xffffffffull;
+    uint64_t mask = lo | (hi << 32);
+    if (popcount(mask) < 2) {
+        return;
+    }
+
+    const short fm  = mul_mv_mma_lane_fm(tiisg);
+    const short fn  = mul_mv_mma_lane_fn(tiisg);
+    const int   i01 = tgpig.x*(8*NT);
+
+    device const block_q * x[NT];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        const int r = min(i01 + 8*t + fm, args.ne01 - 1);
+        x[t] = (device const block_q *) (src0s + e*args.nb02 + (uint64_t) r*args.nb01);
+    }
+
+    const int nch = args.ne00/64;
+
+    threadgroup float * red = (threadgroup float *) shmem;
+
+    while (mask != 0) {
+        // the next 8 pairs of this expert; unused columns repeat the last one (computed, not stored)
+        int   cols[8];
+        short nc = 0;
+        FOR_UNROLL (short c = 0; c < 8; ++c) {
+            if (mask != 0) {
+                const uint mlo = (uint) mask;
+                cols[c] = mlo != 0 ? (int) ctz(mlo) : 32 + (int) ctz((uint) (mask >> 32));
+                mask &= mask - 1;
+                nc = c + 1;
+            } else {
+                cols[c] = c > 0 ? cols[c - 1] : 0;
+            }
+        }
+
+        // B lane j = fm reads chunk values 16*(fm/2) + 8*(fm%2) .. +7 of columns fn and fn + 1
+        device const float4 * y[2];
+        FOR_UNROLL (short ee = 0; ee < 2; ++ee) {
+            int qq = cols[0];
+            FOR_UNROLL (short c = 1; c < 8; ++c) {
+                qq = c == fn + ee ? cols[c] : qq;
+            }
+            y[ee] = (device const float4 *) (src1 + (uint64_t) ((qq%args.nei0) % args.ne11)*args.nb11 + (uint64_t) (qq/args.nei0)*args.nb12)
+                  + 4*(fm/2) + 2*(fm%2);
+        }
+
+        simdgroup_float8x8 mc[NT];
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            mc[t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+
+        for (int g = sgitg; g < nch; g += NSG) {
+            simdgroup_float8x8 mb[8];
+            {
+                const float4 a0 = y[0][16*g + 0];
+                const float4 a1 = y[0][16*g + 1];
+                const float4 b0 = y[1][16*g + 0];
+                const float4 b1 = y[1][16*g + 1];
+                FOR_UNROLL (short s = 0; s < 4; ++s) {
+                    mb[s    ].thread_elements()[0] = a0[s];
+                    mb[s    ].thread_elements()[1] = b0[s];
+                    mb[s + 4].thread_elements()[0] = a1[s];
+                    mb[s + 4].thread_elements()[1] = b1[s];
+                }
+            }
+
+            const int ci = 4*g + fn/2;
+
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                float4x4 w;
+                dequantize_func(x[t] + ci/nl, ci%nl, w);
+
+                FOR_UNROLL (short s = 0; s < 8; ++s) {
+                    simdgroup_float8x8 ma;
+                    ma.thread_elements()[0] = w[s/4    ][s%4];
+                    ma.thread_elements()[1] = w[s/4 + 2][s%4];
+                    simdgroup_multiply_accumulate(mc[t], ma, mb[s], mc[t]);
+                }
+            }
+        }
+
+        // add up the K slices of the simdgroups and write the rows of the nc tokens
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            red[(sgitg*NT + t)*64 + 2*tiisg + 0] = mc[t].thread_elements()[0];
+            red[(sgitg*NT + t)*64 + 2*tiisg + 1] = mc[t].thread_elements()[1];
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (short idx = sgitg*32 + tiisg; idx < NT*64; idx += NSG*32) {
+            float sum = 0.0f;
+            for (short sg = 0; sg < NSG; ++sg) {
+                sum += red[sg*(NT*64) + idx];
+            }
+
+            const short t  = idx/64;
+            const short l  = (idx % 64)/2;
+            const short ee = idx % 2;
+
+            const int r0 = i01 + 8*t + mul_mv_mma_lane_fm(l);
+            const int r1 = mul_mv_mma_lane_fn(l) + ee;
+
+            if (r0 < args.ne01 && r1 < nc) {
+                int qq = cols[0];
+                FOR_UNROLL (short c = 1; c < 8; ++c) {
+                    qq = c == r1 ? cols[c] : qq;
+                }
+                device float * d = (device float *) (dst + ((uint64_t) (qq%args.nei0)*args.ne0 + (uint64_t) (qq/args.nei0)*args.ne1*args.ne0)*sizeof(float));
+                d[r0] = sum;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+typedef decltype(kernel_mul_mv_mma_id_gen<1, block_q2_K, QK_NL, dequantize_q2_K>) mul_mv_mma_id_t;
+
+template [[host_name("kernel_mul_mv_mma_id_iq2_xxs_f32_nt1")]] kernel mul_mv_mma_id_t kernel_mul_mv_mma_id_gen<1, block_iq2_xxs, QK_NL, dequantize_iq2_xxs>;
+template [[host_name("kernel_mul_mv_mma_id_iq2_xxs_f32_nt2")]] kernel mul_mv_mma_id_t kernel_mul_mv_mma_id_gen<2, block_iq2_xxs, QK_NL, dequantize_iq2_xxs>;
+template [[host_name("kernel_mul_mv_mma_id_iq2_xxs_f32_nt4")]] kernel mul_mv_mma_id_t kernel_mul_mv_mma_id_gen<4, block_iq2_xxs, QK_NL, dequantize_iq2_xxs>;
+template [[host_name("kernel_mul_mv_mma_id_q2_K_f32_nt1")]]    kernel mul_mv_mma_id_t kernel_mul_mv_mma_id_gen<1, block_q2_K,    QK_NL, dequantize_q2_K>;
+template [[host_name("kernel_mul_mv_mma_id_q2_K_f32_nt2")]]    kernel mul_mv_mma_id_t kernel_mul_mv_mma_id_gen<2, block_q2_K,    QK_NL, dequantize_q2_K>;
+template [[host_name("kernel_mul_mv_mma_id_q2_K_f32_nt4")]]    kernel mul_mv_mma_id_t kernel_mul_mv_mma_id_gen<4, block_q2_K,    QK_NL, dequantize_q2_K>;
+
 #define MUL_MV_MMA_GEN(tname, bq, nl, deq) \
 template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<1, 1, bq, nl, deq>; \
 template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<2, 1, bq, nl, deq>; \

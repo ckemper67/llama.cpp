@@ -53,3 +53,10 @@ After each measurement, update the evidence column, move the item, and add a lin
   +6.7 ms of the +11.0 ms; the concat is hidden; attn_wo_a / attn_out (5.3 ms at 4k) added as an item to check.
 - 2026-12-03: top-k mask select tail fix (no tie truncation needed -> coalesced write): chain 163 -> 73 us; tg32 @ d147456
   23.72 -> 24.70 t/s (+4.1%). Remaining in item 1: lightning indexer scoring (213 us x 16), radix passes, tie path.
+- 2026-12-03: verify-step profile (6 tokens at 147k): MoE expert matmuls are 41% of a DSpark verify step. Real routing in
+  6-token windows: about 21 distinct experts per 36 pairs (1.7x reuse); per window 13.9 experts get 1 token, 3.9 get 2,
+  3.6 get 3-6. Grouped MUL_MAT_ID (MMA for shared experts + plain path for single-token ones) is correct but slower on
+  real routing (338 vs 290 us at 6 tokens; 146 vs 290 only when all tokens share 6 experts): the generic few-row MMA
+  iq2_xxs dequant runs at about 90 GB/s vs 225 GB/s for the mat-vec, plus 15-45 us of scan/second-dispatch overhead.
+  Committed opt-in (GGML_METAL_MMID_GRP=1, off by default). Revisit with fast few-row IQ2_XXS/Q2_K MMA decoders
+  (Mirage quant_gen) or MMA only for experts with 3+ tokens. Next: lightning indexer scoring (item 1).
