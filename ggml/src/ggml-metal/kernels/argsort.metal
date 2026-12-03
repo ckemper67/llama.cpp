@@ -623,6 +623,7 @@ kernel void kernel_top_k_mask_select(
 
     uint threshold = 0;            // every key >= 0: all columns are candidates
     uint desired   = args.top_k;   // picks still needed among the keys equal to threshold
+    uint n_eq_all  = 0;            // keys equal to the threshold
 
     if ((uint) args.top_k < ncols) {
         uint prefix = 0;
@@ -657,25 +658,44 @@ kernel void kernel_top_k_mask_select(
                 const simd_vote::vote_t hit = simd_vote::vote_t(simd_ballot(acc + sum >= desired));
                 if (tid == (uint) ctz(hit)) {
                     uint b = top;
+                    uint n = 0;
                     for (uint j = 0; j < 8; ++j) {
                         if (acc + c[j] >= desired) {
                             b = top - j;
+                            n = c[j];
                             break;
                         }
                         acc += c[j];
                     }
                     *sh_bucket = b;
-                    *sh_above  = acc;
+                    sh_above[0] = acc;
+                    sh_above[1] = n; // after the last pass: the keys equal to the threshold
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             prefix  |= *sh_bucket << uint(shift);
-            desired -= *sh_above;
+            desired -= sh_above[0];
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         threshold = prefix;
+        n_eq_all  = sh_above[1];
+    }
+
+    // every key equal to the threshold is picked (always the case without ties at the threshold): no ranking needed,
+    // the columns are walked by interleaved lanes so that the score, mask and dst accesses are coalesced
+    if ((uint) args.top_k >= ncols || n_eq_all == desired) {
+        const T ninf = T(-INFINITY);
+        const uint n_cols_sel = min(ncols, (uint) args.n_kv);
+
+        for (uint c = tid; c < n_cols_sel; c += nth) {
+            out[c] = ggml_top_k_f2ui(src[c]) >= threshold ? msk[c] : ninf;
+        }
+        for (uint c = ncols + tid; c < (uint) args.n_kv; c += nth) {
+            out[c] = ninf;
+        }
+        return;
     }
 
     // rank the keys equal to the threshold by column: each thread owns a contiguous chunk

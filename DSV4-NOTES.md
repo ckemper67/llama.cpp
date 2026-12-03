@@ -502,3 +502,15 @@ Isolated (test-backend-ops perf): 32768 x 1024 75.3 -> 36.5 us, 4096 x 8192 45.3
 512 x 4096 8.2 -> 6.8. End to end tg32 @ d4096, interleaved A/B (DYLD_LIBRARY_PATH per copy: llama-bench has an absolute
 rpath into build/bin, so copied binaries silently load the same libraries without it): 32.47 -> 32.97 t/s (+1.5%).
 MUL_MAT q8_0 132/132 and MUL_MAT_ID 1086/1086 pass; greedy generation is still coherent ("The capital of France is Paris. It is located in the north-central part...").
+
+## Step 10: fused top-k mask select tail (CSA indexer chain)
+
+kernel_top_k_mask_select (fused TOP_K + CONT + TOP_K_MASK) was slower than the unfused chain at 37120 columns / top 512
+(163 us vs 87 us). The radix passes are fine; the tail was slow: each thread walked a contiguous chunk (lanes 148 bytes
+apart) and the tie ranking ran even when no tie needed truncating. Now the last pass reports the count of the chosen
+bucket; when it equals the number still wanted (or top_k >= ncols) the kernel writes the mask with a coalesced loop and
+returns. Chain: 163 -> 73 us (standalone tkbench, realistic score distributions); all-equal / narrow-range scores still
+take the ranking path (240 / 180 us). Warp-aggregated histogram tried: slower (110 us), histogram is throughput bound.
+End to end tg32 @ d147456 (llama-bench, 2 repeats): 23.72 -> 24.70 t/s (+4.1%).
+New tests: test_top_k_mask_select (whole-graph compare against CPU, several score distributions). Note the harness perf
+mode repeats only the last node, so it cannot time this chain; use a standalone benchmark.

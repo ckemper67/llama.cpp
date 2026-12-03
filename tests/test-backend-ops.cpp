@@ -9879,6 +9879,84 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// TOP_K + CONT + TOP_K_MASK without score, as the DSV4 CSA indexer builds it (Metal fuses the chain into a radix select)
+struct test_top_k_mask_select : public test_case {
+    const ggml_type type;
+    const int64_t n_kv;
+    const int64_t n_top;
+    const int64_t nb;
+    const int     dist; // 0: positive scores in [0, 2), 1: 90% exact zeros (ReLU), 2: all equal, 3: narrow range [1, 1.001)
+
+    // run the three nodes as one graph so that the backend can fuse them, only the mask is compared
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, n_kv, n_top, nb, dist);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double result = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::isfinite(a[i]) != std::isfinite(b[i])) {
+                return 1.0;
+            }
+            if (std::isfinite(a[i])) {
+                result = std::max(result, (double) fabsf(a[i] - b[i]));
+            }
+        }
+        return result;
+    }
+
+    size_t op_size(ggml_tensor * t) override {
+        return ggml_nbytes(t) + nb*n_kv*(sizeof(float) + ggml_type_size(type));
+    }
+
+    test_top_k_mask_select(ggml_type type = GGML_TYPE_F16, int64_t n_kv = 37120, int64_t n_top = 512, int64_t nb = 1, int dist = 0)
+        : type(type), n_kv(n_kv), n_top(n_top), nb(nb), dist(dist) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, nb);
+        ggml_set_name(s, "score");
+
+        ggml_tensor * m = ggml_new_tensor_2d(ctx, type, n_kv, nb);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * tk   = ggml_top_k(ctx, s, n_top);
+        ggml_tensor * cont = ggml_cont(ctx, tk);
+        ggml_tensor * out  = ggml_top_k_mask(ctx, m, ggml_reshape_4d(ctx, cont, n_top, nb, 1, 1), nullptr, nullptr, nullptr);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x70C5);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "score") == 0) {
+                // indexer scores: positive sums with a narrow exponent range, a tenth masked to -inf, some exact ties
+                std::vector<float> v(ggml_nelements(t));
+                std::uniform_real_distribution<float> u(0.0f, 2.0f);
+                std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+                for (size_t i = 0; i < v.size(); ++i) {
+                    switch (dist) {
+                        case 1:  v[i] = u01(gen) < 0.9f ? 0.0f : u(gen); break;
+                        case 2:  v[i] = 0.5f; break;
+                        case 3:  v[i] = 1.0f + 0.001f*u01(gen); break;
+                        default: v[i] = (i % 10 == 7) ? -INFINITY : (i % 97 == 0 ? 1.0f : u(gen)); break;
+                    }
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -10850,6 +10928,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
         test_cases.emplace_back(new test_top_k_mask(type));
+        test_cases.emplace_back(new test_top_k_mask_select(type, 1001, 64, 1));
+        test_cases.emplace_back(new test_top_k_mask_select(type, 4096, 512, 3));
+        test_cases.emplace_back(new test_top_k_mask_select(type, 37120, 512, 1));
+        for (int d = 1; d <= 2; ++d) {
+            test_cases.emplace_back(new test_top_k_mask_select(type, 37120, 512, 2, d));
+        }
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 4, 70, 16, 3, true, 7));
         test_cases.emplace_back(new test_top_k_mask(type, 256, 4, 64, 64, 0, true, 33));
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4));
@@ -13713,6 +13797,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 2048, 512, k, {1, 1}, {1, 1}));
     }
 
+    // DSV4 CSA indexer top-k mask at 147k depth: 37120 scores, top 512, one token and a 5 token verify step
+    test_cases.emplace_back(new test_top_k_mask_select(GGML_TYPE_F16, 37120, 512, 1));
+    test_cases.emplace_back(new test_top_k_mask_select(GGML_TYPE_F16, 37120, 512, 5));
+    for (int d = 1; d <= 3; ++d) {
+        test_cases.emplace_back(new test_top_k_mask_select(GGML_TYPE_F16, 37120, 512, 1, d));
+    }
     // DSV4-Flash decode shapes: routed experts (256, top-6; gate/up iq2_xxs 4096 -> 2048, down q2_K 2048 -> 4096)
     // and the q8_0 attention projections, at one token
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 256, 6, false, 2048, 1, 4096));

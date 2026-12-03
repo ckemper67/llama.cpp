@@ -18,7 +18,7 @@ The csa_k_all CONCAT does not show up on the critical path (it overlaps the inde
 
 | # | item | critical-path gain (est) | evidence | status |
 |---|------|--------------------------|----------|--------|
-| 1 | CSA indexer chain at depth: lightning indexer scoring (213 us x 16 at 147k) + top-k mask (155 us x 16), fuse or speed up | up to 6.7 ms at 147k, so about 3 ms (+7% decode at depth) if half is recovered; nothing at shallow depth | segment profile: 7.3 ms vs 0.6 ms at 4k | next |
+| 1 | CSA indexer chain at depth: lightning indexer scoring (213 us x 16 at 147k) + top-k mask (155 us x 16), fuse or speed up | top-k half DONE (+4.1% at 147k, 1.7 ms); indexer scoring open; up to 6.7 ms at 147k, so about 3 ms (+7% decode at depth) if half is recovered; nothing at shallow depth | segment profile: 7.3 ms vs 0.6 ms at 4k | partly done, scoring kernel next |
 | 2 | Verify-step profile at 147k (5-6 token step) | decides what speculation is worth at depth | n5 vs n4: a 5-token verify costs more than it earns on hard content | needs a profile first |
 | 3 | attn_wo_a (61 us x 43) and attn_out (65 us x 43, merged with hc_comb): q8_0 roofline check | 5.3 ms of the 4k step on the critical path; unknown headroom | segment profile; isolated 4096 x 8192 is 41 us | needs an isolated check |
 | 4 | CSA attention at kv=39424 (176 us vs 104 us at 4k) and HCA attention (137 us vs 79 us) | about 2.6 ms together at depth | segment profile | open, look at what the masked keys cost |
@@ -51,3 +51,5 @@ After each measurement, update the evidence column, move the item, and add a lin
   (GGML_METAL_OP_PROFILE=seg), not by isolated op timings.
 - 2026-12-03: segment (critical path) profile at d=4096 vs d=147456 replaced the per-op ranking: the indexer chain is
   +6.7 ms of the +11.0 ms; the concat is hidden; attn_wo_a / attn_out (5.3 ms at 4k) added as an item to check.
+- 2026-12-03: top-k mask select tail fix (no tie truncation needed -> coalesced write): chain 163 -> 73 us; tg32 @ d147456
+  23.72 -> 24.70 t/s (+4.1%). Remaining in item 1: lightning indexer scoring (213 us x 16), radix passes, tie path.
