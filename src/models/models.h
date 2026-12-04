@@ -2520,7 +2520,12 @@ struct llama_model_inkling2 : public llama_model_base {
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
-        ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
+        // the blocks stacked as [n_embd, n_blocks, n_tokens], each stack built once (from its prefix's)
+        ggml_tensor * stack(const std::vector<ggml_tensor *> & blocks);
+        std::map<std::vector<ggml_tensor *>, ggml_tensor *> stacks;
+        ggml_tensor * zero_sinks(int64_t n_head);
+        std::map<int64_t, ggml_tensor *> sinks_zero;
+        ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, ggml_tensor * post, float threshold);
         ggml_tensor * convolve(
                 ggml_tensor * cur,
                 ggml_tensor * weight,
