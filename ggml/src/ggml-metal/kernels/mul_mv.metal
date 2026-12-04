@@ -3329,6 +3329,119 @@ kernel void kernel_mul_mv_nvfp4_f32(
     kernel_mul_mv_nvfp4_f32_impl<N_R0_NVFP4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
+// ALTERNATIVE NVFP4 mat-vec kernel (kernel_mul_mv_nvfp4_f32_alt and kernel_mul_mv_id_nvfp4_f32_alt), opt-in.
+//
+// This is the original kernel of the fork owner (git tag archive/nvfp4-kernel-53), adapted to the current kargs and
+// function constants. It is kept for investigation and A/B tests next to the upstream kernel above. It is only used
+// when the environment variable GGML_METAL_NVFP4_MV_ALT=1 is set (read once, in ggml-metal-device.cpp); unset or 0
+// selects the upstream kernel and nothing else changes. It covers the same ops as the upstream kernel (MUL_MAT and
+// MUL_MAT_ID mat-vec, not mul_mm and not mul_mv_ext).
+//
+// Differences from kernel_mul_mv_nvfp4_f32_impl:
+//  - work per thread: one 16-weight sub-block (ix = tiisg/4, it = tiisg%4, 8 blocks per simdgroup step, float4 yl[4],
+//    two 32-bit words, ONE ue4m3 scale per thread) instead of half a block (ix = tiisg/2, 16 blocks per step, yl[8],
+//    four words, two scales)
+//  - rows and simdgroups: N_R0_NVFP4_ALT = N_SG_NVFP4_ALT = 4 (upstream 2/2)
+//  - decode: the same LUT-free e2m1_lo4/e2m1_hi4 helpers (2^-14 scale, undone by the 16384 multiply), so the decode
+//    is identical; only the grouping of the scale multiplies differs (one per sub-block here)
+// The sum order differs from the upstream kernel, so results can differ in the last float bits.
+// See git tag archive/nvfp4-kernel-53 and the investigation notes of the owner.
+template<int NR0, typename args_t>
+void kernel_mul_mv_nvfp4_alt_f32_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+
+    const int r0 = tgpig.x;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+
+    const int first_row = (r0 * NSG + sgitg) * NR0;
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+    const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
+
+    device const block_nvfp4 * x = (device const block_nvfp4 *) (src0 + offset0);
+    device const float       * y = (device const float       *) (src1 + offset1);
+
+    const int nb   = args.ne00/QK_NVFP4;
+    const int ns01 = args.nb01/args.nb00; // this can be larger than nb for permuted src0 tensors
+
+    // each thread takes one 16-weight sub-block, 8 blocks per simdgroup step
+    const short ix = tiisg/4;  // 0...7
+    const short it = tiisg%4;  // sub-block
+
+    float4 yl[4];
+    float sumf[NR0]={0.f};
+
+    device const float * yb = y + ix*QK_NVFP4 + it*QK_NVFP4_SUB;
+
+    // see [TAG_MUL_MV_WEIRD]
+    for (int ib = ix; ib < nb && ib < ns01; ib += 8) {
+        device const float4 * y4 = (device const float4 *) yb;
+
+        // the low nibbles of the 8 bytes are weights 0..7, the high nibbles weights 8..15
+        yl[0] = y4[0];
+        yl[1] = y4[2];
+        yl[2] = y4[1];
+        yl[3] = y4[3];
+
+        FOR_UNROLL (short row = 0; row < NR0; row++) {
+            device const block_nvfp4 & xb = x[row*ns01 + ib];
+
+            // blocks are 36 bytes, so the quant words are 4-byte aligned
+            device const uint32_t * q4 = (device const uint32_t *) (xb.qs + 8*it);
+
+            const uint32_t w0 = q4[0];
+            const uint32_t w1 = q4[1];
+
+            float4 acc1 = yl[0]*e2m1_lo4(w0);
+            float4 acc2 = yl[1]*e2m1_hi4(w0);
+            float4 acc3 = yl[2]*e2m1_lo4(w1);
+            float4 acc4 = yl[3]*e2m1_hi4(w1);
+
+            acc1 = (acc1 + acc3) + (acc2 + acc4);
+
+            // 16384 undoes the 2^-14 of the decode
+            sumf[row] += (ue4m3_to_fp32(xb.d[it])*16384.0f) * ((acc1[0] + acc1[1]) + (acc1[2] + acc1[3]));
+        }
+
+        yb += 8 * QK_NVFP4;
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+
+    for (int row = 0; row < NR0 && first_row + row < args.ne0; ++row) {
+        float sum_all = simd_sum(sumf[row]);
+        if (tiisg == 0) {
+            dst_f32[first_row + row] = sum_all;
+        }
+    }
+}
+
+[[host_name("kernel_mul_mv_nvfp4_f32_alt")]]
+kernel void kernel_mul_mv_nvfp4_f32_alt(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+
+    kernel_mul_mv_nvfp4_alt_f32_impl<N_R0_NVFP4_ALT, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+}
+
 // the 4 E4M3 weights in the bytes of w, scaled by 2^-8
 static inline float4 f8_e4m3_x4(uint32_t w) {
     return float4(f8_e4m3_to_fp16_s8(w), f8_e4m3_to_fp16_s8(w >> 8), f8_e4m3_to_fp16_s8(w >> 16), f8_e4m3_to_fp16_s8(w >> 24));
@@ -3802,6 +3915,7 @@ template [[host_name("kernel_mul_mv_id_q5_1_f32")]]    kernel kernel_mul_mv_id_t
 
 template [[host_name("kernel_mul_mv_id_mxfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4>>>;
 template [[host_name("kernel_mul_mv_id_nvfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_f32_impl<N_R0_NVFP4>>>;
+template [[host_name("kernel_mul_mv_id_nvfp4_f32_alt")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_alt_f32_impl<N_R0_NVFP4_ALT>>>;
 template [[host_name("kernel_mul_mv_id_f8_e4m3_f32")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_f8_e4m3_f32_impl<N_R0_F8_E4M3>>>;
 template [[host_name("kernel_mul_mv_id_mxfp8_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp8_f32_impl<N_R0_MXFP8>>>;
 

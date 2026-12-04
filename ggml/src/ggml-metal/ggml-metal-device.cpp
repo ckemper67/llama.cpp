@@ -1078,6 +1078,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_sb(ggml_m
     return res;
 }
 
+// GGML_METAL_NVFP4_MV_ALT=1 selects the owner's alternative NVFP4 mat-vec kernels (kernel_mul_mv_nvfp4_f32_alt and
+// kernel_mul_mv_id_nvfp4_f32_alt, see kernels/mul_mv.metal) for MUL_MAT and MUL_MAT_ID instead of upstream's. read once
+static bool ggml_metal_nvfp4_mv_alt() {
+    static const bool alt = getenv("GGML_METAL_NVFP4_MV_ALT") && atoi(getenv("GGML_METAL_NVFP4_MV_ALT")) == 1;
+    return alt;
+}
+
 // split-K mat-vec (FC_mul_mv_ksplit): simdgroups per threadgroup that share its rows and split K, or 0
 // for one simdgroup per row group. few rows leave the GPU underfed, so they get split. per type, from
 // llama-roofline replays of a dense 27B on M1 Ultra:
@@ -1191,6 +1198,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_NVFP4;
                 nr0 = N_R0_NVFP4;
+                if (ggml_metal_nvfp4_mv_alt()) {
+                    nsg    = N_SG_NVFP4_ALT;
+                    nr0    = N_R0_NVFP4_ALT;
+                    suffix = "_alt";
+                }
             } break;
         case GGML_TYPE_F8_E4M3:
             {
@@ -1566,6 +1578,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_NVFP4;
                 nr0 = N_R0_NVFP4;
+                if (ggml_metal_nvfp4_mv_alt()) {
+                    nsg    = N_SG_NVFP4_ALT;
+                    nr0    = N_R0_NVFP4_ALT;
+                    suffix = "_alt";
+                }
             } break;
         case GGML_TYPE_F8_E4M3:
             {

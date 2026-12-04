@@ -54,6 +54,10 @@
 #define N_R0_NVFP4 2
 #define N_SG_NVFP4 2
 
+// opt-in alternative NVFP4 mat-vec kernel (GGML_METAL_NVFP4_MV_ALT=1), see kernels/mul_mv.metal
+#define N_R0_NVFP4_ALT 4
+#define N_SG_NVFP4_ALT 4
+
 #define N_R0_F8_E4M3 4
 #define N_SG_F8_E4M3 4
 
