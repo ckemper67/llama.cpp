@@ -1546,9 +1546,17 @@ static bool ggml_metal_supports_mul_mat_op(
         bool src0_f16_has_mv,
         bool mm_path) {
     if (!has_simdgroup_reduction ||
-        op->src[0]->type == GGML_TYPE_F8_E4M3 ||
         op->src[0]->type == GGML_TYPE_TQ1_0) {
         return false;
+    }
+
+    // the F8_E4M3 kernels read the weights as 16-weight chunks of aligned 32-bit words
+    if (op->src[0]->type == GGML_TYPE_F8_E4M3) {
+        const struct ggml_tensor * a = op->src[0];
+        if (a->ne[0] % 16 != 0 || a->nb[1] % 4 != 0 || a->nb[2] % 4 != 0 || a->nb[3] % 4 != 0 || a->view_offs % 4 != 0 ||
+            op->src[1]->type == GGML_TYPE_BF16) {
+            return false;
+        }
     }
 
     // BF16 src1 kernels: mul_mv for F32 and BF16 src0, mul_mm for BF16 src0
@@ -2021,7 +2029,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             }
         case GGML_OP_GET_ROWS:
             return op->src[0]->type != GGML_TYPE_TQ1_0 &&
-                   op->src[0]->type != GGML_TYPE_F8_E4M3;
+                   (op->src[0]->type != GGML_TYPE_F8_E4M3 || op->src[0]->ne[0] % 16 == 0);
         case GGML_OP_SET_ROWS:
             {
                 if (op->src[0]->type == GGML_TYPE_F16) {

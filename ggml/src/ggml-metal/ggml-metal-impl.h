@@ -54,6 +54,12 @@
 #define N_R0_NVFP4 2
 #define N_SG_NVFP4 2
 
+#define N_R0_F8_E4M3 4
+#define N_SG_F8_E4M3 4
+
+#define N_R0_MXFP8 4
+#define N_SG_MXFP8 4
+
 // kernel_cpy: elements copied per thread. 1 = one scalar element (the old behaviour, 4-byte
 // accesses); 4 = one 16-byte vector, which is what makes a same-type contiguous copy behave like
 // memcpy instead of issuing one float load/store per thread. The host and the kernel evaluate the
