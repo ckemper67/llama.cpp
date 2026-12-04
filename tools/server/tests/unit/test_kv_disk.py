@@ -1,40 +1,60 @@
 import os
 import time
 import pytest
+import requests
 from utils import *
 
 # tests of --kv-disk-dir: the prompt states that are kept on disk across a restart, like the prompt cache does in RAM
 #
-# the cache only writes prompts of at least 512 tokens that add 2048 tokens to what the disk holds, and restores a state
-# that has at least 1024 more tokens in common with the new prompt than the slot has, so the prompts are long
+# the cache stores a prompt of at least 512 tokens that shares nothing with what the disk holds, and restores a state
+# that has at least 512 tokens, and 1024 more in common with the new prompt than the slot has. The test model allows 2048
+# tokens, and a state over 1 MiB, which the budget tests need, takes about 1750: the prompts have about 1900 tokens.
+# The cache stores a second prompt only if it adds 2048 tokens to what the disk holds, so each test stores one prompt.
 
 server = ServerPreset.tinyllama2()
 
-LORA_FILE_URL = "https://huggingface.co/ggml-org-dev/stories15M_MOE/resolve/main/moe_shakespeare15M.gguf"
 
-MIN_TOKENS = 2600  # a prompt below this would not be stored; checked with the usage of the first request
+@pytest.fixture(autouse=True)
+def stop_servers():
+    # the tests start several servers one after the other on the same port: one that is left over breaks the next
+    yield
+    for s in list(server_instances):
+        s.stop()
+
+
+MIN_TOKENS = 1100  # a prompt below this could not be restored; checked with the usage of the first request
 
 SAVE    = "__TEST_TAG_KV_DISK_SAVE__"
 RESTORE = "__TEST_TAG_KV_DISK_RESTORE__"
 SKIP    = "__TEST_TAG_KV_DISK_SKIP_OVERSIZE__"
 
 
-def make_prompt(s: ServerProcess, name: str, n_tokens: int = 3200) -> str:
-    # a distinct text per name, so that two prompts share nothing, grown until the model counts enough tokens
+def count_tokens(s: ServerProcess, text: str) -> int:
+    res = requests.post(f"http://{s.server_host}:{s.server_port}/tokenize", json={"content": text}, timeout=30)
+    assert res.status_code == 200
+    return len(res.json()["tokens"])
+
+
+def make_prompt(s: ServerProcess, name: str, n_tokens: int = 1900) -> str:
+    # a distinct text per name, so that two prompts share nothing, sized by what the model counts
+    def text(n_words: int) -> str:
+        return " ".join(f"{name}{i % 97}x{i}" for i in range(n_words))
+
+    # the words grow longer with their number, so the size is found by adjusting, not by one estimate
     n_words = 256
-    while True:
-        text = " ".join(f"{name}{i % 97}x{i}" for i in range(n_words))
-        res = s.make_request("POST", "/tokenize", data={"content": text})
-        assert res.status_code == 200
-        if len(res.body["tokens"]) >= n_tokens:
-            return text
-        n_words *= 2
+    for _ in range(30):
+        n = count_tokens(s, text(n_words))
+        if n_tokens <= n <= n_tokens + 60:
+            return text(n_words)
+        n_words = max(8, round(n_words * (n_tokens + 20) / n)) + (1 if n < n_tokens else 0)
+    pytest.fail("cannot size the prompt")
 
 
 def configure(tmp_path, space_mb: int | None = None, **kw) -> ServerProcess:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     s = ServerPreset.tinyllama2()
     s.n_slots = 1
-    s.n_ctx = 16384
+    s.n_ctx = 2048
     s.n_batch = 2048
     s.n_predict = 2
     s.temperature = 0.0
@@ -80,8 +100,7 @@ def store_one(tmp_path, name: str = "alpha", **kw) -> int:
     s = configure(tmp_path, **kw)
     s.start()
     complete(s, make_prompt(s, name))
-    complete(s, make_prompt(s, "zz" + name))  # the next task flushes the slot, and its own state is flushed in turn
-    wait_for(s, SAVE, 2)
+    wait_for(s, SAVE)
     s.stop()
     return max(p.stat().st_size for p in files(tmp_path, ".kv"))
 
@@ -112,7 +131,8 @@ def test_other_configuration_is_not_used_but_kept(tmp_path):
     assert n_before >= 1
 
     # a startup option that changes the state changes the tag, the entries are another configuration's
-    s = configure(tmp_path, swa_full=True)
+    # (--swa-full would not do: the server drops it for a model without sliding window attention)
+    s = configure(tmp_path, ctk="f32")
     s.start()
     prompt = make_prompt(s, "alpha")  # the text that was stored, the model tokenizes it the same way
     res = complete(s, prompt + " and some more words to say")
@@ -125,44 +145,13 @@ def test_other_configuration_is_not_used_but_kept(tmp_path):
     assert len(files(tmp_path, ".kv")) >= n_before
 
 
-def test_lora_config_must_match(tmp_path):
-    # a state made under an adapter is not the state of a prompt without it
-    lora = download_file(LORA_FILE_URL)
-
-    def moe(**kw):
-        s = configure(tmp_path, **kw)
-        s.model_hf_repo = "ggml-org-dev/stories15M_MOE"
-        s.model_hf_file = "stories15M_MOE-F16.gguf"
-        s.model_alias = "stories15m-moe"
-        s.n_batch = 1024
-        s.lora_files = [lora]
-        return s
-
-    adapter = [{"id": 0, "scale": 1.0}]
-
-    s = moe()
-    s.start()
-    prompt = make_prompt(s, "alpha")
-    complete(s, prompt, lora=adapter)
-    wait_for(s, SAVE)
-    s.stop()
-
-    s = moe()
-    s.start()
-    # no adapter: the stored state is not for this request
-    res = complete(s, prompt + " and some more words to say", lora=[{"id": 0, "scale": 0.0}])
-    assert RESTORE not in read_log(s)
-    assert res.body["timings"]["cache_n"] == 0
-    # the adapter again: the state is used
-    res = complete(s, prompt + " and some more words to say, again", lora=adapter)
-    s.stop()
-    assert RESTORE in read_log(s)
-    assert res.body["timings"]["cache_n"] > 0
+# the LoRA config of an entry is not tested here: the only test model with an adapter has a context of 256 tokens, below
+# the 512 tokens that the cache stores. It is tested without a model in test-server-component.cpp.
 
 
 def test_oversized_state_is_skipped_without_evicting(tmp_path):
     size = store_one(tmp_path / "calib", "alpha")
-    if size < 2 * 1024 * 1024:
+    if size <= 1024 * 1024:
         pytest.skip("the state of the test model is too small to exceed a 1 MiB budget")
 
     d = tmp_path / "kv"
@@ -173,10 +162,10 @@ def test_oversized_state_is_skipped_without_evicting(tmp_path):
     s = configure(tmp_path, space_mb=1)
     s.start()
     complete(s, make_prompt(s, "beta"))
-    complete(s, make_prompt(s, "zzbeta"))
-    # two flushes were offered, each one is over the budget
-    wait_for(s, SKIP, 2)
+    # the state is over the budget on its own, it is not written and nothing else is touched
+    wait_for(s, SKIP)
     s.stop()
+    assert SAVE not in read_log(s)
     assert files(tmp_path, ".kv") == []
     assert keep.exists()
 
@@ -217,7 +206,6 @@ def test_entries_of_other_configurations_age_out_first(tmp_path):
     assert old_kv.exists() and old_tok.exists()
     assert not stray_kv.exists()
     complete(s, make_prompt(s, "beta"))
-    complete(s, make_prompt(s, "zzbeta"))
     wait_for(s, SAVE)
     s.stop()
 
