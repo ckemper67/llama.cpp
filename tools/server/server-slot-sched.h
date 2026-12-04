@@ -77,6 +77,20 @@ struct server_prompt_cache_state {
     }
 };
 
+// a stored prompt that may replace the slot prompt, lcp < 0 marks one that must not be used (other lora config)
+struct server_cache_cand {
+    int    lcp  = -1; // tokens shared with the new prompt
+    size_t size = 0;  // tokens of the stored prompt
+};
+
+// The rule that decides which stored prompt is a better starting point than the slot prompt, shared by the RAM and
+// the disk tier so that both judge a hit the same way. A stored prompt wins when it keeps a larger part of itself
+// (f_keep) and covers a larger part of the new prompt (f_sim) than the slot prompt, and it is not mostly thrown away.
+// slot_empty: the slot prompt is empty or was made with another lora config, any stored prompt wins over it
+// returns the index of the candidate, -1 if none beats the slot prompt; lcp is the shared prefix of the winner,
+// or of the slot prompt if there is none
+int server_cache_pick_better(bool slot_empty, int slot_lcp, size_t slot_size, size_t n_new, const std::vector<server_cache_cand> & cands, int & lcp);
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
@@ -118,10 +132,20 @@ struct server_kv_disk {
         server_tokens tokens;
         size_t        bytes = 0;
         int64_t       t_used = 0; // unix seconds, also the file mtime of the token file
+        uint32_t      lora = 0;   // lora_key of the config the state was made with, the last part of the file name
+        std::string   tag;        // the configuration of the server that made it, the first part of the file name
     };
 
+    // an entry can be used with the tag of this server and the lora config of the prompt; the others stay listed, count
+    // against the budget and are dropped like all entries, tokens is not even read for them
+    bool usable(const entry & e, uint32_t lora) const { return e.tag == tag && e.lora == lora; }
+
+    // identifies the lora config of a state: 0 without an active adapter, a hash of the path and the scale of each
+    // active adapter otherwise. A stored state is only used with the config it was made with.
+    static uint32_t lora_key(const std::vector<common_adapter_lora_info> & loras);
+
     std::string dir;
-    std::string tag; // identifies the model, entries of another model are not listed
+    std::string tag; // identifies the model and the startup options that change the state, entries of another tag are not used
     size_t limit_bytes = 0; // 0 = no limit
     int32_t min_tokens = 512;  // shorter prompts are not worth a file
     int32_t min_step   = 2048; // new tokens that make a stored prompt worth another file
@@ -135,20 +159,34 @@ struct server_kv_disk {
 
     size_t size() const;
 
-    // the entry sharing the longest prefix with the tokens, nullptr if none shares anything
-    entry * find_best(const server_tokens & tokens, size_t & n_lcp);
+    // the entry made with the lora config that shares the longest prefix with the tokens, nullptr if none shares anything
+    entry * find_best(const server_tokens & tokens, uint32_t lora, size_t & n_lcp);
 
-    // true if no entry already holds all but min_step tokens of the prompt
-    bool wants(const server_tokens & tokens);
+    // the stored state that is a better starting point than `prompt` for `tokens_new`, nullptr if none
+    // it is chosen by server_cache_pick_better, and has to pay for reading a file: it must share min_tokens
+    // tokens and min_step / 2 more than the slot prompt does
+    // n_lcp: the common prefix of that state with `tokens_new`
+    entry * find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, size_t & n_lcp);
+
+    // true if no entry made with the lora config already holds all but min_step tokens of the prompt
+    bool wants(const server_tokens & tokens, uint32_t lora);
 
     // names a new file for the tokens, the caller writes <base>.kv
-    std::string make_base(const server_tokens & tokens) const;
+    std::string make_base(const server_tokens & tokens, uint32_t lora) const;
+
+    // makes room for a state of `bytes` before it is written: drops the entries the new one contains, then the least
+    // recently used ones until it fits in the budget. false if it can never fit, nothing is dropped then.
+    bool reserve(size_t bytes, const server_tokens & tokens, uint32_t lora);
 
     // registers a written <base>.kv, writes <base>.tok and drops entries the new one contains or that exceed the budget
-    bool add(const std::string & base, const server_tokens & tokens);
+    // false if the files do not fit in the budget on their own, they are removed then
+    bool add(const std::string & base, const server_tokens & tokens, uint32_t lora);
 
     void touch(entry & e);
     void remove(const std::string & base);
+
+    // drops the entries made with the lora config that the tokens contain, their state is redundant
+    void drop_contained(const server_tokens & tokens, uint32_t lora);
 };
 
 // what the scheduler needs to know about a slot
