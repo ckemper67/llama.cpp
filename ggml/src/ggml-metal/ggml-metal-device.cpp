@@ -1490,7 +1490,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q4_K;
                 nr0 = N_R0_Q4_K;
-                if (ne00 <= N_R0_ID_SHORT_MAX) {
+                // with N_R0_Q4_K == N_R0_ID_Q4_K the plain kernel already has the rows of the "_r4" one (not instantiated then)
+                if (N_R0_ID_Q4_K != N_R0_Q4_K && ne00 <= N_R0_ID_SHORT_MAX) {
                     suffix = "_r4";
                     nr0 = N_R0_ID_Q4_K;
                 }
