@@ -16498,6 +16498,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // NVFP4 at Inkling-2 shapes (hidden 2304, FFN 1152, 128 experts, 8 used). the 4096 x 14336 mat-vec cases are in the
+    // all_types loop above
+    for (int64_t n : {1, 2, 4, 8, 512}) {
+        for (auto mk : {std::pair<int64_t, int64_t>{3072, 2304}, {2304, 3072}, {2304, 1152}, {1152, 2304}, {1024, 2304}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
+    for (int64_t n : {1, 512}) {
+        for (int64_t k : {2304, 1152}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, n, k));
+        }
+    }
+
     for (int K : {3, 5}) {
         for (int IC : {256, 2560}) {
             for (int IW_IH : {32, 64, 256}) {
