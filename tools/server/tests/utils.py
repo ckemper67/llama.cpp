@@ -127,6 +127,8 @@ class ServerProcess:
     media_path: str | None = None
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
+    kv_disk_dir: str | None = None
+    kv_disk_space_mb: int | None = None
     override_kv: str | None = None
     no_cache_idle_slots: bool = False
     log_path: str | None = None
@@ -316,6 +318,10 @@ class ServerProcess:
             server_args.extend(["--sleep-idle-seconds", self.sleep_idle_seconds])
         if self.cache_ram is not None:
             server_args.extend(["--cache-ram", self.cache_ram])
+        if self.kv_disk_dir:
+            server_args.extend(["--kv-disk-dir", self.kv_disk_dir])
+        if self.kv_disk_space_mb is not None:
+            server_args.extend(["--kv-disk-space-mb", self.kv_disk_space_mb])
         if self.override_kv:
             server_args.extend(["--override-kv", self.override_kv])
         if self.no_cache_idle_slots:
