@@ -9578,6 +9578,45 @@ struct test_mul_mat_add : public test_case {
     }
 };
 
+// MUL_MAT + CONT of a permuted view that only moves a size-1 dimension, so the view has the mat-mul's layout
+// (the Metal backend can write the mat-vec result straight into the CONT)
+struct test_mul_mat_cont : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int64_t h;
+
+    test_mul_mat_cont(ggml_type type_a, int64_t m, int64_t n, int64_t k, int64_t h)
+        : type_a(type_a), m(m), n(n), k(k), h(h) {}
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, m, n, k, h);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_CONT";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, type_a,        k, m, h);
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, h);
+
+        ggml_tensor * mm  = ggml_mul_mat(ctx, a, b);                      // [m, n, h]
+        ggml_tensor * out = ggml_cont(ctx, ggml_permute(ctx, mm, 0, 2, 1, 3)); // [m, h, n]
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 struct test_mul_mat_fusion : public test_case {
     const ggml_type type;
     const ggml_glu_op glu_op;
@@ -14072,6 +14111,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8, GGML_TYPE_F32, 16, n, 1152, {1, 1}, {1, 1}));
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP8, GGML_TYPE_F32, 8, 2, false, 64, 32, 1152));
+
+    // MUL_MAT + CONT of a same-layout view: n = 1 is a mat-vec (fusable), n = 4 / 64 are not
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+        for (int64_t n : {1, 4, 64}) {
+            test_cases.emplace_back(new test_mul_mat_cont(type_a, 1024, n, 512, 8));
+        }
+    }
 
     // testing very large N
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 16, 2105344, 32, {1, 1}, {1, 1}));

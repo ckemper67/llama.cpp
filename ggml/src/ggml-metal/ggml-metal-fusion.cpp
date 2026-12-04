@@ -821,6 +821,68 @@ static bool ggml_metal_fusion_check_mul_mat_add(
         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
 }
 
+// MUL_MAT + CONT where the CONT copies a view of the mat-mul that has the mat-mul's own memory layout (DSV4 decode:
+// the permute of attn_wo_a moves a size-1 dimension): the mat-vec writes straight into the CONT's buffer. The graph
+// keeps the CONT, so every batch size has the same nodes and allocation; only the encoder skips the copy. The view
+// sits between the two nodes, so the use counts are checked here; the CONT must not alias the mat-mul's inputs.
+// Not packed for the graph optimizer.
+static bool ggml_metal_fusion_check_mul_mat_cont(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return false;
+    }
+
+    // GGML_METAL_FUSION_MUL_MAT_CONT=0 disables (A/B)
+    static const bool enabled = !(getenv("GGML_METAL_FUSION_MUL_MAT_CONT") && atoi(getenv("GGML_METAL_FUSION_MUL_MAT_CONT")) == 0);
+    if (!enabled) {
+        return false;
+    }
+
+    const ggml_tensor * mm   = nodes[0];
+    const ggml_tensor * cont = nodes[1];
+    const ggml_tensor * v    = cont->src[0];
+
+    // a weight scale is applied to the mat-mul's dst by a separate pass after the kernel (ggml_metal_op_mul_mat_scale)
+    if (ggml_get_src_scale(mm, 0) != nullptr) {
+        return false;
+    }
+
+    // the CONT reads a view of the whole mat-mul result that is laid out like it
+    if (v == mm || v->view_src != mm || v->view_offs != 0 || !ggml_is_contiguous(v) || !ggml_is_contiguous(mm) ||
+        !ggml_is_contiguous(cont) || ggml_nelements(v) != ggml_nelements(mm) || ggml_nelements(cont) != ggml_nelements(mm) ||
+        mm->type != GGML_TYPE_F32 || cont->type != GGML_TYPE_F32 || v->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    // the mat-mul result is used by that view only, and the view by the CONT only
+    const int i_mm = node_idxs[idx + 0];
+    if ((mm->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(gf, i_mm) != 1) {
+        return false;
+    }
+    int i_view = -1;
+    for (int i = i_mm + 1; i < node_idxs[idx + 1]; i++) {
+        if (gf->nodes[i] == v) {
+            i_view = i;
+        }
+    }
+
+    if (i_view < 0 || (v->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(gf, i_view) != 1) {
+        return false;
+    }
+
+    // the CONT is allocated after the mat-mul's inputs are dead, so its buffer can be one of them: fused, the
+    // mat-vec would overwrite what it reads
+    return cont->data && mm->src[1]->data &&
+        !ggml_metal_fusion_overlap(cont, mm->src[0]) && !ggml_metal_fusion_overlap(cont, mm->src[1]);
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -870,7 +932,8 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
     GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
 };
 
-static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_mul_mat_add  = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_mul_mat_cont = { GGML_OP_MUL_MAT, GGML_OP_CONT };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
@@ -920,7 +983,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
 
-    { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
+    { GGML_METAL_FUSION_MUL_MAT_ADD,  ops_mul_mat_add,  {}, false, ggml_metal_fusion_check_mul_mat_add },
+    { GGML_METAL_FUSION_MUL_MAT_CONT, ops_mul_mat_cont, {}, true,  ggml_metal_fusion_check_mul_mat_cont },
 };
 
 // ---- alloc deps -----------------------------------------------------------

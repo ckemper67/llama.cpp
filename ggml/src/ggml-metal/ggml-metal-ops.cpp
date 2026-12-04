@@ -81,6 +81,9 @@ struct ggml_metal_op {
         return ggml_graph_node(gf, idxs[i]);
     }
 
+    // set while a fused MUL_MAT + CONT is encoded: the mat-vec writes this tensor instead of its own dst
+    const ggml_tensor * dst_alias = nullptr;
+
     // consult the fusion table for the longest pattern starting at i0
     // returns the matching pattern (nullptr if no fusion) and sets *n_out to the number of nodes
     const ggml_metal_fusion * can_fuse(int i0, enum ggml_metal_fusion_mode mode, int * n_out) const {
@@ -2770,7 +2773,7 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ctx->dst_alias ? ctx->dst_alias : op), 3);
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
@@ -3110,7 +3113,25 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
 
         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + nr1 - 1) / nr1), ((ne01 + nr0 - 1) / nr0), ne12 * ne13, 32, nsg, 1);
     } else {
-        return ggml_metal_op_mul_mat_mv(ctx, idx);
+        // the mat-vec writes a contiguous dst: a following CONT of a view with the same layout is the same bytes
+        const ggml_tensor * cont = nullptr;
+        if (ctx->use_fusion()) {
+            int n = 1;
+            const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+            if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MUL_MAT_CONT) {
+                cont = ctx->node(idx + 1);
+                if (!ggml_metal_op_concurrency_check(ctx, cont)) {
+                    ggml_metal_op_concurrency_reset(ctx);
+                }
+                ctx->count_fusions(fusion);
+            }
+        }
+
+        ctx->dst_alias = cont;
+        ggml_metal_op_mul_mat_mv(ctx, idx);
+        ctx->dst_alias = nullptr;
+
+        return cont ? 2 : 1;
     }
 
     return 1;
