@@ -2037,6 +2037,17 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 512, 2048));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 64, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 512, 2048, {1, 1}, {1, 1}));
+    // dense 27B decode mat-vec (hidden 5120, ffn 17408). 4 independent src0 matrices
+    // (bs = {4, 1}) so the working set exceeds the system level cache and the timing
+    // reflects DRAM bandwidth rather than cache hits across perf iterations.
+    // n > 1 covers small batches such as speculative decoding verification.
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{ {17408, 5120}, {5120, 17408} }) {
+        for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+            for (int n : {1, 2, 3, 4, 5, 8, 9, 12, 16}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {4, 1}, {1, 1}));
+            }
+        }
+    }
 
     // qwen3-30b-a3b
     for (int bs : {1, 4, 8, 32, 64, 128, 256, 512}) {
