@@ -29,9 +29,28 @@ kernel void kernel_cpy_t_t(
     device char * dst_data = dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0;
 
     for (int32_t i00 = iw0*ntg[0] + tpitg.x; i00 < args.ne00;) {
+#if N_VEC_CPY > 1
+        // One vector per thread when the rows are contiguous. The host evaluates the same three
+        // conditions, so the grid and the per-thread element count always agree.
+        if (args.ne00 % N_VEC_CPY == 0 && args.nb00 == sizeof(T0) && args.nb0 == sizeof(T1)) {
+            const int32_t i00v = i00*N_VEC_CPY;
+            if (i00v < args.ne00) {
+                device const T0 * src = (device const T0 *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + (int64_t) i00v*args.nb00);
+                device       T1 * d   = (device       T1 *)(dst_data + (int64_t) i00v*args.nb0);
+                for (int v = 0; v < N_VEC_CPY; ++v) {
+                    d[v] = (T1) src[v];
+                }
+            }
+            break;
+        }
         device const T0 * src = (device T0 *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + i00*args.nb00);
         *(device T1 *)(dst_data + i00*args.nb0) = (T1) src[0];
         break;
+#else
+        device const T0 * src = (device T0 *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + i00*args.nb00);
+        *(device T1 *)(dst_data + i00*args.nb0) = (T1) src[0];
+        break;
+#endif
     }
 }
 
