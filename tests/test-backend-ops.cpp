@@ -5328,6 +5328,50 @@ struct test_dsv4_hc_comb : public test_dsv4_hc {
     }
 };
 
+// attn_wo_a of DeepSeek V4: grouped q8_0 projection, src1 is a permuted (non-contiguous) view of the
+// attention output with one 4096-wide slice per group; src0 is [k, m, groups]
+struct test_dsv4_wo_a : public test_case {
+    const int64_t n_tokens;
+    const int     permuted; // 1: src1 as the model builds it (permute of [k, groups, n_tokens]), 0: contiguous [k, n_tokens, groups], 2: cont of the permute
+    const ggml_type type_a;
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_tokens, permuted, type_a);
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2ull * 1024 * n_tokens * 4096 * 8;
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_dsv4_wo_a(int64_t n_tokens = 512, int permuted = 1, ggml_type type_a = GGML_TYPE_Q8_0)
+        : n_tokens(n_tokens), permuted(permuted), type_a(type_a) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, type_a, 4096, 1024, 8);
+        ggml_set_name(a, "a");
+        ggml_tensor * b;
+        if (permuted) {
+            b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4096, 8, n_tokens);
+            ggml_set_name(b, "b");
+            b = ggml_permute(ctx, b, 0, 2, 1, 3);
+            if (permuted == 2) {
+                b = ggml_cont(ctx, b);
+            }
+        } else {
+            b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4096, n_tokens, 8);
+            ggml_set_name(b, "b");
+        }
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_dsv4_hc_pre : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_hc;
@@ -12261,6 +12305,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
 
+    // routed experts with an f32 src1 large enough for the f16 copy in id-list order (4 MB on an M1 Ultra): the down
+    // projection (a src1 row per used expert) and gate/up (one row per token)
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K,    GGML_TYPE_F32, 64, 6, true,  256, 512,  2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 64, 6, false, 256, 1024, 4096));
+
     // unary ops
     test_cases.emplace_back(new test_unary_softplus_neg());
     test_cases.emplace_back(new test_unary_elu_small(-1e-5f));
@@ -12428,6 +12477,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
     }
     test_cases.emplace_back(new test_loop_ctrl(256, 40, 3));
+
+    // attn_wo_a, large enough for the f16 copy of src1 on M1 Ultra
+    test_cases.emplace_back(new test_dsv4_wo_a(512, 1));
+    test_cases.emplace_back(new test_dsv4_wo_a(512, 0));
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
@@ -13968,6 +14021,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // sides of that boundary, including an odd row count above it for the row-pair tail.
     for (int64_t m : {6271, 6272, 6273}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, 2, 1024, { 1, 1 }, { 1, 1 }));
+    }
+
+    // The Metal backend converts a large f32 src1 to f16 before the mat-mat kernel, from a per-chip
+    // size of at most 24 MiB (ggml_metal_tuning::mul_mm_src1_f16_min). Cover it with a row count that
+    // is not a multiple of the 32-row tile and with strided src1 rows (k_v > k).
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, 512, 16384, { 1, 1 }, { 1, 1 }));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 72, 300, 21504, { 1, 1 }, { 1, 1 }));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, 384, 16384, { 1, 1 }, { 1, 1 }, {0, 1, 2, 3}, 16384 + 256));
     }
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
@@ -16019,6 +16081,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  4096, 1, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,   512, 1, 4096, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  1030, 1, 1024, {1, 1}, {1, 1}));
+
+    // prompt batches: routed experts, gate/up (src1 broadcast over the 6 used experts) and down (one src1 row per
+    // used expert, 6x larger), for both expert types
+    for (int64_t n_tokens : {512, 2048}) {
+        for (ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_K}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 6, false, 2048, n_tokens, 4096));
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 6, true,  4096, n_tokens, 2048));
+        }
+    }
+
+    // attn_wo_a (grouped q8_0, permuted src1) against the contiguous layout, and attn_out
+    for (int64_t n_tokens : {512, 2048}) {
+        test_cases.emplace_back(new test_dsv4_wo_a(n_tokens, 1));
+        test_cases.emplace_back(new test_dsv4_wo_a(n_tokens, 0));
+        test_cases.emplace_back(new test_dsv4_wo_a(n_tokens, 2));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, n_tokens, 8192, {1, 1}, {1, 1}));
+    }
 
     // DSV4_HC_PRE: n_tokens 1 is decode, 128 and 512 are prompt batches
     for (int64_t n_tokens : {1, 128, 512}) {

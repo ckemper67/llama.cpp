@@ -8,6 +8,7 @@ constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
 constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
+constant bool FC_mul_mm_id_sorted [[function_constant(FC_MUL_MM + 8)]]; // src1 is the f16 copy in the order of the id list
 
 // each block_q contains 16*nl weights
 
@@ -525,6 +526,58 @@ kernel void kernel_mul_mm_id_map0(
     }
 }
 
+// f32 -> f16 copy of src1 for kernel_mul_mm_<type>_f16, one row per threadgroup into a dense [ne10, ne11] tensor
+// the conversion matches the one kernel_mul_mm_<type>_f32 does when it stages src1 in threadgroup memory
+kernel void kernel_mul_mm_cvt_f32_f16(
+        constant ggml_metal_kargs_mul_mm_cvt & args,
+        device const char * src1,
+        device       char * dst,
+        uint2   tgpig[[threadgroup_position_in_grid]],
+        ushort2 tpitg[[thread_position_in_threadgroup]],
+        ushort2   ntg[[threads_per_threadgroup]]) {
+    const ushort tiitg = tpitg.x;
+    // one threadgroup per src1 row (x) and batch (y); the f16 copy is contiguous, batches back to back
+    const uint i11 = tgpig.x;
+    const uint i12 = tgpig.y % args.ne12;
+    const uint i13 = tgpig.y / args.ne12;
+
+    device const float4 * x = (device const float4 *) (src1 + i13*args.nb13 + i12*args.nb12 + i11*args.nb11);
+    device       half4  * y = (device       half4  *) (dst  + ((uint64_t) tgpig.y*args.ne11 + i11)*args.ne10*sizeof(half));
+
+    for (int i = tiitg; i < args.ne10/4; i += ntg.x) {
+        y[i] = (half4) x[i];
+    }
+}
+
+// the f16 copy of src1 for kernel_mul_mm_id with FC_mul_mm_id_sorted: one row per position of the id list (the
+// entries of an expert one after the other), so the tiles of kernel_mul_mm_id read contiguous rows instead of
+// rows scattered over the tokens. positions that no entry owns hold a stale id, that is skipped when it is
+// out of range and a harmless copy of a real row otherwise
+kernel void kernel_mul_mm_id_cvt_f32_f16(
+        constant ggml_metal_kargs_mul_mm_id_cvt & args,
+        device const char * src1,
+        device const char * hids,
+        device       char * dst,
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort   ntg[[threads_per_threadgroup]]) {
+    const int id = ((device const int32_t *) hids)[tgpig];
+
+    if (id < 0 || id >= args.n_ids) {
+        return;
+    }
+
+    const int i11 = (id % args.ne20) % args.ne11;
+    const int i12 = id / args.ne20;
+
+    device const float4 * x = (device const float4 *) (src1 + i12*args.nb12 + i11*args.nb11);
+    device       half4  * y = (device       half4  *) (dst  + (uint64_t) tgpig*args.ne10*sizeof(half));
+
+    for (int i = tiitg; i < args.ne10/4; i += ntg) {
+        y[i] = (half4) x[i];
+    }
+}
+
 // kernel_mul_mm_id only writes the rows that an expert owns, so the skipped rows are zeroed here
 kernel void kernel_mul_mm_id_zero(
         constant ggml_metal_kargs_mul_mm_id_zero & args,
@@ -645,10 +698,9 @@ kernel void kernel_mul_mm_id(
 
     device const block_q * x = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
 
+    // sorted: the rows of src1 follow the id list (kernel_mul_mm_id_cvt_f32_f16), so a tile reads contiguous rows
     device const T1 * y = (device const T1 *)(src1
-        + args.nb13*i13
-        + args.nb12*i12
-        + args.nb11*i11
+        + (FC_mul_mm_id_sorted ? args.nb11*(idb + lr1) : args.nb13*i13 + args.nb12*i12 + args.nb11*i11)
         + args.nb10*iy);
 
     const bool has_hi = nr1 > NR1H;

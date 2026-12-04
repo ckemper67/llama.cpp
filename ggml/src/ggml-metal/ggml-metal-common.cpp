@@ -1,4 +1,6 @@
 #include "ggml-metal-common.h"
+#include "ggml-metal-device.h"
+#include "ggml-metal-tuning.h"
 #include "ggml-metal-fusion.h"
 #include "ggml-metal-impl.h"
 
@@ -40,6 +42,60 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
     return !ggml_is_transposed(op->src[0]) &&
            !ggml_is_transposed(op->src[1]) &&
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
+}
+
+// the f32 src1 reads of kernel_mul_mm slow down sharply once src1 outgrows the system-level cache
+// (M1 Ultra: between 25 and 34 MB at 512 rows), e.g. the gemma-4-31B ffn_down at 512 tokens (K = 21504)
+// runs at 9.2 TFLOPS with f32 src1 and 14.0 with f16, and below that f16 src1 is still a few percent
+// faster. above a per-chip size (ggml_metal_tuning::mul_mm_src1_f16_min) the mat-mat kernel reads an
+// f16 copy of src1 instead; the result is the same, since the f32 kernel rounds src1 to f16 when it
+// stages it in threadgroup memory. not with the tensor API kernel, which reads src1 without rounding it
+// GGML_METAL_MUL_MM_SRC1_F16_DISABLE=1 turns this off (for A/B comparisons)
+bool ggml_metal_op_mul_mat_use_src1_f16(const struct ggml_tensor * op, const struct ggml_metal_device_props * props) {
+    static const bool disabled = getenv("GGML_METAL_MUL_MM_SRC1_F16_DISABLE") != nullptr;
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    // bf16 src0 stages src1 as bfloat, there is no kernel_mul_mm_bf16_f16
+    // an op that asks for f32 or bf16 precision of src1 has its own kernels, the f16 copy would round it
+    return !disabled && !props->has_tensor &&
+        ggml_prec_get_src(op, 1) != GGML_PREC_F32 && ggml_prec_get_src(op, 1) != GGML_PREC_BF16 &&
+        src1->type == GGML_TYPE_F32 && src0->type != GGML_TYPE_BF16 &&
+        src1->ne[0] % 4 == 0 && src1->nb[0] == sizeof(float) &&
+        src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0 &&
+        // batched src1 only when it is strided (e.g. a permuted view with a power of two row stride, DSV4
+        // attn_wo_a: 5.4 -> 2.3 ms at 512 tokens); a dense batch reads as fast as its copy
+        (src1->ne[2]*src1->ne[3] == 1 || !ggml_is_contiguous(src1)) &&
+        ggml_nbytes(src1) >= ggml_metal_tuning::mul_mm_src1_f16_min(props->device_id);
+}
+
+// the f32 src1 of the down projection of the routed experts is one row per (token, used expert), 6x the size of
+// the one of gate and up, and kernel_mul_mm_id gathers rows of it by id: at 2048 tokens that is 100 MB of f32
+// GGML_METAL_MUL_MM_ID_SRC1_F16_DISABLE=1 turns this off (for A/B comparisons)
+bool ggml_metal_op_mul_mat_id_use_src1_f16(const struct ggml_tensor * op, const struct ggml_metal_device_props * props) {
+    static const bool disabled = getenv("GGML_METAL_MUL_MM_ID_SRC1_F16_DISABLE") != nullptr;
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    // an op that asks for f32 or bf16 precision of src1 has its own kernels, the f16 copy would round it
+    return !disabled && !props->has_tensor && ggml_metal_op_mul_mat_id_use_mm(op, props->has_simdgroup_mm) &&
+        ggml_prec_get_src(op, 1) != GGML_PREC_F32 && ggml_prec_get_src(op, 1) != GGML_PREC_BF16 &&
+        src1->type == GGML_TYPE_F32 && src0->type != GGML_TYPE_BF16 &&
+        src1->ne[3] == 1 &&
+        src1->ne[0] % 4 == 0 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
+        ggml_nbytes(src1) >= ggml_metal_tuning::mul_mm_src1_f16_min(props->device_id);
+}
+
+// the tiles of kernel_mul_mm_id gather their 32 src1 rows by id: rows 4 KB (down) to 8 KB (gate, up) apart, a pattern
+// that cost the down projection 40% of its time at 2048 tokens. with the f16 copy ordered like the id list a tile reads
+// contiguous rows (GGML_METAL_MUL_MM_ID_SORT_DISABLE=1 turns it off). only for a src1 with a row per used expert: for
+// gate and up (one row per token, broadcast over the experts) the copy is 6x larger than src1 and measured no faster
+bool ggml_metal_op_mul_mat_id_use_src1_sorted(const struct ggml_tensor * op, const struct ggml_metal_device_props * props) {
+    static const bool disabled = getenv("GGML_METAL_MUL_MM_ID_SORT_DISABLE") != nullptr;
+
+    return !disabled && op->src[1]->ne[1] > 1 && ggml_metal_op_mul_mat_id_use_src1_f16(op, props);
 }
 
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
