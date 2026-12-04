@@ -233,6 +233,155 @@ kernel void kernel_mul_mm(
 }
 
 
+// small-batch mat-mat for up to 16 src1 columns (e.g. speculative decoding verification)
+//
+// the mat-vec kernels dequantize src0 again for every src1 column and kernel_mul_mm pads the
+// batch to 32 columns over 64-row tiles, which leaves few threadgroups for small ne01. here
+// every simdgroup owns 8 src0 rows and all (up to 8*NC) src1 columns: each weight is
+// dequantized once into the simdgroup's own threadgroup tile and multiplied against the shared
+// src1 tile with 8x8 simdgroup matrices, NC of them per 8x8 weight block
+//
+// requires: ne00 % N_MM_SB_NK == 0, ne11 <= 8*NC, contiguous src1 rows
+constant constexpr short MM_SB_NSG = N_MM_SB_NSG; // simdgroups per threadgroup
+constant constexpr short MM_SB_NK  = N_MM_SB_NK;  // k per step: 8 rows x 64 k = one 16-weight dequant per thread
+
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &), short NC>
+kernel void kernel_mul_mm_sb(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short NK = MM_SB_NK;
+
+    // blocks of 8x8 half, row-major (8*row + col):
+    //   sb: shared src1 tile, [NC][NK/8] blocks, block (c, kb) holds (token 8*c + row, k = 8*kb + col)
+    //   sa: this simdgroup's src0 tile, [NK/8] blocks, block kb holds (k = 8*kb + row, src0 row = col)
+    threadgroup half  * sb = (threadgroup half  *) shmem;
+    threadgroup half  * sa = (threadgroup half  *) shmem + NC*8*NK + sgitg*8*NK;
+    threadgroup float * so = (threadgroup float *) ((threadgroup half *) shmem + NC*8*NK + MM_SB_NSG*8*NK) + sgitg*NC*64;
+
+    const int im = tgpig.z;
+    const int r0 = (tgpig.x*MM_SB_NSG + sgitg)*8;
+
+    const int i12 = im % args.ne12;
+    const int i13 = im / args.ne12;
+
+    // src0: lane -> (row, 16-weight chunk within the step). rows past ne0 load the last row and
+    // their results are dropped on store
+    const short lr = tiisg/4;
+    const short lc = tiisg%4;
+
+    const int row = min(r0 + lr, args.ne0 - 1);
+
+    device const block_q * x = (device const block_q *) (src0 + args.nb01*row + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03);
+
+    // src1: thread -> (token bt + 8*c for each column block c, 4 consecutive k). tokens past ne1
+    // are zero
+    const short bt = tiitg/16;
+    const short bk = 4*(tiitg%16);
+
+    device const float * y = (device const float *) (src1 + args.nb12*i12 + args.nb13*i13) + bk;
+
+    simdgroup_half8x8  ma;
+    simdgroup_half8x8  mb;
+    simdgroup_float8x8 mc[NC];
+
+    FOR_UNROLL (short c = 0; c < NC; c++) {
+        mc[c] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    }
+
+    // per step every thread dequantizes NJ 16-weight chunks and loads NC*NJ float4 of src1
+    constexpr short NJ = NK/64;
+
+    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+        // issue the global loads before waiting on the previous step's readers
+        half4x4 temp_a[NJ];
+        FOR_UNROLL (short j = 0; j < NJ; j++) {
+            const int ic = loop_k/16 + lc + 4*j; // global 16-weight chunk index
+            dequantize_func(x + ic/nl, ic%nl, temp_a[j]);
+        }
+
+        float4 yv[NC][NJ];
+        FOR_UNROLL (short c = 0; c < NC; c++) {
+            const short t = bt + 8*c;
+            FOR_UNROLL (short j = 0; j < NJ; j++) {
+                yv[c][j] = t < args.ne1 ? *((device const float4 *) ((device const char *) (y + loop_k + 64*j) + args.nb11*t)) : float4(0.f);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short c = 0; c < NC; c++) {
+            FOR_UNROLL (short j = 0; j < NJ; j++) {
+                const short k = bk + 64*j;
+                *((threadgroup half4 *) (sb + 64*(c*(NK/8) + k/8) + 8*bt + k%8)) = half4(yv[c][j]);
+            }
+        }
+
+        FOR_UNROLL (short j = 0; j < NJ; j++) {
+            FOR_UNROLL (short q = 0; q < 4; q++) {
+                const short k = 16*(lc + 4*j) + 4*q;
+                *((threadgroup half4 *) (sa + 64*(k/8) + 8*lr + k%8)) = temp_a[j][q];
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short kb = 0; kb < NK/8; kb++) {
+            simdgroup_load(ma, sa + 64*kb, 8, 0, true);
+
+            FOR_UNROLL (short c = 0; c < NC; c++) {
+                simdgroup_load(mb, sb + 64*(c*(NK/8) + kb), 8, 0, false);
+                simdgroup_multiply_accumulate(mc[c], mb, ma, mc[c]);
+            }
+        }
+    }
+
+    // mc[c] is (token 8*c + row, src0 row): stage it and store only the valid part
+    FOR_UNROLL (short c = 0; c < NC; c++) {
+        simdgroup_store(mc[c], so + 64*c, 8, 0, false);
+    }
+
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float * D = (device float *) dst + (int64_t) im*args.ne1*args.ne0;
+
+    for (short e = tiisg; e < NC*64; e += 32) {
+        const short t = e/8;
+        const short r = e%8;
+
+        if (t < args.ne1 && r0 + r < args.ne0) {
+            D[(int64_t) t*args.ne0 + r0 + r] = so[e];
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mm_sb<block_q4_0, 2, dequantize_q4_0, 1>) mul_mm_sb_t;
+
+#define MUL_MM_SB_INST(name, block, nl, dq) \
+    template [[host_name("kernel_mul_mm_sb_" name "_f32_nc1")]] kernel mul_mm_sb_t kernel_mul_mm_sb<block, nl, dq, 1>; \
+    template [[host_name("kernel_mul_mm_sb_" name "_f32_nc2")]] kernel mul_mm_sb_t kernel_mul_mm_sb<block, nl, dq, 2>;
+
+MUL_MM_SB_INST("q4_0",   block_q4_0,   2,     dequantize_q4_0)
+MUL_MM_SB_INST("q4_1",   block_q4_1,   2,     dequantize_q4_1)
+MUL_MM_SB_INST("q5_0",   block_q5_0,   2,     dequantize_q5_0)
+MUL_MM_SB_INST("q5_1",   block_q5_1,   2,     dequantize_q5_1)
+MUL_MM_SB_INST("q8_0",   block_q8_0,   2,     dequantize_q8_0)
+MUL_MM_SB_INST("q2_K",   block_q2_K,   QK_NL, dequantize_q2_K)
+MUL_MM_SB_INST("q3_K",   block_q3_K,   QK_NL, dequantize_q3_K)
+MUL_MM_SB_INST("q4_K",   block_q4_K,   QK_NL, dequantize_q4_K)
+MUL_MM_SB_INST("q5_K",   block_q5_K,   QK_NL, dequantize_q5_K)
+MUL_MM_SB_INST("q6_K",   block_q6_K,   QK_NL, dequantize_q6_K)
+MUL_MM_SB_INST("iq4_nl", block_iq4_nl, 2,     dequantize_iq4_nl)
+MUL_MM_SB_INST("iq4_xs", block_iq4_xs, QK_NL, dequantize_iq4_xs)
+
+#undef MUL_MM_SB_INST
+
 template<short ne20> // n_expert_used
 kernel void kernel_mul_mm_id_map0(
         constant ggml_metal_kargs_mul_mm_id_map0 & args,
