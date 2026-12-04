@@ -8,9 +8,12 @@
 #include "../tools/server/server-slot-sched.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <regex>
 #include <string>
 #include <thread>
@@ -1086,6 +1089,299 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+//
+// server_cache_pick_better: the rule of the prompt cache, shared by the RAM and the disk tier
+//
+
+static void test_server_cache_pick_better(testing & t) {
+    using cand = server_cache_cand;
+    int lcp = -1;
+
+    // an empty slot takes any stored prompt that keeps a quarter of itself
+    t.assert_equal("empty slot",     0,   server_cache_pick_better(true, 0, 0, 200, {cand{100, 100}}, lcp));
+    t.assert_equal("empty slot lcp", 100, lcp);
+
+    // a slot that already holds the whole shared prefix is not replaced by an equal one
+    t.assert_equal("equal",          -1,  server_cache_pick_better(false, 100, 100, 200, {cand{100, 100}}, lcp));
+    t.assert_equal("keeps the slot", 100, lcp);
+
+    // better on both ratios: it keeps more of itself and covers more of the new prompt
+    t.assert_equal("better",         0,   server_cache_pick_better(false, 50, 200, 200, {cand{150, 150}}, lcp));
+    t.assert_equal("better lcp",     150, lcp);
+
+    // better on one ratio is not enough: it keeps all of itself but covers less than the slot does
+    t.assert_equal("keep only",      -1,  server_cache_pick_better(false, 50, 200, 1000, {cand{40, 40}}, lcp));
+
+    // a large prompt that is mostly thrown away is not worth it, even for an empty slot
+    t.assert_equal("trashes",        -1,  server_cache_pick_better(true, 0, 0, 200, {cand{10, 100}}, lcp));
+
+    // a candidate marked unusable (other lora config) is skipped, the next one is considered
+    t.assert_equal("skipped",        1,   server_cache_pick_better(true, 0, 0, 200, {cand{-1, 100}, cand{80, 100}}, lcp));
+    t.assert_equal("only skipped",   -1,  server_cache_pick_better(true, 0, 0, 200, {cand{-1, 100}}, lcp));
+
+    // the one that is better on both ratios than the best so far wins
+    t.assert_equal("best of two",    1,   server_cache_pick_better(true, 0, 0, 200, {cand{60, 100}, cand{90, 100}}, lcp));
+    t.assert_equal("best of two lcp", 90, lcp);
+}
+
+//
+// server_kv_disk: the persistent tier of the prompt cache
+//
+
+namespace {
+
+struct kv_disk_dir {
+    std::filesystem::path path;
+
+    kv_disk_dir() {
+        static int n = 0;
+        path = std::filesystem::temp_directory_path() /
+               ("llama-kv-disk-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(n++));
+        std::filesystem::create_directories(path);
+    }
+
+    ~kv_disk_dir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+
+    std::string str() const { return path.string(); }
+
+    bool has(const std::string & name) const { return std::filesystem::exists(path / name); }
+};
+
+llama_tokens kv_seq(llama_token first, int n) {
+    llama_tokens res;
+    for (int i = 0; i < n; ++i) {
+        res.push_back(first + i);
+    }
+    return res;
+}
+
+void kv_write(const std::string & file, size_t n_bytes) {
+    std::ofstream ofs(file, std::ios::binary | std::ios::trunc);
+    const std::string zeros(n_bytes, '\0');
+    ofs.write(zeros.data(), zeros.size());
+}
+
+// what the server does for a state: name it, write the state file, register it; "" if it was not registered
+std::string kv_store(server_kv_disk & kv, const llama_tokens & tokens, uint32_t lora, size_t n_bytes) {
+    const server_tokens st(tokens, false);
+    const std::string base = kv.make_base(st, lora);
+    kv_write(base + ".kv", n_bytes);
+    return kv.add(base, st, lora) ? base : "";
+}
+
+bool kv_has_entry(const server_kv_disk & kv, const std::string & base) {
+    for (const auto & e : kv.entries) {
+        if (e.base == base) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+static void test_server_kv_disk_lora_key(testing & t) {
+    std::vector<common_adapter_lora_info> loras;
+    t.assert_equal("no adapter", (uint32_t) 0, server_kv_disk::lora_key(loras));
+
+    common_adapter_lora_info a = {};
+    a.path  = "a.gguf";
+    a.scale = 0.0f;
+    loras.push_back(a);
+    t.assert_equal("a loaded adapter with no scale is none", (uint32_t) 0, server_kv_disk::lora_key(loras));
+
+    loras[0].scale = 1.0f;
+    const uint32_t key_a = server_kv_disk::lora_key(loras);
+    t.assert_true("an active adapter has a key", key_a != 0);
+    t.assert_equal("the same config has the same key", key_a, server_kv_disk::lora_key(loras));
+
+    loras[0].scale = 0.5f;
+    t.assert_true("another scale", server_kv_disk::lora_key(loras) != key_a);
+
+    loras[0].scale = 1.0f;
+    loras[0].path  = "b.gguf";
+    t.assert_true("another adapter", server_kv_disk::lora_key(loras) != key_a);
+}
+
+static void test_server_kv_disk_match(testing & t) {
+    kv_disk_dir d;
+    server_kv_disk kv;
+    kv.min_tokens = 4;
+    kv.min_step   = 8;
+    t.assert_true("init", kv.init(d.str(), "kv0000000a", 0));
+
+    const uint32_t lora = 0x1234abcd;
+    const std::string plain = kv_store(kv, kv_seq(100, 10), 0,    100);
+    const std::string tuned = kv_store(kv, kv_seq(100, 10), lora, 100);
+    t.assert_true("both stored", !plain.empty() && !tuned.empty() && plain != tuned);
+
+    // the same prompt under two lora configs keeps both states
+    size_t n = 0;
+    auto * e = kv.find_best(server_tokens(kv_seq(100, 12), false), 0, n);
+    t.assert_true("no adapter finds its own", e != nullptr && e->base == plain);
+    t.assert_equal("shared prefix", (size_t) 10, n);
+    e = kv.find_best(server_tokens(kv_seq(100, 12), false), lora, n);
+    t.assert_true("an adapter finds its own", e != nullptr && e->base == tuned);
+    t.assert_true("another adapter finds nothing", kv.find_best(server_tokens(kv_seq(100, 12), false), lora + 1, n) == nullptr);
+
+    // a state is worth another file only if it adds min_step tokens to what the disk holds for that config
+    t.assert_true("already held",           !kv.wants(server_tokens(kv_seq(100, 12), false), 0));
+    t.assert_true("adds enough",             kv.wants(server_tokens(kv_seq(100, 30), false), 0));
+    t.assert_true("shares nothing",          kv.wants(server_tokens(kv_seq(500, 12), false), 0));
+    t.assert_true("not held for this config", kv.wants(server_tokens(kv_seq(100, 12), false), lora + 1));
+    t.assert_true("too short",              !kv.wants(server_tokens(kv_seq(500, 3), false), 0));
+
+    // a longer state of one config drops the contained one of that config only
+    const std::string longer = kv_store(kv, kv_seq(100, 20), 0, 100);
+    t.assert_true("contained entry dropped", !kv_has_entry(kv, plain) && !d.has(std::filesystem::path(plain).filename().string() + ".kv"));
+    t.assert_true("other config kept",        kv_has_entry(kv, tuned));
+    t.assert_true("new entry kept",           kv_has_entry(kv, longer));
+}
+
+static void test_server_kv_disk_budget(testing & t) {
+    kv_disk_dir d;
+    server_kv_disk kv;
+    t.assert_true("init", kv.init(d.str(), "kv0000000a", 0));
+
+    const std::string a = kv_store(kv, kv_seq(1,   10), 0, 400);
+    const std::string b = kv_store(kv, kv_seq(100, 10), 0, 400);
+    t.assert_true("stored", !a.empty() && !b.empty());
+    const size_t size_a = kv.entries.front().bytes;
+    const size_t size_b = kv.entries.back().bytes;
+
+    // room for the two and a little more
+    kv.limit_bytes = size_a + size_b + 10;
+    const server_tokens next(kv_seq(500, 10), false);
+
+    // a state that can never fit is refused and nothing else is dropped
+    t.assert_true("over the budget",  !kv.reserve(kv.limit_bytes + 1, next, 0));
+    t.assert_equal("nothing dropped", (size_t) 2, kv.entries.size());
+
+    // one that fits only by dropping the oldest makes room first
+    t.assert_true("fits after making room", kv.reserve(size_a, next, 0));
+    t.assert_true("the oldest is dropped",   !kv_has_entry(kv, a) && !d.has(std::filesystem::path(a).filename().string() + ".kv"));
+    t.assert_true("the newer is kept",        kv_has_entry(kv, b));
+    t.assert_true("within the budget",        kv.size() + size_a <= kv.limit_bytes);
+
+    // a state that turns out larger than the budget once written is removed, and the others stay
+    const std::string big = kv_store(kv, kv_seq(900, 10), 0, kv.limit_bytes + 1);
+    t.assert_true("too large once written", big.empty());
+    t.assert_true("nothing dropped for it",  kv_has_entry(kv, b));
+}
+
+static void test_server_kv_disk_listing(testing & t) {
+    kv_disk_dir d;
+
+    // a cache of this configuration, with one entry made with an adapter
+    uint32_t lora = 0x0badf00d;
+    std::string base_plain, base_tuned;
+    {
+        server_kv_disk kv;
+        t.assert_true("init", kv.init(d.str(), "kv0000000a", 0));
+        base_plain = kv_store(kv, kv_seq(1,   10), 0,    100);
+        base_tuned = kv_store(kv, kv_seq(100, 10), lora, 100);
+    }
+
+    // an entry of another configuration, a state without its token file, a token file that was not completed, a file
+    // that is not named like the cache's and one that is not ours at all
+    const std::string foreign = "kv0000000b-00000000000000aa-4-1";
+    kv_write((d.path / (foreign + ".tok")).string(), 16);
+    kv_write((d.path / (foreign + ".kv")).string(), 500);
+    kv_write((d.path / "kv0000000c-00000000000000bb-9-9.kv").string(), 10);
+    kv_write((d.path / "kv0000000a-00000000000000cc-9-9.tok.tmp").string(), 10);
+    kv_write((d.path / "kvzzzzzzzz-1-1-1.kv").string(), 10);
+    kv_write((d.path / "notes.txt").string(), 10);
+
+    // the foreign one is older than anything else
+    std::error_code ec;
+    std::filesystem::last_write_time(d.path / (foreign + ".tok"), std::filesystem::file_time_type::clock::now() - std::chrono::hours(2), ec);
+
+    server_kv_disk kv;
+    t.assert_true("init again", kv.init(d.str(), "kv0000000a", 0));
+    t.assert_equal("all entries of the cache are listed", (size_t) 3, kv.entries.size());
+    t.assert_true("the oldest is first", kv.entries.front().tag == "kv0000000b");
+
+    size_t n = 0;
+    t.assert_true("own entry is read back",  kv.find_best(server_tokens(kv_seq(1, 12), false), 0, n) != nullptr);
+    t.assert_equal("shared prefix", (size_t) 10, n);
+    auto * tuned = kv.find_best(server_tokens(kv_seq(100, 12), false), lora, n);
+    t.assert_true("the lora key is read back from the name", tuned != nullptr && tuned->lora == lora);
+
+    // the other configuration's entry is never found, even for its own tokens
+    t.assert_true("foreign is not used", kv.find_best(server_tokens(kv_seq(1, 12), false), 0, n) != nullptr &&
+                                         kv.find_best(server_tokens(kv_seq(1, 12), false), 0, n)->tag == "kv0000000a");
+
+    t.assert_true("state without tokens is swept",   !d.has("kv0000000c-00000000000000bb-9-9.kv"));
+    t.assert_true("unfinished token file is swept",  !d.has("kv0000000a-00000000000000cc-9-9.tok.tmp"));
+    t.assert_true("other names are left alone",       d.has("kvzzzzzzzz-1-1-1.kv") && d.has("notes.txt"));
+    t.assert_true("foreign is kept without a limit",  d.has(foreign + ".kv") && d.has(foreign + ".tok"));
+
+    // it counts against the budget and is dropped first
+    const size_t total = kv.size();
+    server_kv_disk small;
+    t.assert_true("init with a smaller budget", small.init(d.str(), "kv0000000a", total - 1));
+    t.assert_true("the foreign entry is dropped first", !d.has(foreign + ".kv") && !d.has(foreign + ".tok"));
+    t.assert_equal("the others stay", (size_t) 2, small.entries.size());
+    t.assert_true("both of this configuration are kept", kv_has_entry(small, base_plain) && kv_has_entry(small, base_tuned));
+}
+
+static void test_server_kv_disk_find_better(testing & t) {
+    kv_disk_dir d;
+    server_kv_disk kv;
+    kv.min_tokens = 4;
+    kv.min_step   = 8;
+    t.assert_true("init", kv.init(d.str(), "kv0000000a", 0));
+
+    const uint32_t lora = 0x5eed1234;
+    const std::string held  = kv_store(kv, kv_seq(1,   30), 0,    100);
+    const std::string tuned = kv_store(kv, kv_seq(500, 30), lora, 100);
+    t.assert_true("stored", !held.empty() && !tuned.empty());
+
+    const std::vector<common_adapter_lora_info> no_lora;
+    size_t n = 0;
+
+    // an empty slot takes the stored state that shares the prefix
+    server_prompt empty;
+    auto * e = kv.find_better(empty, server_tokens(kv_seq(1, 40), false), no_lora, n);
+    t.assert_true("found",   e != nullptr && e->base == held);
+    t.assert_equal("shared", (size_t) 30, n);
+
+    // too little shared to pay for reading a file
+    t.assert_true("too little", kv.find_better(empty, server_tokens(kv_seq(1, 3), false), no_lora, n) == nullptr);
+    t.assert_true("shares nothing", kv.find_better(empty, server_tokens(kv_seq(900, 40), false), no_lora, n) == nullptr);
+
+    // a slot that holds as much already does not need the file
+    server_prompt full;
+    full.tokens = server_tokens(kv_seq(1, 30), false);
+    t.assert_true("slot is as good", kv.find_better(full, server_tokens(kv_seq(1, 40), false), no_lora, n) == nullptr);
+
+    // a slot whose whole prompt is shared is never replaced (nothing keeps more of itself), one that holds tokens the new
+    // prompt does not share can be, but reading a file has to pay: min_step / 2 more tokens in common than the slot has
+    llama_tokens close = kv_seq(1, 28);     // shares 28 of its 33 tokens, the file shares 30
+    for (llama_token tok : kv_seq(700, 5)) {
+        close.push_back(tok);
+    }
+    server_prompt close_slot;
+    close_slot.tokens = server_tokens(close, false);
+    t.assert_true("slot is almost as good", kv.find_better(close_slot, server_tokens(kv_seq(1, 40), false), no_lora, n) == nullptr);
+
+    llama_tokens far = kv_seq(1, 8);        // shares 8 of its 28 tokens
+    for (llama_token tok : kv_seq(700, 20)) {
+        far.push_back(tok);
+    }
+    server_prompt far_slot;
+    far_slot.tokens = server_tokens(far, false);
+    e = kv.find_better(far_slot, server_tokens(kv_seq(1, 40), false), no_lora, n);
+    t.assert_true("slot is clearly worse", e != nullptr && e->base == held);
+    t.assert_equal("shared with the file", (size_t) 30, n);
+
+    // a state made with an adapter is not for a prompt without one, whatever it shares
+    t.assert_true("other lora config", kv.find_better(empty, server_tokens(kv_seq(500, 40), false), no_lora, n) == nullptr);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1118,6 +1414,12 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",    test_stop_strings);
     t.test("speech_convert",  test_speech_convert);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("server_cache_pick_better", test_server_cache_pick_better);
+    t.test("server_kv_disk_lora_key",  test_server_kv_disk_lora_key);
+    t.test("server_kv_disk_match",     test_server_kv_disk_match);
+    t.test("server_kv_disk_budget",    test_server_kv_disk_budget);
+    t.test("server_kv_disk_listing",   test_server_kv_disk_listing);
+    t.test("server_kv_disk_find_better", test_server_kv_disk_find_better);
 
     return t.summary();
 }
