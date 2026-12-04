@@ -2391,7 +2391,10 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
 
     // N_VEC_CPY: each thread moves a whole vector instead of one element. The kernel evaluates the
     // same three conditions, so the grid and the per-thread element count can never disagree.
+    // only the plain element copies (kernel_cpy_t_t): the quantize and dequantize kernels have no vector path
     const bool cpy_vec = N_VEC_CPY > 1
+        && !ggml_is_quantized(op->src[0]->type)
+        && !ggml_is_quantized(op->type)
         && ne00 % N_VEC_CPY == 0
         && nb00 == (uint64_t) ggml_type_size(op->src[0]->type)
         && nb0  == (uint64_t) ggml_type_size(op->type)
