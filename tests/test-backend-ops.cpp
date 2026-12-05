@@ -12866,6 +12866,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {32, 1}, 640, 1, true, false, 0.0f, 0.0f, GGML_PREC_F32,
                                                     GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+    // the same for a prompt batch: several query tokens, each with its own key list (CSA layers at prefill)
+    for (int64_t nb : {2, 3, 4, 8, 16, 33}) { // 2..16 tokens split the key list over 16..2 threadgroups
+        for (int64_t kv : {1024, 2048}) {
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, nb, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                            GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 640));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 768, 32, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 384));
 
     // unary ops
     test_cases.emplace_back(new test_unary_softplus_neg());
@@ -16764,6 +16773,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_wo_a(n_tokens, 2));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, n_tokens, 8192, {1, 1}, {1, 1}));
     }
+
+    // DSV4 prompt attention, CSA layers: 64 query heads on 1 KV head, per token key lists of up to 640 (ub 2048) / 384 (ub 512)
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 2560, 2048, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 640));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 768, 512, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 384));
 
     // DSV4_HC_PRE: n_tokens 1 is decode, 128 and 512 are prompt batches
     for (int64_t n_tokens : {1, 128, 512}) {
