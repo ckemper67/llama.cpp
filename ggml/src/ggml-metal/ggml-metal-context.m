@@ -20,6 +20,34 @@
 // max number of MTLCommandBuffer used to submit a graph for processing
 #define GGML_METAL_MAX_COMMAND_BUFFERS 8
 
+// GGML_METAL_OP_PROFILE: a counter sample buffer holds at most 32 KB of timestamps (M1 Ultra), i.e. 2048 pairs
+#define GGML_METAL_PROF_PER_BUF 2048
+
+// GGML_METAL_OP_PROFILE state of a backend context; allocated only when the variable is set
+struct ggml_metal_prof_ctx {
+    struct ggml_metal_prof p; // shared with the encoders (ggml-metal-ops.h)
+
+    double ticks_per_ns; // GPU timestamp unit
+
+    uint64_t n_dropped; // units encoded untimed because all pairs were in use
+    uint64_t n_invalid; // pairs without a valid timestamp
+
+    // per (op, src[0] type) of the first node: GPU time, calls and src[0] bytes ([GGML_OP_COUNT*GGML_TYPE_COUNT])
+    uint64_t * op_ns;
+    uint64_t * op_calls;
+    uint64_t * op_bytes;
+
+    NSMutableDictionary * acc;    // "n_nodes|n_tokens|label" -> [total ns, calls]
+    NSMutableDictionary * graphs; // "n_nodes|n_tokens" -> graphs encoded
+
+    uint64_t * ticks; // [cap], resolve scratch
+
+    // GGML_METAL_OP_SEQ=<file>: the timed units of the 3rd graph of the first one-token graph shape, in graph order
+    char   * seq_path;
+    uint32_t seq_graph_id; // 0: not chosen yet
+    bool     seq_done;
+};
+
 struct ggml_metal_command_buffer {
     id<MTLCommandBuffer> obj;
 };
@@ -44,6 +72,9 @@ struct ggml_metal {
     int debug_graph;
 
     struct ggml_metal_fusion_info * finfo;
+
+    // GGML_METAL_OP_PROFILE, NULL when off
+    struct ggml_metal_prof_ctx * prof;
 
     // capture state
     int capture_compute;
@@ -83,6 +114,302 @@ struct ggml_metal {
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
 };
+
+static void ggml_metal_prof_free(struct ggml_metal_prof_ctx * prof) {
+    if (!prof) {
+        return;
+    }
+
+    for (int i = 0; i < GGML_METAL_PROF_MAX_BUFS; ++i) {
+        ggml_metal_counter_buf_free(prof->p.bufs[i]);
+    }
+    ggml_metal_fence_free(prof->p.fence);
+
+    free(prof->p.samples);
+    free(prof->p.labels);
+    free(prof->op_ns);
+    free(prof->op_calls);
+    free(prof->op_bytes);
+    free(prof->ticks);
+    free(prof->seq_path);
+
+    [prof->acc    release];
+    [prof->graphs release];
+
+    free(prof);
+}
+
+// GGML_METAL_OP_PROFILE: unset, empty or 0 = off, "seg" = per concurrent segment, any other value = per op group
+static struct ggml_metal_prof_ctx * ggml_metal_prof_init(ggml_metal_device_t dev) {
+    const char * val = getenv("GGML_METAL_OP_PROFILE");
+    if (!val || val[0] == 0 || strcmp(val, "0") == 0) {
+        return NULL;
+    }
+
+    struct ggml_metal_prof_ctx * prof = calloc(1, sizeof(struct ggml_metal_prof_ctx));
+
+    prof->p.mode    = strcmp(val, "seg") == 0 ? GGML_METAL_PROF_SEG : GGML_METAL_PROF_OPS;
+    prof->p.per_buf = GGML_METAL_PROF_PER_BUF;
+
+    int n_bufs = 0;
+    for (int i = 0; i < GGML_METAL_PROF_MAX_BUFS; ++i) {
+        prof->p.bufs[i] = ggml_metal_counter_buf_init(dev, GGML_METAL_PROF_PER_BUF);
+        if (!prof->p.bufs[i]) {
+            break;
+        }
+        n_bufs++;
+    }
+
+    if (n_bufs == 0) {
+        GGML_LOG_WARN("%s: GGML_METAL_OP_PROFILE is set but no counter sample buffer could be created - disabled\n", __func__);
+        ggml_metal_prof_free(prof);
+        return NULL;
+    }
+
+    prof->p.cap        = n_bufs*GGML_METAL_PROF_PER_BUF;
+    prof->p.fence      = ggml_metal_fence_init(dev);
+    prof->p.label_size = prof->p.mode == GGML_METAL_PROF_SEG ? 512 : 160;
+    prof->p.samples    = calloc(prof->p.cap, sizeof(struct ggml_metal_prof_sample));
+    prof->p.labels     = calloc(prof->p.cap, prof->p.label_size);
+
+    prof->op_ns    = calloc(GGML_OP_COUNT*GGML_TYPE_COUNT, sizeof(uint64_t));
+    prof->op_calls = calloc(GGML_OP_COUNT*GGML_TYPE_COUNT, sizeof(uint64_t));
+    prof->op_bytes = calloc(GGML_OP_COUNT*GGML_TYPE_COUNT, sizeof(uint64_t));
+    prof->ticks    = calloc(prof->p.cap, sizeof(uint64_t));
+
+    prof->acc    = [[NSMutableDictionary alloc] init];
+    prof->graphs = [[NSMutableDictionary alloc] init];
+
+    const char * seq = getenv("GGML_METAL_OP_SEQ");
+    prof->seq_path = seq && seq[0] ? strdup(seq) : NULL;
+
+    prof->ticks_per_ns = ggml_metal_device_gpu_ticks_per_ns(dev);
+
+    GGML_LOG_INFO("%s: GGML_METAL_OP_PROFILE = %s: one timed encoder per %s, %d timestamp pairs, %.4f GPU ticks per ns\n",
+            __func__, val, prof->p.mode == GGML_METAL_PROF_SEG ? "concurrent segment" : "op group", prof->p.cap, prof->ticks_per_ns);
+
+    return prof;
+}
+
+// before a graph is encoded: remember its size and token count for the samples, and count it. the token count is
+// ne1 of the token embedding lookup (a GET_ROWS of graph input rows) when the graph has it, else ne1 of the first
+// MUL_MAT with a weight (a leaf) as src0, e.g. the first projection (0 if neither exists)
+static void ggml_metal_prof_graph_begin(struct ggml_metal_prof_ctx * prof, const struct ggml_cgraph * gf) {
+    int32_t n_tokens = -1;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const struct ggml_tensor * t = gf->nodes[i];
+        if (t->op == GGML_OP_GET_ROWS && t->src[1] && (t->src[1]->flags & GGML_TENSOR_FLAG_INPUT)) {
+            n_tokens = (int32_t) t->ne[1];
+            break;
+        }
+    }
+    for (int i = 0; i < gf->n_nodes && n_tokens < 0; ++i) {
+        const struct ggml_tensor * t = gf->nodes[i];
+        if (t->op == GGML_OP_MUL_MAT && t->src[0]->op == GGML_OP_NONE && t->src[0]->view_src == NULL) {
+            n_tokens = (int32_t) t->ne[1];
+        }
+    }
+    n_tokens = MAX(n_tokens, 0);
+
+    prof->p.cur_n_nodes  = gf->n_nodes;
+    prof->p.cur_n_tokens = n_tokens;
+    prof->p.cur_graph_id++;
+
+    NSString * key = [NSString stringWithFormat:@"%d|%d", gf->n_nodes, n_tokens];
+    const int n_graphs = [prof->graphs[key] intValue] + 1;
+    prof->graphs[key] = @(n_graphs);
+
+    if (prof->seq_path && prof->seq_graph_id == 0 && n_tokens == 1 && n_graphs == 3) {
+        prof->seq_graph_id = prof->p.cur_graph_id;
+    }
+}
+
+static int ggml_metal_prof_sample_cmp_node(const void * a, const void * b) {
+    const int ia = ((const int *) a)[0];
+    const int ib = ((const int *) b)[0];
+
+    return ia < ib ? -1 : ia > ib ? 1 : 0;
+}
+
+// after the command buffers have completed: resolve the pairs used since the last call and accumulate them
+static void ggml_metal_prof_resolve(struct ggml_metal_prof_ctx * prof) {
+    const int n_next = __atomic_exchange_n(&prof->p.next, 0, __ATOMIC_RELAXED);
+    const int n      = MIN(n_next, prof->p.cap);
+
+    prof->n_dropped += (uint64_t) (n_next - n);
+
+    if (n <= 0) {
+        return;
+    }
+
+    for (int i0 = 0; i0 < n; i0 += prof->p.per_buf) {
+        const int nb = MIN(prof->p.per_buf, n - i0);
+        if (!ggml_metal_counter_buf_resolve(prof->p.bufs[i0/prof->p.per_buf], nb, prof->ticks + i0)) {
+            GGML_LOG_WARN("%s: failed to resolve %d timestamp pairs\n", __func__, nb);
+            memset(prof->ticks + i0, 0, nb*sizeof(uint64_t));
+        }
+    }
+
+    int n_seq = 0;
+
+    @autoreleasepool {
+        for (int i = 0; i < n; ++i) {
+            const struct ggml_metal_prof_sample * s = &prof->p.samples[i];
+
+            if (prof->ticks[i] == 0) {
+                prof->n_invalid++;
+                continue;
+            }
+
+            const uint64_t ns = (uint64_t) ((double) prof->ticks[i]/prof->ticks_per_ns);
+
+            const int k = s->op*GGML_TYPE_COUNT + s->type;
+            prof->op_ns   [k] += ns;
+            prof->op_calls[k] += 1;
+            prof->op_bytes[k] += s->bytes;
+
+            NSString * key = [NSString stringWithFormat:@"%d|%d|%s", s->n_nodes, s->n_tokens, prof->p.labels + (size_t) i*prof->p.label_size];
+            NSArray * v = prof->acc[key];
+            prof->acc[key] = @[ @((v ? [v[0] doubleValue] : 0.0) + (double) ns), @((v ? [v[1] doubleValue] : 0.0) + 1.0) ];
+
+            if (prof->seq_graph_id != 0 && s->graph_id == prof->seq_graph_id) {
+                n_seq++;
+            }
+        }
+    }
+
+    if (n_seq > 0 && !prof->seq_done) {
+        // (graph index, pair) of the chosen graph, in graph order
+        int * order = malloc(2*sizeof(int)*n_seq);
+        int m = 0;
+        for (int i = 0; i < n; ++i) {
+            if (prof->p.samples[i].graph_id == prof->seq_graph_id && prof->ticks[i] != 0) {
+                order[2*m + 0] = prof->p.samples[i].node_idx;
+                order[2*m + 1] = i;
+                m++;
+            }
+        }
+        qsort(order, m, 2*sizeof(int), ggml_metal_prof_sample_cmp_node);
+
+        FILE * f = fopen(prof->seq_path, "w");
+        if (f) {
+            for (int j = 0; j < m; ++j) {
+                const int i = order[2*j + 1];
+                fprintf(f, "%5d %8.2f  %s\n", j, (double) prof->ticks[i]/prof->ticks_per_ns*1e-3, prof->p.labels + (size_t) i*prof->p.label_size);
+            }
+            fclose(f);
+            GGML_LOG_INFO("%s: GGML_METAL_OP_SEQ: wrote %d timed units of graph %u to %s\n", __func__, m, prof->seq_graph_id, prof->seq_path);
+        } else {
+            GGML_LOG_WARN("%s: GGML_METAL_OP_SEQ: cannot open %s\n", __func__, prof->seq_path);
+        }
+        free(order);
+
+        prof->seq_done = true;
+    }
+}
+
+struct ggml_metal_prof_op_entry {
+    int      k;
+    uint64_t ns;
+};
+
+static int ggml_metal_prof_op_entry_cmp(const void * a, const void * b) {
+    const uint64_t na = ((const struct ggml_metal_prof_op_entry *) a)->ns;
+    const uint64_t nb = ((const struct ggml_metal_prof_op_entry *) b)->ns;
+
+    return na < nb ? 1 : na > nb ? -1 : 0;
+}
+
+// the report is printed to stderr (not through the ggml log), so that tools that silence the log still show it.
+// a timed encoder costs a few us of its own, so small units read high: use it to rank, not to sum. per op group,
+// the isolation also removes the overlap the ops have in normal execution
+static void ggml_metal_prof_report(struct ggml_metal_prof_ctx * prof) {
+    const bool seg = prof->p.mode == GGML_METAL_PROF_SEG;
+
+    // 1. per (op, src[0] type) of the first node; GB/s for MUL_MAT only: src[0] is read once per call, so its size
+    //    over the GPU time is the effective weight bandwidth (meaningful when src[1] is small, i.e. decode)
+    if (!seg) {
+        struct ggml_metal_prof_op_entry * entries = malloc(sizeof(struct ggml_metal_prof_op_entry)*GGML_OP_COUNT*GGML_TYPE_COUNT);
+
+        int      n        = 0;
+        uint64_t total_ns = 0;
+        for (int k = 0; k < GGML_OP_COUNT*GGML_TYPE_COUNT; ++k) {
+            if (prof->op_calls[k] == 0) {
+                continue;
+            }
+            entries[n++] = (struct ggml_metal_prof_op_entry) { k, prof->op_ns[k] };
+            total_ns += prof->op_ns[k];
+        }
+
+        qsort(entries, n, sizeof(struct ggml_metal_prof_op_entry), ggml_metal_prof_op_entry_cmp);
+
+        fprintf(stderr, "\n=== op profile by op and src0 type: %.3f ms GPU time in timed encoders, %" PRIu64 " op groups untimed (no free pair), %" PRIu64 " invalid samples ===\n",
+                (double) total_ns*1e-6, prof->n_dropped, prof->n_invalid);
+        fprintf(stderr, "%-16s %-8s %8s %12s %6s %10s %8s\n", "op", "src0", "calls", "total ms", "%", "avg us", "GB/s");
+
+        for (int i = 0; i < n; ++i) {
+            const int k  = entries[i].k;
+            const int op = k / GGML_TYPE_COUNT;
+            const int ty = k % GGML_TYPE_COUNT;
+
+            const uint64_t ns    = prof->op_ns[k];
+            const uint64_t calls = prof->op_calls[k];
+            const uint64_t bytes = prof->op_bytes[k];
+
+            char gbps[16] = "-";
+            if (op == GGML_OP_MUL_MAT && ns > 0) {
+                snprintf(gbps, sizeof(gbps), "%.1f", (double) bytes/(double) ns);
+            }
+
+            fprintf(stderr, "%-16s %-8s %8" PRIu64 " %12.3f %6.1f %10.2f %8s\n",
+                    ggml_op_name((enum ggml_op) op), ggml_type_name((enum ggml_type) ty), calls,
+                    (double) ns*1e-6, total_ns > 0 ? 100.0*(double) ns/(double) total_ns : 0.0, (double) ns*1e-3/(double) calls, gbps);
+        }
+
+        free(entries);
+    } else {
+        fprintf(stderr, "\n=== segment profile: %" PRIu64 " segments untimed (no free pair), %" PRIu64 " invalid samples ===\n",
+                prof->n_dropped, prof->n_invalid);
+    }
+
+    // 2. per graph shape (graph size, token count) with at least 2 graphs: per op group (segment) label, averaged per graph
+    @autoreleasepool {
+        for (NSString * gk in prof->graphs) {
+            const double ng = [prof->graphs[gk] doubleValue];
+            if (ng < 2) {
+                continue;
+            }
+
+            NSArray * parts = [gk componentsSeparatedByString:@"|"];
+
+            NSString * pfx = [NSString stringWithFormat:@"%@|", gk];
+            NSMutableArray * rows = [NSMutableArray array];
+            double tot = 0.0;
+            for (NSString * k in prof->acc) {
+                if (![k hasPrefix:pfx]) {
+                    continue;
+                }
+                NSArray * v = prof->acc[k];
+                [rows addObject:@[[k substringFromIndex:pfx.length], v[0], v[1]]];
+                tot += [v[0] doubleValue];
+            }
+            if (rows.count == 0) {
+                continue;
+            }
+
+            [rows sortUsingComparator:^NSComparisonResult(NSArray * a, NSArray * b) { return [b[1] compare:a[1]]; }];
+
+            fprintf(stderr, "\n=== %s profile: graphs with %d nodes, tokens %d, %.0f graphs, %.3f ms/graph in timed encoders ===\n",
+                    seg ? "segment" : "op", [parts[0] intValue], [parts[1] intValue], ng, tot/ng*1e-6);
+            fprintf(stderr, "%10s %8s %9s %6s  %s\n", "ms/graph", "calls", "us/call", "share", seg ? "segment (op groups)" : "op group");
+            for (NSArray * r in rows) {
+                const double t = [r[1] doubleValue];
+                const double c = [r[2] doubleValue];
+                fprintf(stderr, "%10.3f %8.1f %9.2f %5.1f%%  %s\n", t/ng*1e-6, c/ng, t/c*1e-3, tot > 0.0 ? 100.0*t/tot : 0.0, [r[0] UTF8String]);
+            }
+        }
+    }
+}
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     GGML_LOG_INFO("%s: allocating\n", __func__);
@@ -157,6 +484,8 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
             ggml_metal_fusion_info_labels_init(res->finfo);
             res->n_cb = 0;
         }
+
+        res->prof = ggml_metal_prof_init(dev);
 
         GGML_LOG_INFO("%s: use fusion         = %s\n", __func__, ggml_metal_fusion_info_enabled(res->finfo) ? "true" : "false");
         GGML_LOG_INFO("%s: use concurrency    = %s\n", __func__, res->use_concurrency    ? "true" : "false");
@@ -235,6 +564,12 @@ void ggml_metal_free(ggml_metal_t ctx) {
         }
     }
 
+    if (ctx->prof) {
+        ggml_metal_prof_report(ctx->prof);
+        ggml_metal_prof_free(ctx->prof);
+        ctx->prof = NULL;
+    }
+
     Block_release(ctx->encode_async);
 
     //[ctx->queue release]; // [TAG_QUEUE_PER_BACKEND]
@@ -310,6 +645,11 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
 
     @autoreleasepool {
         [ctx->buf_refs removeAllObjects];
+    }
+
+    // all command buffers have completed (checked above), so every pair in use holds its timestamps
+    if (ctx->prof) {
+        ggml_metal_prof_resolve(ctx->prof);
     }
 }
 
@@ -500,6 +840,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     @autoreleasepool {
         ctx->gf = gf;
 
+        if (ctx->prof) {
+            ggml_metal_prof_graph_begin(ctx->prof, gf);
+        }
+
         // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
         // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
         // into and the encoders fuse the same nodes as with a single command buffer
@@ -583,6 +927,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
                         ctx->use_concurrency, false, ctx->debug_graph);
+                if (ctx->prof) {
+                    ggml_metal_op_set_prof(ctx_op, &ctx->prof->p, cmd_buf);
+                }
 
                 for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
                     const int res = ggml_metal_op_encode(ctx_op, idx);
@@ -815,6 +1162,9 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             ctx->use_concurrency,
             ctx->capture_compute == 0,
             ctx->debug_graph);
+        if (ctx->prof) {
+            ggml_metal_op_set_prof(ctx_op, &ctx->prof->p, cmd_buf);
+        }
 
         for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
             const int res = ggml_metal_op_encode(ctx_op, idx);
