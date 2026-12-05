@@ -291,6 +291,11 @@ class Inkling2Model(TextModel):
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
         if new_name.endswith(("_conv.weight", "_clip.weight", "_res_query.weight", "attn_rel_bias.weight")):
             return gguf.GGMLQuantizationType.F32
+        if name in self._packed_experts and new_name.endswith(".weight"):
+            # MXFP8 dequantizes exactly and the gate/up interleave only reorders rows, so MXFP8 gives back the checkpoint values
+            cols = self._packed_experts[name].shape[-1]
+            if self._preserve_fp8 and self._expert_quant[name].get("weight_transform") == "mxfp8_nearest" and cols % gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType.MXFP8][0] == 0:
+                return gguf.GGMLQuantizationType.MXFP8
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
