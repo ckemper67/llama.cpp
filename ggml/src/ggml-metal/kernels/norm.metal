@@ -368,3 +368,95 @@ kernel void kernel_group_norm_f32(
         }
     }
 }
+
+// RMS_NORM + MUL_MAT for a few rows (a decode token, or the tokens of a speculative verification step, up to 8):
+// dst[r][n] = sum_k x[r][k]*w[n][k] / sqrt(mean(x[r]^2) + eps), w f16 [N, K]
+// (the DeepSeek-V4 hyper-connection mixes, K = 16384, N = 24). Found by a Mirage superoptimizer
+// search: split K over K/256 threadgroups of 32 simdgroups; every threadgroup computes the sum of
+// squares over the whole row itself (no cross-threadgroup wait), simdgroup n takes the dot of its
+// 256-wide slice with row n, and the last threadgroup to finish sums the partials. One dispatch
+// instead of a single-threadgroup norm followed by a 24-row mat-vec.
+kernel void kernel_rms_norm_mul_mv_f16_f32(
+        constant ggml_metal_kargs_rms_norm_mul_mv & args,
+        device const char  * src0,
+        device const float * x,
+        coherent(device) device float * part, // [nrows, K/256, N] partials
+        device       float * dst,
+        device atomic_uint * cnt,             // 0 on entry, left at 0
+        uint2  tgpig[[threadgroup_position_in_grid]],
+        uint2  ntg2 [[threadgroups_per_grid]],
+        ushort tpitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    threadgroup float sred[32];
+    threadgroup float sscale;
+    threadgroup bool  slast;
+
+    const int K = args.ne00;
+    const int N = args.ne01;
+
+    // one threadgroup per (256-wide slice of K, row of x)
+    const int row = tgpig.y;
+    const int ngx = ntg2.x;
+    const uint ntg = ngx*ntg2.y;
+
+    x += (int64_t) row*K;
+
+    float ss = 0.0f;
+    for (int i = 4*tpitg; i < K; i += 4*1024) {
+        ss += length_squared(*(device const float4 *) (x + i));
+    }
+    ss = simd_sum(ss);
+    if (tiisg == 0) {
+        sred[sgitg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0) {
+        const float v = simd_sum(sred[tiisg]);
+        if (tiisg == 0) {
+            sscale = 1.0f/sqrt(v/K + args.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int k0 = 256*tgpig.x;
+    if (sgitg < N) {
+        device const half * w = (device const half *) (src0 + sgitg*args.nb01) + k0;
+        float acc = 0.0f;
+        for (int i = 4*tiisg; i < 256; i += 4*32) {
+            acc += dot(*(device const float4 *) (x + k0 + i), float4(*(device const half4 *) (w + i)));
+        }
+        acc = simd_sum(acc);
+        if (tiisg == 0) {
+            part[((int64_t) row*ngx + tgpig.x)*N + sgitg] = acc*sscale;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_device);
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    if (tpitg == 0) {
+        slast = atomic_fetch_add_explicit(cnt, 1u, memory_order_relaxed) == ntg - 1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!slast) {
+        return;
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+
+    // the last threadgroup of the grid merges the partials of every row
+    if (sgitg < N) {
+        for (int r = 0; r < args.nrows; ++r) {
+            float acc = 0.0f;
+            for (int g = tiisg; g < ngx; g += 32) {
+                acc += part[((int64_t) r*ngx + g)*N + sgitg];
+            }
+            acc = simd_sum(acc);
+            if (tiisg == 0) {
+                dst[(int64_t) r*N + sgitg] = acc;
+            }
+        }
+    }
+    if (tpitg == 0) {
+        atomic_store_explicit(cnt, 0u, memory_order_relaxed);
+    }
+}
