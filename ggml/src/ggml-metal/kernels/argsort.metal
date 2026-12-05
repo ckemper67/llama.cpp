@@ -574,6 +574,8 @@ kernel void kernel_moe_reduce_f32(
         device const float * experts,
         device const float * weights,
         device       float * dst,
+        device const float * scale,
+        device const char  * ids,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -584,11 +586,13 @@ kernel void kernel_moe_reduce_f32(
     }
 
     const int n_expert_used = FC_moe_reduce_n_expert_used;
+    device const int32_t * ids_row = (device const int32_t *) (ids + token * args.nb31);
 
     const int64_t base = token * (int64_t) n_expert_used * args.ne00 + col;
     float sum = 0.0f;
     FOR_UNROLL (int e = 0; e < n_expert_used; ++e) {
-        sum += experts[base + e * args.ne00] * weights[token * n_expert_used + e];
+        const float s = args.has_scale ? scale[ids_row[e]] : 1.0f;
+        sum += experts[base + e * args.ne00] * (weights[token * n_expert_used + e] * s);
     }
     dst[token * args.ne00 + col] = sum;
 }
