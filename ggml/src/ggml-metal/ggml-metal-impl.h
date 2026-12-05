@@ -1533,6 +1533,19 @@ typedef struct {
 
 typedef struct {
     int32_t  n_embd;
+    int32_t  ne00_t; // n_embd/4, float4 per thread
+    uint64_t nb_x0;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_w0;
+    uint64_t nb_w1;
+    uint64_t nb_d1;
+    float    scale;  // DSV4_HC_PRE scale
+    float    eps;    // RMS_NORM eps
+} ggml_metal_kargs_dsv4_hc_pre_norm;
+
+typedef struct {
+    int32_t  n_embd;
     int32_t  n_tokens;
     uint64_t nb_x0;
     uint64_t nb_x1;

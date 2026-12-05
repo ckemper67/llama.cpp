@@ -5434,6 +5434,54 @@ struct test_dsv4_comp_pool : public test_case {
     }
 };
 
+// DeepSeek-V4 hyper-connection pre followed by the layer norm: DSV4_HC_PRE + RMS_NORM + MUL (Metal fuses the chain
+// for 4 streams, n_embd % 4 == 0 and an ungated hc_pre)
+struct test_dsv4_hc_pre_norm : public test_dsv4_hc {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    gated;
+    const bool    swap; // the norm output as src1 of the MUL (one token only: ggml_mul broadcasts src1)
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_PRE_NORM";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_tokens, gated, swap);
+    }
+
+    test_dsv4_hc_pre_norm(int64_t n_embd = 4096, int64_t n_tokens = 1, bool gated = false, bool swap = false)
+        : n_embd(n_embd), n_tokens(n_tokens), gated(gated), swap(swap) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * y;
+        if (gated) {
+            ggml_tensor * gate = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+            ggml_set_name(gate, "gate");
+            y = ggml_dsv4_hc_pre_gated(ctx, x, gate, 1.0f/hc);
+        } else {
+            ggml_tensor * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+            ggml_set_name(weights, "weights");
+            y = ggml_dsv4_hc_pre(ctx, x, weights);
+        }
+
+        ggml_tensor * nw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+        ggml_set_name(nw, "norm_w");
+
+        y = ggml_rms_norm(ctx, y, 1e-6f);
+        out = swap ? ggml_mul(ctx, nw, y) : ggml_mul(ctx, y, nw);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // DeepSeek-V4 hyper-connection mixes: RMS_NORM of the flattened streams [K, rows] followed by a mat-vec with a few-row
 // f16 matrix [K, N] (Metal fuses the pair for K % 256 == 0, N <= 32 and up to 8 rows)
 struct test_dsv4_hc_mix : public test_dsv4_hc {
@@ -12952,6 +13000,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_comp_pool(512, 4,   true,  8,  16, 5));  // several blocks
     test_cases.emplace_back(new test_dsv4_comp_pool(512, 128, false, 128, 1, 1));  // HCA compressor, decode
     test_cases.emplace_back(new test_dsv4_comp_pool(512, 128, false, 128, 64, 2));
+    // hyper-connection pre + layer norm: fused for an ungated hc_pre with n_embd % 4 == 0 (also with the norm as src1 of
+    // the MUL); the gated hc_pre and n_embd = 30 take the separate ops
+    for (int64_t n_tokens : {1, 5, 33}) {
+        test_cases.emplace_back(new test_dsv4_hc_pre_norm(4096, n_tokens));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_pre_norm(128,  1, false, true)); // one token: the norm row as src1 of the MUL
+    test_cases.emplace_back(new test_dsv4_hc_pre_norm(4096, 2, true));
+    test_cases.emplace_back(new test_dsv4_hc_pre_norm(30,   2));
     // hyper-connection mixes: fused for 1..8 rows; 9 rows, K % 256 != 0, N > 32 and scaled mat-muls take the separate ops
     for (int64_t rows : {1, 2, 3, 8, 9}) {
         test_cases.emplace_back(new test_dsv4_hc_mix(16384, 24, rows));
