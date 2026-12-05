@@ -45,14 +45,42 @@
 #define N_R0_Q5_1 4
 #define N_SG_Q5_1 2
 
-#define N_R0_Q8_0 2
-#define N_SG_Q8_0 4
+#define N_R0_Q8_0 4
+#define N_SG_Q8_0 2
 
-#define N_R0_MXFP4 2
-#define N_SG_MXFP4 2
+#define N_R0_MXFP4 4
+#define N_SG_MXFP4 4
 
 #define N_R0_NVFP4 2
 #define N_SG_NVFP4 2
+
+// opt-in alternative NVFP4 mat-vec kernel (GGML_METAL_NVFP4_MV_ALT=1), see kernels/mul_mv.metal
+#define N_R0_NVFP4_ALT 4
+#define N_SG_NVFP4_ALT 4
+
+#define N_R0_F8_E4M3 4
+#define N_SG_F8_E4M3 4
+
+#define N_R0_MXFP8 4
+#define N_SG_MXFP8 4
+
+// kernel_cpy: elements copied per thread. 1 = one scalar element (the old behaviour, 4-byte
+// accesses); 4 = one 16-byte vector, which is what makes a same-type contiguous copy behave like
+// memcpy instead of issuing one float load/store per thread. The host and the kernel evaluate the
+// same condition (contiguous rows, ne00 divisible by N_VEC_CPY), so they always agree.
+#define N_VEC_CPY 4
+
+// kernel_mul_mm_sb: small-batch mat-mat, 8 src0 rows per simdgroup, k step N_MM_SB_NK
+#define N_MM_SB_NSG 4
+#define N_MM_SB_NK  64
+// routing (tuned on M1 Ultra, see ggml_metal_op_mul_mat_use_sb): for types without a few-row MMA
+// kernel, 9..16 src1 columns always use it (the alternative is kernel_mul_mm padded to 32 columns),
+// 6..8 columns only for src0 with at least N_MM_SB_NE_MIN_6 elements and 5 columns with at least
+// N_MM_SB_NE_MIN_5, below which the mat-vec kernels win; at 4 columns the gain is small or negative
+#define N_MM_SB_NE11_MIN 5
+#define N_MM_SB_NE11_MAX 16
+#define N_MM_SB_NE_MIN_5 (1 << 25)
+#define N_MM_SB_NE_MIN_6 (1 << 24)
 
 #define N_R0_Q2_K 4
 #define N_SG_Q2_K 2
@@ -60,10 +88,10 @@
 #define N_R0_Q3_K 2
 #define N_SG_Q3_K 2
 
-#define N_R0_Q4_K 2
+#define N_R0_Q4_K 4
 #define N_SG_Q4_K 2
 
-#define N_R0_Q5_K 1
+#define N_R0_Q5_K 4
 #define N_SG_Q5_K 2
 
 #define N_R0_Q6_K 2
@@ -100,7 +128,7 @@
 #define N_R0_IQ4_NL 2
 #define N_SG_IQ4_NL 2
 
-#define N_R0_IQ4_XS 2
+#define N_R0_IQ4_XS 4
 #define N_SG_IQ4_XS 2
 
 #define N_R0_TQ2_0 4
@@ -151,6 +179,7 @@
 #define OP_LIGHTNING_INDEXER_NKPSG   8
 #define OP_LIGHTNING_INDEXER_NSG     8
 #define OP_LIGHTNING_INDEXER_NBPTG   8
+#define OP_LIGHTNING_INDEXER_NKC    32
 
 #define OP_UNARY_NUM_SCALE      10
 #define OP_UNARY_NUM_FILL       11
@@ -553,6 +582,15 @@ typedef struct {
 } ggml_metal_kargs_mul_mm;
 
 typedef struct {
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne12;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+} ggml_metal_kargs_mul_mm_cvt;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;
@@ -611,6 +649,15 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb21;
 } ggml_metal_kargs_mul_mm_id_zero;
+
+typedef struct {
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne20;
+    int32_t  n_ids;
+    uint64_t nb11;
+    uint64_t nb12;
+} ggml_metal_kargs_mul_mm_id_cvt;
 
 typedef struct {
     int32_t  ne00;
@@ -690,6 +737,17 @@ typedef struct {
     uint64_t nb3;
     float    eps;
 } ggml_metal_kargs_l2_norm;
+
+// MUL_MAT x N mat-vecs (n = 1) that share one f32 src1, one dispatch (kernel_mul_mv_multi_t_t_4)
+#define GGML_METAL_MUL_MV_MULTI_MAX 6
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  n_out;
+    int32_t  ne01[GGML_METAL_MUL_MV_MULTI_MAX];
+    int32_t  tile_end[GGML_METAL_MUL_MV_MULTI_MAX];
+    uint64_t nb01[GGML_METAL_MUL_MV_MULTI_MAX];
+} ggml_metal_kargs_mul_mv_multi;
 
 typedef struct {
     int64_t  ne00;
@@ -1350,6 +1408,7 @@ typedef struct {
     uint64_t nbw3;
     uint64_t nbm1;
     uint64_t nbm3;
+    int32_t  nkptg; // decode kernel: keys per threadgroup (multiple of OP_LIGHTNING_INDEXER_NKC)
 } ggml_metal_kargs_lightning_indexer;
 
 typedef struct {
@@ -1383,6 +1442,16 @@ typedef struct {
     uint64_t nbe2;
     uint64_t nbe3;
 } ggml_metal_kargs_top_k_mask;
+
+typedef struct {
+    int32_t  ncols;  // scores per row
+    int32_t  top_k;
+    int32_t  n_kv;   // mask / dst columns
+    int32_t  m1;     // mask rows (broadcast over dst rows)
+    uint64_t nbs1;   // score row stride
+    uint64_t nbm1;   // mask row stride
+    uint64_t nb1;    // dst row stride
+} ggml_metal_kargs_top_k_mask_select;
 
 typedef struct {
     int32_t  n_tokens;

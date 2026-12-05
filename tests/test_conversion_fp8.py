@@ -412,6 +412,77 @@ class TestFP8Conversion(unittest.TestCase):
                 self.assertEqual(dtype, gguf.GGMLQuantizationType.F16)
                 np.testing.assert_array_equal(data, np.full((4, 4), 0.25))
 
+    @staticmethod
+    def mxfp8_source(shape, seed=0):
+        """Random MXFP8 weights: E4M3 codes without NaN and one E8M0 scale per 32 weights. Returns (weight, scale, decoded)."""
+        g = torch.Generator().manual_seed(seed)
+        codes = torch.randint(0, 256, shape, generator=g, dtype=torch.uint8)
+        codes[(codes & 0x7F) == 0x7F] = 0x7E
+        # make the first block of every row use the full E4M3 range, so its bits must survive unchanged
+        codes[..., 0] = 0x7E
+        scale = torch.randint(118, 132, (*shape[:-1], shape[-1] // 32), generator=g, dtype=torch.uint8)
+        weight = codes.view(torch.float8_e4m3fn)
+        decoded = weight.float() * torch.exp2(scale.float() - 127).repeat_interleave(32, -1)
+        return weight, scale, decoded.numpy()
+
+    def test_mxfp8_export(self):
+        name = "model.layers.0.self_attn.q_proj.weight"
+        weight, scale, decoded = self.mxfp8_source((4, 512))
+        for suffix, config in (
+            ("_scale_inv", {"quant_method": "mxfp8", "weight_block_size": [1, 32]}),
+            ("_scale", {"quant_method": "modelopt"}),
+        ):
+            for ftype in (gguf.LlamaFileType.GUESSED, gguf.LlamaFileType.MOSTLY_F16):
+                with self.subTest(suffix=suffix, ftype=ftype):
+                    result = self.convert(Qwen2MoeModel, {name: weight, name + suffix: scale}, ftype=ftype, hparams_override={"quantization_config": config}, check_lazy=True)
+                    dtype, data = result["blk.0.attn_q.weight"]
+                    self.assertNotIn("blk.0.attn_q.scale", result)
+                    if ftype == gguf.LlamaFileType.GUESSED:
+                        self.assertEqual(dtype, gguf.GGMLQuantizationType.MXFP8)
+                        np.testing.assert_array_equal(gguf.dequantize(data, dtype), decoded)
+                        # block 0 of each row: 128 codes then 4 scales
+                        blocks = data.reshape(4, 4, 132)
+                        np.testing.assert_array_equal(blocks[:, 0, :128], weight.view(torch.uint8).numpy()[:, :128])
+                        np.testing.assert_array_equal(blocks[:, 0, 128:], scale.numpy()[:, :4])
+                    else:
+                        self.assertEqual(dtype, gguf.GGMLQuantizationType.F16)
+                        np.testing.assert_array_equal(data, decoded.astype(np.float16))
+
+    def test_mxfp8_e8m0_dtype(self):
+        if not hasattr(torch, "float8_e8m0fnu"):
+            self.skipTest("torch has no float8_e8m0fnu")
+        name = "model.layers.0.self_attn.q_proj.weight"
+        weight, scale, decoded = self.mxfp8_source((4, 256), seed=1)
+        config = {"quant_method": "mxfp8", "weight_block_size": [1, 32]}
+        result = self.convert(Qwen2MoeModel, {name: weight, name + "_scale_inv": scale.view(torch.float8_e8m0fnu)}, hparams_override={"quantization_config": config})
+        dtype, data = result["blk.0.attn_q.weight"]
+        self.assertEqual(dtype, gguf.GGMLQuantizationType.MXFP8)
+        np.testing.assert_array_equal(gguf.dequantize(data, dtype), decoded)
+
+    def test_mxfp8_experts_and_transforms(self):
+        # merged experts, and the Llama Q/K RoPE permutation applied to the dequantized rows
+        config = {"quant_method": "mxfp8", "weight_block_size": [1, 32]}
+        tensors, decoded = {}, {}
+        for expert in range(2):
+            for proj in ("gate", "up", "down"):
+                name = f"model.layers.0.mlp.experts.{expert}.{proj}_proj.weight"
+                weight, scale, decoded[name] = self.mxfp8_source((4, 256), seed=10 * expert + len(proj))
+                tensors[name], tensors[name + "_scale_inv"] = weight, scale
+        result = self.convert(Qwen2MoeModel, tensors, hparams_override={"quantization_config": config})
+        for proj in ("gate", "up", "down"):
+            dtype, data = result[f"blk.0.ffn_{proj}_exps.weight"]
+            self.assertEqual(dtype, gguf.GGMLQuantizationType.MXFP8)
+            expected = np.stack([decoded[f"model.layers.0.mlp.experts.{e}.{proj}_proj.weight"] for e in range(2)])
+            np.testing.assert_array_equal(gguf.dequantize(data, dtype).reshape(expected.shape), expected)
+
+        name = "model.layers.0.self_attn.q_proj.weight"
+        weight, scale, q_decoded = self.mxfp8_source((4, 256), seed=7)
+        result = self.convert(LlamaModel, {name: weight, name + "_scale_inv": scale}, hparams_override={"quantization_config": config, "model_type": "llama", "architectures": ["LlamaForCausalLM"]})
+        dtype, data = result["blk.0.attn_q.weight"]
+        self.assertEqual(dtype, gguf.GGMLQuantizationType.MXFP8)
+        expected = LlamaModel.permute(torch.from_numpy(q_decoded), 1, 1).numpy()
+        np.testing.assert_array_equal(gguf.dequantize(data, dtype), expected)
+
     def test_fp8_scale_formats(self):
         name = "model.layers.0.self_attn.q_proj.weight"
         weight = torch.ones((4, 4), dtype=torch.float32).to(torch.float8_e4m3fn)
