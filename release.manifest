@@ -15,9 +15,11 @@ pin pin/2026-12-04
 merge feat/metal-opt
 merge feat/dsv4-metal
 merge feat/inkling2
+merge feat/qwen-metal
 merge feat/disk-kv-cache
 merge feat/backend-async-events
 merge feat/dsv4-chat-template
+merge feat/force-exit
 
 ext
 
