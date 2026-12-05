@@ -1082,6 +1082,8 @@ test_group test_op_group(ggml_op op) {
         case GGML_OP_ROPE_BACK:
         case GGML_OP_TOP_K_MASK:
         case GGML_OP_LIGHTNING_INDEXER:
+        case GGML_OP_REL_POS_MASK:
+        case GGML_OP_DEPTH_ATTN:
             return TEST_GROUP_ATTENTION;
         case GGML_OP_SSM_CONV:
         case GGML_OP_SSM_SCAN:
@@ -1089,6 +1091,8 @@ test_group test_op_group(ggml_op op) {
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_RWKV_WKV7:
         case GGML_OP_GATED_LINEAR_ATTN:
+        case GGML_OP_SHORT_CONV:
+        case GGML_OP_CONV_STATE_STORE:
             return TEST_GROUP_RECURRENT;
         default:
             return TEST_GROUP_OTHER;
