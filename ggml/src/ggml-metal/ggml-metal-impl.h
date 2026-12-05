@@ -179,6 +179,7 @@
 #define OP_LIGHTNING_INDEXER_NKPSG   8
 #define OP_LIGHTNING_INDEXER_NSG     8
 #define OP_LIGHTNING_INDEXER_NBPTG   8
+#define OP_LIGHTNING_INDEXER_NKC    32
 
 #define OP_UNARY_NUM_SCALE      10
 #define OP_UNARY_NUM_FILL       11
@@ -1458,6 +1459,7 @@ typedef struct {
     uint64_t nbw3;
     uint64_t nbm1;
     uint64_t nbm3;
+    int32_t  nkptg; // decode kernel: keys per threadgroup (multiple of OP_LIGHTNING_INDEXER_NKC)
 } ggml_metal_kargs_lightning_indexer;
 
 typedef struct {
