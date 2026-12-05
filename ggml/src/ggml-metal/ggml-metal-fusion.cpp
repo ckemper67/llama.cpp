@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
@@ -346,6 +347,46 @@ static bool ggml_metal_fusion_check_snake(
         ggml_is_contiguous(a) && ggml_is_contiguous(inv_b);
 
     return types_ok && shape_ok && dim_ok && contig_ok && x_in_add == x;
+}
+
+
+// MUL(scalar) + ADD(row vector) + SIGMOID + SCALE(+bias): the DeepSeek-V4 hyper-connection gate
+// y = s*sigmoid(x*a + b) + c on the [hc, n_tokens] slices of the mixes; x rows may be strided
+static bool ggml_metal_fusion_check_hc_gate(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(mode);
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+
+    // GGML_METAL_FUSION_HC_GATE=0 disables (A/B)
+    static const bool enabled = !(getenv("GGML_METAL_FUSION_HC_GATE") && atoi(getenv("GGML_METAL_FUSION_HC_GATE")) == 0);
+    if (!enabled) {
+        return false;
+    }
+
+    const ggml_tensor * mul = nodes[0];
+    const ggml_tensor * add = nodes[1];
+    const ggml_tensor * sig = nodes[2];
+    const ggml_tensor * scl = nodes[3];
+
+    const ggml_tensor * x = mul->src[0];
+    const ggml_tensor * a = mul->src[1];
+    const ggml_tensor * b = add->src[0] == mul ? add->src[1] : add->src[0];
+
+    return ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID &&
+        x->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+        mul->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 && sig->type == GGML_TYPE_F32 && scl->type == GGML_TYPE_F32 &&
+        ggml_nelements(a) == 1 && b->ne[0] == x->ne[0] && ggml_nrows(b) == 1 && ggml_is_contiguous(b) &&
+        x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
+        ggml_are_same_shape(mul, x) && ggml_are_same_shape(add, x) && ggml_are_same_shape(sig, x) && ggml_are_same_shape(scl, x) &&
+        ggml_is_contiguous(scl);
 }
 
 // TOP_K + CONT + TOP_K_MASK without score, blocks or extra: only the set of picks reaches the mask, so
@@ -1082,6 +1123,7 @@ static const std::vector<ggml_op> ops_add_5 = { GGML_OP_ADD, GGML_OP_ADD, GGML_O
 static const std::vector<ggml_op> ops_add_6 = { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_add_7 = { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_OP_SQR, GGML_OP_MUL, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_hc_gate = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
 static const std::vector<ggml_op> ops_top_k_mask_select = { GGML_OP_TOP_K, GGML_OP_CONT, GGML_OP_TOP_K_MASK };
 
 static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
@@ -1142,6 +1184,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_SNAKE, ops_snake, {}, false, ggml_metal_fusion_check_snake },
 
+    { GGML_METAL_FUSION_HC_GATE, ops_hc_gate, {}, false, ggml_metal_fusion_check_hc_gate },
     { GGML_METAL_FUSION_TOP_K_MASK_SELECT, ops_top_k_mask_select, {}, true, ggml_metal_fusion_check_top_k_mask_select },
 
     { GGML_METAL_FUSION_GDN_CACHE, ops_gdn_cache, {}, true, ggml_metal_fusion_check_gdn_cache },

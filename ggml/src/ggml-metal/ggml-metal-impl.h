@@ -587,6 +587,27 @@ typedef struct {
 } ggml_metal_kargs_flash_attn_ext_mqa;
 
 typedef struct {
+    int32_t  ne0;
+    int32_t  ne1;
+    uint64_t nb01; // x row stride (bytes)
+    float    s;
+    float    c;
+} ggml_metal_kargs_hc_gate;
+
+typedef struct {
+    int32_t  d;
+    int32_t  n_blocks;
+    int32_t  n_state;
+    int32_t  n_cur;
+    int32_t  ratio;
+    int32_t  overlap;
+    uint64_t nb_ks;
+    uint64_t nb_kc;
+    uint64_t nb_ss;
+    uint64_t nb_sc;
+} ggml_metal_kargs_dsv4_comp_pool;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne02;
     uint64_t nb01;
