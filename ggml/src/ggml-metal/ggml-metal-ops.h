@@ -25,6 +25,10 @@ void ggml_metal_op_free(ggml_metal_op_t ctx);
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
 
+// op groups encoded so far that reached a kernel (fused nodes count once; no-op views and nodes without the
+// compute flag are not counted)
+int ggml_metal_op_n_groups(ggml_metal_op_t ctx);
+
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 
 //
