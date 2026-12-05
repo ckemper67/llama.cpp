@@ -784,6 +784,68 @@ kernel void kernel_dsv4_hc_pre_f32(
     *(device float *) (dst + i0*args.nb_d0 + it*args.nb_d1) = args.scale*result;
 }
 
+// DSV4_HC_PRE + RMS_NORM + MUL for the 4 hyper-connection streams: y = scale*sum_ih x[:, ih]*w[ih], then
+// rms_norm(y)*norm_w, one threadgroup per token, one float4 of y per thread kept in registers. The sum, the
+// reduction and the output follow kernel_dsv4_hc_pre_f32 and kernel_rms_norm_fuse_impl<float4, 2> step for
+// step (same thread count), so the result is bit-identical to the three separate kernels
+kernel void kernel_dsv4_hc_pre_rms_norm_mul_f32(
+        constant ggml_metal_kargs_dsv4_hc_pre_norm & args,
+        device const char   * x,
+        device const char   * weights,
+        device const float4 * norm_w,
+        device       char   * dst,
+        threadgroup float   * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const int it = tgpig.x;
+    const int i4 = tpitg.x;
+
+    float4 y = 0.0f;
+    float sumf = 0.0f;
+
+    if (i4 < args.ne00_t) {
+        // x rows are contiguous (checked on the host): one float4 per stream, same fma order per element
+        device const char * xb = x + it*args.nb_x2 + 16*i4;
+        float4 result = 0.0f;
+        FOR_UNROLL (short ih = 0; ih < 4; ++ih) {
+            const float4 xv = *(device const float4 *) (xb + ih*args.nb_x1);
+            const float  wv = *(device const float  *) (weights + ih*args.nb_w0 + it*args.nb_w1);
+            result = fma(xv, wv, result);
+        }
+        y = args.scale*result;
+        sumf += dot(y, y);
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float mean  = sumf/args.n_embd;
+    const float scale = 1.0f/sqrt(mean + args.eps);
+
+    if (i4 < args.ne00_t) {
+        // fast math would compute (y*norm_w)*scale here, starting before the reduction; keep the rounding of
+        // the separate rms_norm + mul
+#pragma clang fp reassociate(off)
+        device float4 * d = (device float4 *) (dst + it*args.nb_d1);
+        d[i4] = (y*scale)*norm_w[i4];
+    }
+}
+
 kernel void kernel_dsv4_hc_pre_gated_f32(
         constant ggml_metal_kargs_dsv4_hc_pre & args,
         device const char * x,
