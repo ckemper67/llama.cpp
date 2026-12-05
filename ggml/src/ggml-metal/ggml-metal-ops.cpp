@@ -87,6 +87,12 @@ struct ggml_metal_op {
         return idxs[i];
     }
 
+    // index of node(i) in the graph
+    int graph_idx(int i) const {
+        assert(i >= 0 && i < (int) idxs.size());
+        return idxs[i];
+    }
+
     // set while a fused MUL_MAT + CONT is encoded: the mat-vec writes this tensor instead of its own dst
     const ggml_tensor * dst_alias = nullptr;
 
@@ -122,6 +128,13 @@ struct ggml_metal_op {
     bool use_capture;
 
     int debug_graph;
+
+    // GGML_METAL_OP_PROFILE, set by ggml_metal_op_set_prof (unused when profiling is off)
+    ggml_metal_prof *    prof         = nullptr;
+    ggml_metal_cmd_buf_t prof_cmd_buf = nullptr;
+    int                  prof_open    = -1;    // pair of the open sampled encoder, -1 if none
+    bool                 prof_seg     = false; // seg: a segment has been started in this context
+    bool                 prof_untimed = false; // the open encoder is fenced but takes no samples (no free pair)
 
 private:
     ggml_cgraph * gf;
@@ -193,6 +206,30 @@ static bool ggml_metal_op_concurrency_add(ggml_metal_op_t ctx, const ggml_tensor
     return ggml_mem_ranges_add(ctx->mem_ranges, node);
 }
 
+// whether the op group starting at node idx can run concurrently with the ops encoded since the last barrier
+// (false: encoding it puts a barrier first)
+static bool ggml_metal_op_is_concurrent(ggml_metal_op_t ctx, int idx) {
+    const ggml_tensor * node = ctx->node(idx);
+
+    bool is_concurrent = ggml_metal_op_concurrency_check(ctx, node);
+
+    if (is_concurrent && ctx->use_fusion()) {
+        int n_fuse = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
+        if (fusion) {
+            // every node of the group contributes sources and destinations, check all of them
+            for (int j = 0; j < n_fuse; ++j) {
+                if (!ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + j))) {
+                    is_concurrent = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    return is_concurrent;
+}
+
 static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     struct ggml_tensor * node = ctx->node(idx);
 
@@ -239,21 +276,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     // otherwise, we add the new ranges to the encoding context and process the node concurrently
     //
     {
-        bool is_concurrent = ggml_metal_op_concurrency_check(ctx, node);
-
-        if (is_concurrent && ctx->use_fusion()) {
-            int n_fuse = 1;
-            const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
-            if (fusion) {
-                // every node of the group contributes sources and destinations, check all of them
-                for (int j = 0; j < n_fuse; ++j) {
-                    if (!ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + j))) {
-                        is_concurrent = false;
-                        break;
-                    }
-                }
-            }
-        }
+        const bool is_concurrent = ggml_metal_op_is_concurrent(ctx, idx);
 
         if (!is_concurrent) {
             ggml_metal_op_concurrency_reset(ctx);
@@ -557,7 +580,137 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     return n_fuse;
 }
 
+//
+// GGML_METAL_OP_PROFILE
+//
+
+void ggml_metal_op_set_prof(ggml_metal_op_t ctx, ggml_metal_prof * prof, ggml_metal_cmd_buf_t cmd_buf) {
+    ctx->prof         = prof;
+    ctx->prof_cmd_buf = cmd_buf;
+}
+
+// end the current encoder and continue in a fenced one that samples pair `slot` (no samples when slot < 0).
+// the fence orders the encoders, so the concurrency ranges of the old encoder no longer matter
+static void ggml_metal_op_prof_swap_encoder(ggml_metal_op_t ctx, int slot) {
+    ggml_metal_prof * prof = ctx->prof;
+
+    ggml_metal_encoder_end_encoding(ctx->enc);
+    ggml_metal_encoder_free(ctx->enc);
+
+    ggml_metal_counter_buf_t buf = slot >= 0 ? prof->bufs[slot / prof->per_buf] : nullptr;
+
+    ctx->enc = ggml_metal_encoder_init_sampled(ctx->prof_cmd_buf, ctx->use_concurrency, prof->fence, buf,
+            slot >= 0 ? slot % prof->per_buf : 0);
+
+    if (ctx->mem_ranges) {
+        ggml_mem_ranges_reset(ctx->mem_ranges);
+    }
+}
+
+// before node idx is encoded: open a new timed encoder if a new unit starts here. returns the pair the op group
+// is timed in, or -1 if it is not timed
+static int ggml_metal_op_prof_begin(ggml_metal_op_t ctx, int idx) {
+    ggml_metal_prof * prof = ctx->prof;
+
+    const ggml_tensor * node = ctx->node(idx);
+
+    // only op groups that dispatch GPU work (the encoding context has already dropped the empty nodes)
+    if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return -1;
+    }
+
+    if (prof->mode == GGML_METAL_PROF_SEG) {
+        // a segment ends where the concurrent encoding would put a barrier
+        if (ctx->prof_seg && ggml_metal_op_is_concurrent(ctx, idx)) {
+            return ctx->prof_open;
+        }
+        ctx->prof_seg = true;
+    }
+
+    const int slot = __atomic_fetch_add(&prof->next, 1, __ATOMIC_RELAXED);
+    if (slot >= prof->cap) {
+        // no free pair until the next synchronize: encode untimed, in a fenced encoder without samples
+        if (!ctx->prof_untimed) {
+            ggml_metal_op_prof_swap_encoder(ctx, -1);
+            ctx->prof_untimed = true;
+        }
+        ctx->prof_open = -1;
+        return -1;
+    }
+
+    const ggml_tensor * src0 = node->src[0];
+
+    ggml_metal_prof_sample & s = prof->samples[slot];
+    s.op       = node->op;
+    s.type     = src0 ? src0->type : node->type;
+    s.bytes    = src0 ? ggml_nbytes(src0) : 0;
+    s.node_idx = ctx->graph_idx(idx);
+    s.n_nodes  = prof->cur_n_nodes;
+    s.n_tokens = prof->cur_n_tokens;
+    s.graph_id = prof->cur_graph_id;
+
+    prof->labels[(size_t) slot*prof->label_size] = 0;
+
+    ggml_metal_op_prof_swap_encoder(ctx, slot);
+
+    ctx->prof_open    = slot;
+    ctx->prof_untimed = false;
+
+    return slot;
+}
+
+// after the op group [idx, idx + n_fused) was encoded in pair slot: label it. the label is the op of the last
+// node (and the number of nodes fused into it), its name without the layer suffix and its shape; a segment lists
+// the labels of its op groups
+static void ggml_metal_op_prof_end(ggml_metal_op_t ctx, int slot, int idx, int n_fused) {
+    if (slot < 0) {
+        return;
+    }
+
+    ggml_metal_prof * prof = ctx->prof;
+
+    const ggml_tensor * t = ctx->node(idx + n_fused - 1);
+
+    char name[GGML_MAX_NAME];
+    snprintf(name, sizeof(name), "%s", t->name);
+    // drop the layer suffix ("attn_norm-12" -> "attn_norm")
+    char * dash = strrchr(name, '-');
+    if (dash && dash[1] >= '0' && dash[1] <= '9') {
+        *dash = 0;
+    }
+
+    char shape[64];
+    snprintf(shape, sizeof(shape), "[%lld,%lld,%lld]", (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2]);
+    if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+        // attention: label by the K rows and the sparse hint (op param 4), so that the layer types separate
+        int32_t n_kv_max = 0;
+        memcpy(&n_kv_max, (const int32_t *) t->op_params + 4, sizeof(n_kv_max));
+        snprintf(shape, sizeof(shape), "kv=%lld n_kv_max=%d", (long long) t->src[1]->ne[1], n_kv_max);
+        snprintf(name, sizeof(name), "attn");
+    }
+
+    char lab[256];
+    if (n_fused > 1) {
+        snprintf(lab, sizeof(lab), "%s+%d %s %s", ggml_op_desc(t), n_fused - 1, name, shape);
+    } else {
+        snprintf(lab, sizeof(lab), "%s %s %s", ggml_op_desc(t), name, shape);
+    }
+
+    char * dst = prof->labels + (size_t) slot*prof->label_size;
+    const size_t n = strlen(dst);
+    if (n == 0) {
+        snprintf(dst, prof->label_size, "%s", lab);
+    } else if (n + 4 < (size_t) prof->label_size) {
+        snprintf(dst + n, prof->label_size - n, " | %s", lab);
+    }
+}
+
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
+    int prof_slot = -1;
+    if (ctx->prof) {
+        prof_slot = ggml_metal_op_prof_begin(ctx, idx);
+    }
+
     if (ctx->use_capture) {
         ggml_metal_encoder_debug_group_push(ctx->enc, ggml_op_desc(ctx->node(idx)));
     }
@@ -570,6 +723,10 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
 
     if (ctx->use_capture) {
         ggml_metal_encoder_debug_group_pop(ctx->enc);
+    }
+
+    if (ctx->prof) {
+        ggml_metal_op_prof_end(ctx, prof_slot, idx, res);
     }
 
     return res;
