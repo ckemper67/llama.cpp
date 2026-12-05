@@ -14112,6 +14112,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP8, GGML_TYPE_F32, 8, 2, false, 64, 32, 1152));
 
+    // MXFP8 and F8_E4M3 mat-vec with a row count that is not a multiple of the rows per simdgroup (partial row group)
+    for (ggml_type type : {GGML_TYPE_MXFP8, GGML_TYPE_F8_E4M3}) {
+        for (int64_t m : {1, 3, 17, 33, 50}) {
+            for (int64_t k : {256, 1152}) {
+                for (int64_t n : {1, 4, 8}) {
+                    // a mat-vec with one to three outputs: the error is relative to one to three random values, which
+                    // can be near zero (the MXFP8 CPU reference rounds src1 to Q8_0), so the test would fail by chance.
+                    // 16 batches through the same kernel and the same partial row group average that noise out
+                    const std::array<int64_t, 2> bs = (m < 4 && n == 1) ? std::array<int64_t, 2>{16, 1} : std::array<int64_t, 2>{1, 1};
+                    test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, k, bs, {1, 1}));
+                }
+                for (int64_t n : {1, 8}) {
+                    // same noise problem as above: m x n_used x n = 2 outputs for m = 1, n = 1. Use all 8 experts there
+                    const int64_t n_used = (m < 4 && n == 1) ? 8 : 2;
+                    test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 8, n_used, false, m, n, k));
+                }
+            }
+        }
+    }
+
     // MUL_MAT + CONT of a same-layout view: n = 1 is a mat-vec (fusable), n = 4 / 64 are not
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
         for (int64_t n : {1, 4, 64}) {
