@@ -76,6 +76,17 @@ struct ggml_metal {
     // GGML_METAL_OP_PROFILE, NULL when off
     struct ggml_metal_prof_ctx * prof;
 
+    // diagnostics, read once at init (all off by default)
+    int  n_cb_override;  // GGML_METAL_N_CB, -1 if unset
+    bool dispatch_count; // GGML_METAL_DISPATCH_COUNT
+    bool gpu_time;       // GGML_METAL_GPU_TIME
+
+    // GGML_METAL_GPU_TIME: the graph command buffers since the last report (nil when off)
+    NSMutableArray * gt_cbs;
+    int     gt_n_graphs;
+    int     gt_n_nodes;
+    int64_t gt_t_prev_us; // host time of the previous report
+
     // capture state
     int capture_compute;
     bool capture_started;
@@ -487,6 +498,19 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->prof = ggml_metal_prof_init(dev);
 
+        {
+            const char * val = getenv("GGML_METAL_N_CB");
+            res->n_cb_override = val ? atoi(val) : -1;
+        }
+
+        res->dispatch_count = getenv("GGML_METAL_DISPATCH_COUNT") != NULL;
+        res->gpu_time       = getenv("GGML_METAL_GPU_TIME")       != NULL;
+
+        res->gt_cbs       = res->gpu_time ? [[NSMutableArray alloc] init] : nil;
+        res->gt_n_graphs  = 0;
+        res->gt_n_nodes   = 0;
+        res->gt_t_prev_us = 0;
+
         GGML_LOG_INFO("%s: use fusion         = %s\n", __func__, ggml_metal_fusion_info_enabled(res->finfo) ? "true" : "false");
         GGML_LOG_INFO("%s: use concurrency    = %s\n", __func__, res->use_concurrency    ? "true" : "false");
         GGML_LOG_INFO("%s: use graph optimize = %s\n", __func__, res->use_graph_optimize ? "true" : "false");
@@ -570,6 +594,12 @@ void ggml_metal_free(ggml_metal_t ctx) {
         ctx->prof = NULL;
     }
 
+    if (ctx->gt_cbs) {
+        [ctx->gt_cbs removeAllObjects];
+        [ctx->gt_cbs release];
+        ctx->gt_cbs = nil;
+    }
+
     Block_release(ctx->encode_async);
 
     //[ctx->queue release]; // [TAG_QUEUE_PER_BACKEND]
@@ -650,6 +680,31 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
     // all command buffers have completed (checked above), so every pair in use holds its timestamps
     if (ctx->prof) {
         ggml_metal_prof_resolve(ctx->prof);
+    }
+
+    // GGML_METAL_GPU_TIME: GPU span (first GPU start to last GPU end) and busy sum of the graph command buffers
+    // since the last report, against the host time since the last report. the command buffers have completed
+    if (ctx->gt_cbs && ctx->gt_cbs.count > 0) {
+        double t0 = 1e30, t1 = 0.0, busy = 0.0;
+        for (id<MTLCommandBuffer> cb in ctx->gt_cbs) {
+            if (cb.GPUEndTime > 0.0) {
+                t0 = MIN(t0, cb.GPUStartTime);
+                t1 = MAX(t1, cb.GPUEndTime);
+                busy += cb.GPUEndTime - cb.GPUStartTime;
+            }
+        }
+
+        const int64_t t_us = ggml_time_us();
+        if (t1 > 0.0) {
+            GGML_LOG_INFO("%s: %d graph(s), %d nodes: gpu span %.3f ms, cb busy sum %.3f ms, host interval %.3f ms\n",
+                    __func__, ctx->gt_n_graphs, ctx->gt_n_nodes, (t1 - t0)*1e3, busy*1e3,
+                    ctx->gt_t_prev_us > 0 ? (t_us - ctx->gt_t_prev_us)*1e-3 : 0.0);
+        }
+        ctx->gt_t_prev_us = t_us;
+
+        [ctx->gt_cbs removeAllObjects];
+        ctx->gt_n_graphs = 0;
+        ctx->gt_n_nodes  = 0;
     }
 }
 
@@ -844,6 +899,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             ggml_metal_prof_graph_begin(ctx->prof, gf);
         }
 
+        if (ctx->gt_cbs) {
+            ctx->gt_n_graphs += 1;
+            ctx->gt_n_nodes  += gf->n_nodes;
+        }
+
         // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
         // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
         // into and the encoders fuse the same nodes as with a single command buffer
@@ -925,6 +985,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 [cmd_buf retain];
                 [cmd_buf enqueue];
 
+                if (ctx->gt_cbs) {
+                    [ctx->gt_cbs addObject:cmd_buf];
+                }
+
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
                         ctx->use_concurrency, false, ctx->debug_graph);
                 if (ctx->prof) {
@@ -938,6 +1002,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                     }
 
                     idx += res - 1;
+                }
+
+                if (ctx->dispatch_count) {
+                    const int n_groups = ggml_metal_op_n_groups(ctx_op);
+                    GGML_LOG_INFO("%s: nodes [%d, %d) -> %d op groups with a kernel, %d graph nodes (x%.2f)\n", __func__,
+                            i0, i1, n_groups, i1 - i0, (double) (i1 - i0)/(double) MAX(n_groups, 1));
                 }
 
                 ggml_metal_op_free(ctx_op);
@@ -966,6 +1036,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             }
             ctx->cmd_bufs[n_cb].obj = cmd_buf;
 
+            if (ctx->gt_cbs) {
+                [ctx->gt_cbs addObject:cmd_buf];
+            }
+
             [cmd_buf enqueue];
 
             ctx->encode_async(n_cb);
@@ -984,6 +1058,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 [ctx->cmd_bufs[cb_idx].obj release];
             }
             ctx->cmd_bufs[cb_idx].obj = cmd_buf;
+
+            if (ctx->gt_cbs) {
+                [ctx->gt_cbs addObject:cmd_buf];
+            }
 
             // always enqueue the first two command buffers
             // enqueue all of the command buffers if we don't need to abort
@@ -1120,6 +1198,11 @@ ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx) {
 }
 
 void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
+    // GGML_METAL_N_CB: override the number of encoder threads (diagnostic)
+    if (ctx->n_cb_override >= 0) {
+        n_cb = ctx->n_cb_override;
+    }
+
     // when fusion stats are collected the graph must be encoded by a single thread so the
     // counters are race-free; override whatever the caller requested
     if (ggml_metal_fusion_info_stats(ctx->finfo)) {
@@ -1173,6 +1256,12 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             }
 
             idx += res - 1;
+        }
+
+        if (ctx->dispatch_count) {
+            const int n_groups = ggml_metal_op_n_groups(ctx_op);
+            GGML_LOG_INFO("%s: command buffer %d, nodes [%d, %d) -> %d op groups with a kernel, %d graph nodes (x%.2f)\n", __func__,
+                    cb_idx, idx_start, idx_end, n_groups, idx_end - idx_start, (double) (idx_end - idx_start)/(double) MAX(n_groups, 1));
         }
 
         ggml_metal_op_free(ctx_op);

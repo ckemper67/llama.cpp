@@ -14,6 +14,10 @@
 #include <algorithm>
 #include <limits>
 #include <cmath>
+#include <cstdlib>
+#include <mutex>
+#include <set>
+#include <string>
 
 // threadgroups needed to fill the GPU
 // TODO: dedup
@@ -80,6 +84,9 @@ struct ggml_metal_op {
         assert(i >= 0 && i < (int) idxs.size());
         return ggml_graph_node(gf, idxs[i]);
     }
+
+    // op groups that reached a kernel (GGML_METAL_DISPATCH_COUNT)
+    int n_groups = 0;
 
     // index of node(i) in the graph
     int graph_idx(int i) const {
@@ -172,6 +179,10 @@ int ggml_metal_op_n_nodes(ggml_metal_op_t ctx) {
     return ctx->n_nodes();
 }
 
+int ggml_metal_op_n_groups(ggml_metal_op_t ctx) {
+    return ctx->n_groups;
+}
+
 static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
     if (!ctx->mem_ranges) {
         return true;
@@ -258,6 +269,8 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return 1;
     }
+
+    ctx->n_groups++;
 
     int n_fuse = 1;
 
@@ -4233,6 +4246,27 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     const int n_kv_max_padded = use_sparse ? GGML_PAD(n_kv_max_sparse, OP_FLASH_ATTN_EXT_VEC_NCPSG) : 0;
 
     const bool use_vec = ggml_metal_op_flash_attn_ext_use_vec(op);
+
+    // GGML_METAL_FA_DEBUG=1: print each distinct FLASH_ATTN_EXT configuration once (diagnostic)
+    static const bool fa_debug = getenv("GGML_METAL_FA_DEBUG") != nullptr;
+    if (fa_debug) {
+        static std::mutex            mtx;
+        static std::set<std::string> seen;
+
+        char buf[512];
+        snprintf(buf, sizeof(buf), "q[%lld,%lld,%lld,%lld] k[%lld,%lld,%lld,%lld] %s v %s same=%d mask[%lld,%lld,%lld,%lld] sinks=%d rows=%d n_kv_max=%d sparse=%d vec=%d",
+            (long long) op->src[0]->ne[0], (long long) op->src[0]->ne[1], (long long) op->src[0]->ne[2], (long long) op->src[0]->ne[3],
+            (long long) op->src[1]->ne[0], (long long) op->src[1]->ne[1], (long long) op->src[1]->ne[2], (long long) op->src[1]->ne[3],
+            ggml_type_name(op->src[1]->type), ggml_type_name(op->src[2]->type), op->src[1]->data == op->src[2]->data,
+            op->src[3] ? (long long) op->src[3]->ne[0] : 0LL, op->src[3] ? (long long) op->src[3]->ne[1] : 0LL,
+            op->src[3] ? (long long) op->src[3]->ne[2] : 0LL, op->src[3] ? (long long) op->src[3]->ne[3] : 0LL,
+            op->src[4] != nullptr, has_rows, n_kv_max_sparse, use_sparse, use_vec);
+
+        std::lock_guard<std::mutex> lock(mtx);
+        if (seen.insert(buf).second) {
+            GGML_LOG_INFO("FA %s: %s\n", op->name, buf);
+        }
+    }
 
     // with kv_rows, the non-vec path gathers the referenced rows into a contiguous buffer of the
     // attention type - quantized KV is first dequantized with the F16 pass
