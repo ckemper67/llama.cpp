@@ -1208,6 +1208,108 @@ void kernel_mul_mv_t_t_4_disp(
     };
 }
 
+template<typename T0>
+kernel void kernel_mul_mv_multi_t_t_4(
+        constant ggml_metal_kargs_mul_mv_multi & args,
+        device const char * src1,
+        device const char * w0,
+        device const char * w1,
+        device const char * w2,
+        device const char * w3,
+        device const char * w4,
+        device const char * w5,
+        device       char * dst0,
+        device       char * dst1,
+        device       char * dst2,
+        device       char * dst3,
+        device       char * dst4,
+        device       char * dst5,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    using T04 = typename value_type_4<T0>::type;
+
+    const short NSG = FC_mul_mv_nsg;
+
+    constexpr short NR0 = 2;
+    constexpr short NW  = N_SIMDWIDTH;
+    constexpr short NB  = 32;
+    constexpr short NF  = 8;
+    constexpr short NF4 = NF/4;
+
+    const int tile = tgpig.x;
+    int m = 0;
+    while (m + 1 < args.n_out && tile >= args.tile_end[m]) {
+        m++;
+    }
+
+    const int tile0     = m > 0 ? args.tile_end[m - 1] : 0;
+    const int r0        = (tile - tile0)*NR0;
+    const int ne01      = args.ne01[m];
+    const uint64_t nb01 = args.nb01[m];
+    const int nb        = args.ne00/NB;
+
+    device const char  * src0    = m == 0 ? w0 : m == 1 ? w1 : m == 2 ? w2 : m == 3 ? w3 : m == 4 ? w4 : w5;
+    device       float * dst_f32 = (device float *) (m == 0 ? dst0 : m == 1 ? dst1 : m == 2 ? dst2 : m == 3 ? dst3 : m == 4 ? dst4 : dst5);
+
+    device const float  * y  = (device const float  *) src1;
+    device const float4 * y4 = (device const float4 *) src1;
+
+    device const T0  * ax [NR0];
+    device const T04 * ax4[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const int r = r0 + row < ne01 ? r0 + row : ne01 - 1;
+        const uint64_t offset0 = (uint64_t) r*nb01;
+        ax [row] = (device const T0  *) (src0 + offset0);
+        ax4[row] = (device const T04 *) (src0 + offset0);
+    }
+
+    float sumf[NR0] = { 0.f };
+
+    const short ix = tiisg/(NW/NF);
+    const short il = tiisg%(NW/NF);
+    const int  ib0 = sgitg*(NW/4) + ix;
+
+    float4 yl4[NF4];
+    device const float4 * yb4 = y4 + (ib0*NB + il*NF)/4;
+
+    for (int ib = ib0; ib < nb; ib += NSG*(NW/4)) {
+        FOR_UNROLL (short i = 0; i < NF4; ++i) {
+            yl4[i] = yb4[i];
+        }
+
+        FOR_UNROLL (short row = 0; row < NR0; row++) {
+            device const T04 * xb4 = ax4[row] + (ib*NB + il*NF)/4;
+
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < NF4; ++i) {
+                sumq += dot(float4(xb4[i]), yl4[i]);
+            }
+
+            sumf[row] += sumq;
+        }
+
+        yb4 += NSG*(NW/4)*NB/4;
+    }
+
+    for (int i = nb*NB + sgitg*NW + tiisg; i < args.ne00; i += NW*NSG) {
+        FOR_UNROLL (short row = 0; row < NR0; row++) {
+            sumf[row] += ax[row][i] * y[i];
+        }
+    }
+
+    helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, ne01, tiisg, sgitg, shmem);
+}
+
+typedef decltype(kernel_mul_mv_multi_t_t_4<half>) mul_mv_multi_t_t_4;
+
+template [[host_name("kernel_mul_mv_multi_f32_f32_4")]]  kernel mul_mv_multi_t_t_4 kernel_mul_mv_multi_t_t_4<float>;
+template [[host_name("kernel_mul_mv_multi_f16_f32_4")]]  kernel mul_mv_multi_t_t_4 kernel_mul_mv_multi_t_t_4<half>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_mul_mv_multi_bf16_f32_4")]] kernel mul_mv_multi_t_t_4 kernel_mul_mv_multi_t_t_4<bfloat>;
+#endif
+
 template<typename T0, typename T1>
 kernel void kernel_mul_mv_t_t_4(
         constant ggml_metal_kargs_mul_mv & args,

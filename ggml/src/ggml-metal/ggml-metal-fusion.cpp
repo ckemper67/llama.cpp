@@ -2,6 +2,7 @@
 
 #include "ggml-metal-common.h"
 #include "ggml-metal-device.h"
+#include "ggml-metal-impl.h"
 
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -883,6 +884,116 @@ static bool ggml_metal_fusion_check_mul_mat_cont(
         !ggml_metal_fusion_overlap(cont, mm->src[0]) && !ggml_metal_fusion_overlap(cont, mm->src[1]);
 }
 
+// MUL_MAT x N (N in [2, GGML_METAL_MUL_MV_MULTI_MAX]) consecutive mat-vecs that read the same f32 src1 (e.g. the Q, K, V
+// projections of one token): one dispatch of kernel_mul_mv_multi_t_t_4, which reads src1 row 0 once per threadgroup and
+// writes every output. Only what the kernel handles qualifies:
+//  - src1: F32, contiguous, one row (n = 1) and no batch (ne2 = ne3 = 1); STRUCTURAL mode (graph reorder, allocation
+//    dependencies) accepts any row count so that every batch size gets the same order, FULL mode (encoder) only n = 1
+//  - src0 of every node: the same type, F32, F16 or BF16 (no quantized types), the same ne00 >= 128 with ne00 % 4 == 0,
+//    contiguous 16-byte aligned rows (nb0 = type size, nb1 % 4 elements, view offset % 16), ne2 = ne3 = 1 (no broadcast),
+//    not transposed and not computed by another node of the group
+//  - every node: plain MUL_MAT (no weight scale or other extra sources, no Hadamard hint), F32 contiguous dst
+//  - FULL mode: no output overlaps another output, src1 or a weight
+// OPT-IN: GGML_METAL_MUL_MV_MULTI=1 (read once) turns the fusion on, it is off by default. No gain was measured on
+// Inkling-2 or on a small F16 model, so it is kept for investigation, not run for everyone.
+static bool ggml_metal_fusion_check_mul_mat_multi(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+
+    static const bool enabled = getenv("GGML_METAL_MUL_MV_MULTI") && atoi(getenv("GGML_METAL_MUL_MV_MULTI")) == 1;
+    if (!enabled) {
+        return false;
+    }
+
+    const int n_ops = (int) fusion->ops.size();
+    if (n_ops < 2 || n_ops > GGML_METAL_MUL_MV_MULTI_MAX) {
+        return false;
+    }
+
+    const ggml_tensor * src1 = nodes[0]->src[1];
+    if (!src1 || src1->type != GGML_TYPE_F32 || src1->ne[2] != 1 || src1->ne[3] != 1 || !ggml_is_contiguous(src1)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL && src1->ne[1] != 1) {
+        return false;
+    }
+
+    const ggml_type tsrc0 = nodes[0]->src[0]->type;
+    if (tsrc0 != GGML_TYPE_BF16 && tsrc0 != GGML_TYPE_F16 && tsrc0 != GGML_TYPE_F32) {
+        return false;
+    }
+
+    const int64_t ne00 = nodes[0]->src[0]->ne[0];
+    if (ne00 < 128 || ne00 % 4 != 0 || ne00 > INT32_MAX) {
+        return false;
+    }
+
+    const size_t el_sz = ggml_type_size(tsrc0);
+    for (int j = 0; j < n_ops; ++j) {
+        const ggml_tensor * mm = nodes[j];
+        const ggml_tensor * w  = mm->src[0];
+        if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || mm->src[1] != src1 || w == nullptr) {
+            return false;
+        }
+        for (int s = 2; s < GGML_MAX_SRC; ++s) {
+            if (mm->src[s] != nullptr) {
+                return false;
+            }
+        }
+        if (ggml_get_src_scale(mm, 0) != nullptr || ggml_get_op_params_i32(mm, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+            return false;
+        }
+        if (w->type != tsrc0 || w->ne[0] != ne00 || w->ne[1] <= 0 || w->ne[1] > INT32_MAX || w->ne[2] != 1 || w->ne[3] != 1) {
+            return false;
+        }
+        if (ggml_is_transposed(w) || w->nb[0] != el_sz || w->nb[1] % (4*el_sz) != 0 || (w->view_src && w->view_offs % 16 != 0)) {
+            return false;
+        }
+        for (int k = 0; k < n_ops; ++k) {
+            for (const ggml_tensor * v = w; v; v = v->view_src) {
+                if (v == nodes[k]) {
+                    return false;
+                }
+            }
+        }
+        if (!ggml_is_contiguous(mm) || mm->ne[0] != w->ne[1] || mm->ne[1] != src1->ne[1] || mm->ne[2] != 1 || mm->ne[3] != 1) {
+            return false;
+        }
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (!src1->data) {
+            return false;
+        }
+        for (int a = 0; a < n_ops; ++a) {
+            if (!nodes[a]->data || !nodes[a]->src[0]->data) {
+                return false;
+            }
+        }
+        for (int a = 0; a < n_ops; ++a) {
+            if (ggml_metal_fusion_overlap(nodes[a], src1)) {
+                return false;
+            }
+            for (int b = 0; b < n_ops; ++b) {
+                if ((b > a && ggml_metal_fusion_overlap(nodes[a], nodes[b])) ||
+                    ggml_metal_fusion_overlap(nodes[a], nodes[b]->src[0])) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -935,6 +1046,12 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 static const std::vector<ggml_op> ops_mul_mat_add  = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_mul_mat_cont = { GGML_OP_MUL_MAT, GGML_OP_CONT };
 
+static const std::vector<ggml_op> ops_mul_mat_multi_2 = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+static const std::vector<ggml_op> ops_mul_mat_multi_3 = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+static const std::vector<ggml_op> ops_mul_mat_multi_4 = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+static const std::vector<ggml_op> ops_mul_mat_multi_5 = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+static const std::vector<ggml_op> ops_mul_mat_multi_6 = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
@@ -985,6 +1102,13 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_MUL_MAT_ADD,  ops_mul_mat_add,  {}, false, ggml_metal_fusion_check_mul_mat_add },
     { GGML_METAL_FUSION_MUL_MAT_CONT, ops_mul_mat_cont, {}, true,  ggml_metal_fusion_check_mul_mat_cont },
+
+    // the mat-vecs are independent (not a chain) and every node is an output: unsafe, the check is the sole validator
+    { GGML_METAL_FUSION_MUL_MAT_MULTI, ops_mul_mat_multi_2, {}, true, ggml_metal_fusion_check_mul_mat_multi },
+    { GGML_METAL_FUSION_MUL_MAT_MULTI, ops_mul_mat_multi_3, {}, true, ggml_metal_fusion_check_mul_mat_multi },
+    { GGML_METAL_FUSION_MUL_MAT_MULTI, ops_mul_mat_multi_4, {}, true, ggml_metal_fusion_check_mul_mat_multi },
+    { GGML_METAL_FUSION_MUL_MAT_MULTI, ops_mul_mat_multi_5, {}, true, ggml_metal_fusion_check_mul_mat_multi },
+    { GGML_METAL_FUSION_MUL_MAT_MULTI, ops_mul_mat_multi_6, {}, true, ggml_metal_fusion_check_mul_mat_multi },
 };
 
 // ---- alloc deps -----------------------------------------------------------
@@ -1035,13 +1159,27 @@ void ggml_metal_fusion_add_alloc_deps(
         int best_raw = 0;
 
         for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
-            if ((int) fusion.ops_all.size() <= best_raw) {
+            const int n_raw = (int) fusion.ops_all.size();
+            if (n_raw <= best_raw) {
                 continue;
             }
-            if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
-                best = &fusion;
-                best_raw = (int) fusion.ops_all.size();
+            if (!ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
+                continue;
             }
+            // any run of MUL_MATs matches the raw pattern: only keep the inputs alive for runs the fusion can take
+            if (fusion.id == GGML_METAL_FUSION_MUL_MAT_MULTI) {
+                const ggml_tensor * nodes[GGML_METAL_FUSION_MAX];
+                int raw_idxs[GGML_METAL_FUSION_MAX];
+                for (int j = 0; j < n_raw; ++j) {
+                    nodes[j]    = gf->nodes[i + j];
+                    raw_idxs[j] = i + j;
+                }
+                if (!fusion.check(&fusion, nodes, gf, raw_idxs, 0, GGML_METAL_FUSION_STRUCTURAL)) {
+                    continue;
+                }
+            }
+            best = &fusion;
+            best_raw = n_raw;
         }
 
         if (best) {

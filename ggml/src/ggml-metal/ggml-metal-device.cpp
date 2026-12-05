@@ -1428,6 +1428,38 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_cvt(ggml_
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_multi(ggml_metal_library_t lib, const ggml_tensor * op) {
+    const int32_t ne00 = op->src[0]->ne[0];
+    const ggml_type tsrc0 = op->src[0]->type;
+
+    const int nsg = (ne00 >= 768 && ne00 % 768 == 0 && ne00 % 1024 != 0) ? 3 : std::min(4, (ne00 + 127) / 128);
+    const int nr0 = 2;
+
+    char base[256];
+    char name[256];
+
+    snprintf(base, 256, "kernel_mul_mv_multi_%s_f32_4", ggml_type_name(tsrc0));
+    snprintf(name, 256, "%s_nsg=%d", base, nsg);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, nsg, FC_MUL_MV + 0);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = nr0;
+    res.nr1  = 1;
+    res.nsg  = nsg;
+    res.smem = 32*sizeof(float)*nr0;
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(ggml_metal_library_t lib, int ne02, int ne20) {
     char base[256];
     char name[256];

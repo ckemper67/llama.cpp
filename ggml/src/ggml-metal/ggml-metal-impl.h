@@ -737,6 +737,17 @@ typedef struct {
     float    eps;
 } ggml_metal_kargs_l2_norm;
 
+// MUL_MAT x N mat-vecs (n = 1) that share one f32 src1, one dispatch (kernel_mul_mv_multi_t_t_4)
+#define GGML_METAL_MUL_MV_MULTI_MAX 6
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  n_out;
+    int32_t  ne01[GGML_METAL_MUL_MV_MULTI_MAX];
+    int32_t  tile_end[GGML_METAL_MUL_MV_MULTI_MAX];
+    uint64_t nb01[GGML_METAL_MUL_MV_MULTI_MAX];
+} ggml_metal_kargs_mul_mv_multi;
+
 typedef struct {
     int64_t  ne00;
     int64_t  ne01;

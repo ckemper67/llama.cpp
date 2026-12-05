@@ -2730,6 +2730,55 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
+    // MUL_MAT x N mat-vecs that share src1: one dispatch writes every output (see ggml_metal_fusion_check_mul_mat_multi)
+    if (ctx->use_fusion() && ctx->dst_alias == nullptr) {
+        int n_fuse = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MUL_MAT_MULTI) {
+            GGML_ASSERT(n_fuse >= 2 && n_fuse <= GGML_METAL_MUL_MV_MULTI_MAX);
+
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_multi(lib, op);
+            const int nr0 = pipeline.nr0;
+            const int nsg = pipeline.nsg;
+
+            ggml_metal_kargs_mul_mv_multi args = {};
+            args.ne00  = op->src[0]->ne[0];
+            args.n_out = n_fuse;
+
+            int32_t tiles = 0;
+            for (int j = 0; j < n_fuse; ++j) {
+                const ggml_tensor * w = ctx->node(idx + j)->src[0];
+                args.ne01[j]     = w->ne[1];
+                args.nb01[j]     = w->nb[1];
+                tiles           += (w->ne[1] + nr0 - 1) / nr0;
+                args.tile_end[j] = tiles;
+            }
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
+
+            // unused slots get valid buffers of the first node; the kernel never reads them
+            ggml_metal_buffer_id bid_w0   = ggml_metal_get_buffer_id(op->src[0]);
+            ggml_metal_buffer_id bid_dst0 = ggml_metal_get_buffer_id(op);
+            for (int j = 0; j < GGML_METAL_MUL_MV_MULTI_MAX; ++j) {
+                ggml_metal_encoder_set_buffer(enc, j < n_fuse ? ggml_metal_get_buffer_id(ctx->node(idx + j)->src[0]) : bid_w0,   2 + j);
+                ggml_metal_encoder_set_buffer(enc, j < n_fuse ? ggml_metal_get_buffer_id(ctx->node(idx + j))         : bid_dst0, 2 + GGML_METAL_MUL_MV_MULTI_MAX + j);
+            }
+
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+            ggml_metal_encoder_dispatch_threadgroups(enc, tiles, 1, 1, 32, nsg, 1);
+
+            ctx->count_fusions(fusion);
+
+            if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+                GGML_LOG_DEBUG("%s: fuse: MUL_MAT x %d\n", __func__, n_fuse);
+            }
+
+            return n_fuse;
+        }
+    }
+
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -3128,10 +3177,10 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         }
 
         ctx->dst_alias = cont;
-        ggml_metal_op_mul_mat_mv(ctx, idx);
+        const int n_fuse = ggml_metal_op_mul_mat_mv(ctx, idx);
         ctx->dst_alias = nullptr;
 
-        return cont ? 2 : 1;
+        return cont ? 2 : n_fuse;
     }
 
     return 1;

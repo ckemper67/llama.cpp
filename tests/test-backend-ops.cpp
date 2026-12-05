@@ -9617,6 +9617,172 @@ struct test_mul_mat_cont : public test_case {
     }
 };
 
+// MUL_MAT x N mat-vecs that share src1 (the Metal backend fuses n = 1 runs of F32/F16/BF16 weights into one dispatch);
+// the outputs are concatenated so that every mat-mul is checked
+struct test_mul_mat_multi : public test_case {
+    const ggml_type type_a;
+    const int64_t   k;
+    const int       n_out;
+    const bool      two_groups;
+
+    std::vector<ggml_tensor *> outs;
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_a, k, n_out, two_groups);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_MULTI";
+    }
+
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
+
+    test_mul_mat_multi(ggml_type type_a = GGML_TYPE_BF16, int64_t k = 2304, int n_out = 4, bool two_groups = false)
+        : type_a(type_a), k(k), n_out(n_out), two_groups(two_groups) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        outs.clear();
+        const int64_t ms[6] = { 3072, 384, 24, 3072, 1024, 1025 };
+
+        ggml_tensor * x0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_set_name(x0, "x0");
+
+        ggml_tensor * cat = nullptr;
+        for (int i = 0; i < n_out; ++i) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, type_a, k, ms[i]);
+            ggml_tensor * y = ggml_mul_mat(ctx, w, x0);
+            ggml_build_forward_expand(gf, y);
+            outs.push_back(y);
+            cat = cat ? ggml_concat(ctx, cat, ggml_reshape_1d(ctx, y, ms[i]), 0) : ggml_reshape_1d(ctx, y, ms[i]);
+        }
+
+        if (two_groups) {
+            ggml_tensor * x1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+            ggml_set_name(x1, "x1");
+            for (int i = 0; i < 2; ++i) {
+                const int64_t m1 = i == 0 ? 1024 : 32;
+                ggml_tensor * w = ggml_new_tensor_2d(ctx, type_a, k, m1);
+                ggml_tensor * y = ggml_mul_mat(ctx, w, x1);
+                ggml_build_forward_expand(gf, y);
+                outs.push_back(y);
+                cat = ggml_concat(ctx, cat, ggml_reshape_1d(ctx, y, m1), 0);
+            }
+        }
+
+        return cat;
+    }
+};
+
+// MUL_MAT_MULTI with QKV-like shapes and the cases that must not take the fused path
+enum mul_mat_multi_mode {
+    MUL_MAT_MULTI_SAME,      // every mat-mul reads the same src1 (fuses for n = 1 and F32/F16/BF16 weights)
+    MUL_MAT_MULTI_SPLIT,     // the weights are row slices of one fused weight (fuses like SAME)
+    MUL_MAT_MULTI_DIFF_SRC1, // each mat-mul has its own src1 (never fuses)
+    MUL_MAT_MULTI_SCALE,     // the last mat-mul has a weight scale (ggml_mul_mat_ext; that one never fuses)
+    MUL_MAT_MULTI_MISALIGNED, // the last weight is a padded-row view 4 elements in (8 bytes for F16: never fuses)
+};
+
+static const char * mul_mat_multi_mode_name(mul_mat_multi_mode mode) {
+    switch (mode) {
+        case MUL_MAT_MULTI_SAME:       return "same";
+        case MUL_MAT_MULTI_SPLIT:      return "split";
+        case MUL_MAT_MULTI_DIFF_SRC1:  return "diff_src1";
+        case MUL_MAT_MULTI_SCALE:      return "scale";
+        case MUL_MAT_MULTI_MISALIGNED: return "misaligned";
+    }
+    return "?";
+}
+
+struct test_mul_mat_multi_qkv : public test_case {
+    const ggml_type            type_a;
+    const int64_t              k;
+    const std::vector<int64_t> ms;
+    const int64_t              n;
+    const mul_mat_multi_mode   mode;
+
+    std::vector<ggml_tensor *> outs;
+
+    std::string vars() override {
+        std::string m_str;
+        for (int64_t m : ms) {
+            m_str += (m_str.empty() ? "" : "/") + std::to_string(m);
+        }
+        return "type_a=" + std::string(ggml_type_name(type_a)) + ",k=" + std::to_string(k) + ",m=" + m_str +
+            ",n=" + std::to_string(n) + ",mode=" + mul_mat_multi_mode_name(mode);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_MULTI";
+    }
+
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
+
+    test_mul_mat_multi_qkv(ggml_type type_a, int64_t k, std::vector<int64_t> ms, int64_t n, mul_mat_multi_mode mode)
+        : type_a(type_a), k(k), ms(std::move(ms)), n(n), mode(mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        outs.clear();
+        const int n_out = (int) ms.size();
+
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * w_all = nullptr;
+        if (mode == MUL_MAT_MULTI_SPLIT) {
+            int64_t m_all = 0;
+            for (int64_t m : ms) {
+                m_all += m;
+            }
+            w_all = ggml_new_tensor_2d(ctx, type_a, k, m_all);
+            ggml_set_name(w_all, "w_all");
+        }
+
+        ggml_tensor * cat = nullptr;
+        int64_t row0 = 0;
+        for (int i = 0; i < n_out; ++i) {
+            const bool last = i == n_out - 1;
+
+            ggml_tensor * w = nullptr;
+            if (mode == MUL_MAT_MULTI_SPLIT) {
+                w = ggml_view_2d(ctx, w_all, k, ms[i], w_all->nb[1], row0*w_all->nb[1]);
+                row0 += ms[i];
+            } else if (mode == MUL_MAT_MULTI_MISALIGNED && last) {
+                ggml_tensor * w_pad = ggml_new_tensor_2d(ctx, type_a, k + 8*ggml_blck_size(type_a), ms[i]);
+                w = ggml_view_2d(ctx, w_pad, k, ms[i], w_pad->nb[1], ggml_row_size(type_a, 4*ggml_blck_size(type_a)));
+            } else {
+                w = ggml_new_tensor_2d(ctx, type_a, k, ms[i]);
+            }
+
+            ggml_tensor * xi = x;
+            if (mode == MUL_MAT_MULTI_DIFF_SRC1 && i > 0) {
+                xi = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+            }
+
+            ggml_tensor * y = nullptr;
+            if (mode == MUL_MAT_MULTI_SCALE && last) {
+                ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+                ggml_set_name(s, "s");
+                y = ggml_mul_mat_ext(ctx, w, xi, s, nullptr);
+            } else {
+                y = ggml_mul_mat(ctx, w, xi);
+            }
+            ggml_build_forward_expand(gf, y);
+            outs.push_back(y);
+
+            ggml_tensor * y1 = ggml_reshape_1d(ctx, ggml_cont(ctx, ggml_transpose(ctx, y)), ms[i]*n);
+            cat = cat ? ggml_concat(ctx, cat, y1, 0) : y1;
+        }
+
+        return cat;
+    }
+};
+
 struct test_mul_mat_fusion : public test_case {
     const ggml_type type;
     const ggml_glu_op glu_op;
@@ -14130,6 +14296,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
+    }
+
+    // MUL_MAT x N mat-vecs sharing src1 (Metal fuses n = 1 runs of F32/F16/BF16 weights; the rest must not fuse)
+    for (ggml_type type_a : {GGML_TYPE_BF16, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_mul_mat_multi(type_a, 2304, 4, true));
+        test_cases.emplace_back(new test_mul_mat_multi(type_a, 2304, 6, false));
+        test_cases.emplace_back(new test_mul_mat_multi(type_a, 260,  3, false));
+    }
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
+        for (int64_t n : {1, 2, 4, 8}) {
+            test_cases.emplace_back(new test_mul_mat_multi_qkv(type_a, 2304, {3072, 1024, 1024}, n, MUL_MAT_MULTI_SAME));
+            test_cases.emplace_back(new test_mul_mat_multi_qkv(type_a, 2304, {2048, 512},        n, MUL_MAT_MULTI_SAME));
+        }
+    }
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_mul_mat_multi_qkv(type_a, 2304, {3072, 1024, 1024}, 1, MUL_MAT_MULTI_SPLIT));
+    }
+    for (mul_mat_multi_mode mode : {MUL_MAT_MULTI_DIFF_SRC1, MUL_MAT_MULTI_SCALE, MUL_MAT_MULTI_MISALIGNED}) {
+        test_cases.emplace_back(new test_mul_mat_multi_qkv(GGML_TYPE_F16, 2304, {3072, 1024}, 1, mode));
     }
 
     // MUL_MAT + CONT of a same-layout view: n = 1 is a mat-vec (fusable), n = 4 / 64 are not
