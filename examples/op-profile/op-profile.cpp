@@ -27,6 +27,71 @@ struct op_stat {
     double   total_ms = 0.0;
 };
 
+// critical path (OPPROF_CRIT=1): the longest chain of dependent dispatches per decode step,
+// from the nodes seen at "ask" time (returning false there forces no sync, so the step runs as usual)
+struct crit_node {
+    int depth = 0;
+    const ggml_tensor * prev = nullptr;
+};
+
+static bool op_is_free(const ggml_tensor * t) {
+    switch (t->op) {
+        case GGML_OP_NONE: case GGML_OP_VIEW: case GGML_OP_RESHAPE: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct crit_ctx {
+    bool enabled = false;
+    std::map<const ggml_tensor *, crit_node> nodes;
+    int n_ops = 0;                   // dispatched ops this step
+    const ggml_tensor * deepest = nullptr;
+    // accumulated over the measured steps
+    int steps = 0;
+    long long sum_ops = 0, sum_len = 0;
+    std::map<std::string, long long> path_ops;   // op name -> count on the critical path
+    std::map<std::string, long long> path_names; // tensor name prefix -> count on the critical path
+
+    void begin() { nodes.clear(); n_ops = 0; deepest = nullptr; }
+
+    void add(const ggml_tensor * t) {
+        crit_node n;
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            const ggml_tensor * s = t->src[i];
+            if (!s) continue;
+            auto it = nodes.find(s);
+            if (it != nodes.end() && it->second.depth >= n.depth) {
+                n.depth = it->second.depth;
+                n.prev  = s;
+            }
+        }
+        if (t->view_src) {
+            auto it = nodes.find(t->view_src);
+            if (it != nodes.end() && it->second.depth >= n.depth) { n.depth = it->second.depth; n.prev = t->view_src; }
+        }
+        if (!op_is_free(t)) { n.depth++; n_ops++; }
+        nodes[t] = n;
+        if (!deepest || n.depth > nodes[deepest].depth) deepest = t;
+    }
+
+    void end() {
+        if (!deepest) return;
+        steps++; sum_ops += n_ops; sum_len += nodes[deepest].depth;
+        for (const ggml_tensor * t = deepest; t; t = nodes[t].prev) {
+            if (op_is_free(t)) continue;
+            path_ops[ggml_op_name(t->op)]++;
+            std::string nm = t->name;
+            size_t d = nm.find('-');           // "Qcur-5" -> "Qcur"
+            nm = d == std::string::npos ? nm : nm.substr(0, d);
+            path_names[nm.empty() ? "(unnamed)" : nm]++;
+        }
+    }
+};
+
+static crit_ctx g_crit;
+
 struct profile_ctx {
     std::map<std::string, op_stat> by_op;
     clock_type::time_point last;
@@ -42,6 +107,13 @@ static bool cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
 
     if (!pc->active) {
         // don't force a per-node sync during (uninstrumented) prefill
+        return false;
+    }
+
+    if (g_crit.enabled) {
+        if (ask) {
+            g_crit.add(t);
+        }
         return false;
     }
 
@@ -90,6 +162,8 @@ int main(int argc, char ** argv) {
                 ngl = atoi(argv[++i]);
             } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
                 n_ctx_arg = atoi(argv[++i]);
+            } else if (strcmp(argv[i], "--crit") == 0) {
+                g_crit.enabled = true;
             } else {
                 break;
             }
@@ -160,6 +234,7 @@ int main(int argc, char ** argv) {
         n_prompt, n_predict);
 
     pc.active = true;
+    g_crit.enabled = g_crit.enabled || getenv("OPPROF_CRIT") != nullptr;
 
     llama_token new_token_id = llama_sampler_sample(smpl, ctx, -1);
 
@@ -170,15 +245,37 @@ int main(int argc, char ** argv) {
             break;
         }
         llama_batch b1 = llama_batch_get_one(&new_token_id, 1);
+        g_crit.begin();
         if (llama_decode(ctx, b1)) {
             fprintf(stderr, "error: decode failed at step %d\n", i);
             return 1;
         }
         n_decode++;
+        g_crit.end();
         new_token_id = llama_sampler_sample(smpl, ctx, -1);
     }
     const auto t_decode_end = clock_type::now();
     double wall_ms = std::chrono::duration<double, std::milli>(t_decode_end - t_decode_start).count();
+
+    if (g_crit.enabled && g_crit.steps > 0) {
+        printf("\n=== critical path: %d decode steps, %.2f ms/token wall ===\n", g_crit.steps, wall_ms / n_decode);
+        printf("dispatched ops per token: %.0f, critical path length: %.0f ops\n",
+            (double) g_crit.sum_ops / g_crit.steps, (double) g_crit.sum_len / g_crit.steps);
+        auto print_top = [&](const char * title, const std::map<std::string, long long> & m) {
+            std::vector<std::pair<std::string, long long>> v(m.begin(), m.end());
+            std::sort(v.begin(), v.end(), [](auto & a, auto & b) { return a.second > b.second; });
+            printf("%s\n", title);
+            for (size_t i = 0; i < v.size() && i < 30; i++) {
+                printf("  %-28s %8.1f per token\n", v[i].first.c_str(), (double) v[i].second / g_crit.steps);
+            }
+        };
+        print_top("critical path by op:", g_crit.path_ops);
+        print_top("critical path by tensor name:", g_crit.path_names);
+        llama_sampler_free(smpl);
+        llama_free(ctx);
+        llama_model_free(model);
+        return 0;
+    }
 
     // report
     std::vector<std::pair<std::string, op_stat>> rows(pc.by_op.begin(), pc.by_op.end());
