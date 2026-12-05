@@ -7054,8 +7054,67 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
     return total - tensor_bytes;
 }
 
+// Dispatch kernel_top_k_mask_select for the matched TOP_K -> CONT -> TOP_K_MASK chain, one threadgroup per row.
+static int ggml_metal_op_top_k_mask_select(ggml_metal_op_t ctx, int idx) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * tk  = ctx->node(idx + 0);
+    const ggml_tensor * tkm = ctx->node(idx + 2);
+
+    const ggml_tensor * sc   = tk->src[0];
+    const ggml_tensor * mask = tkm->src[0];
+
+    // the encode loop pre-checked the top-k only, check the rest of the chain
+    for (int i = 1; i < 3; ++i) {
+        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
+            ggml_metal_op_concurrency_reset(ctx);
+
+            break;
+        }
+    }
+
+    ggml_metal_kargs_top_k_mask_select args = {
+        /*.ncols =*/ (int32_t) sc->ne[0],
+        /*.top_k =*/ (int32_t) tk->ne[0],
+        /*.n_kv  =*/ (int32_t) tkm->ne[0],
+        /*.m1    =*/ (int32_t) mask->ne[1],
+        /*.nbs1  =*/ sc->nb[1],
+        /*.nbm1  =*/ mask->nb[1],
+        /*.nb1   =*/ tkm->nb[1],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_mqa_named(lib,
+            tkm->type == GGML_TYPE_F16 ? "kernel_top_k_mask_select_f16" : "kernel_top_k_mask_select_f32");
+
+    const int nth = std::min(1024, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) & ~31;
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sc),   1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mask), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(tkm),  3);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 256*sizeof(uint32_t), 0);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 16,                    1);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 16,                    2);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(uint32_t),  3);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, tkm->ne[1], 1, 1, nth, 1, 1);
+
+    return 3;
+}
+
 int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    if (ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOP_K_MASK_SELECT) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_top_k_mask_select(ctx, idx);
+        }
+    }
 
     if (ggml_metal_op_top_k_use_radix(op)) {
         ggml_metal_op_top_k_radix(ctx, idx);
