@@ -1442,6 +1442,16 @@ typedef struct {
 } ggml_metal_kargs_top_k_mask;
 
 typedef struct {
+    int32_t  ncols;  // scores per row
+    int32_t  top_k;
+    int32_t  n_kv;   // mask / dst columns
+    int32_t  m1;     // mask rows (broadcast over dst rows)
+    uint64_t nbs1;   // score row stride
+    uint64_t nbm1;   // mask row stride
+    uint64_t nb1;    // dst row stride
+} ggml_metal_kargs_top_k_mask_select;
+
+typedef struct {
     int32_t  n_tokens;
     int32_t  n_iter;
     uint64_t nb_m0;
