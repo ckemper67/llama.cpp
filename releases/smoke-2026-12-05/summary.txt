@@ -1,0 +1,21 @@
+Smoke run of release/2026-12-05 (62a6ff15a, build 13050) against the pin (0570c9701, build 12993)
+Machine: M1 Ultra. Router stopped, no other llama processes (checked before timing). llama-bench -p 512 -n 128 -r 3 -ngl 99,
+two rounds interleaved release/pin. Greedy: llama-completion -no-cnv --temp 0 -s 1 -ngl 99, prompt "The capital of France is".
+
+Correctness (g2-*.txt; the first script run was invalid, chat mode and 0 bytes, and was deleted)
+  DeepSeek V4 Flash ds4f-q2.gguf, 48 tokens:  release == pin (233 bytes, byte identical)
+  Inkling-2-Mini NVFP4-MXFP8, 32 tokens:      Metal == CPU (-dev none) (100 bytes, byte identical)
+  The pin cannot load the Inkling file (MXFP8 tensors are not upstream), so CPU is the reference for that model.
+
+Speed (tokens per second)
+                      release        pin           change
+  DSV4  pp512         340.5 / 341.1  255.0 / 255.2  +34 percent
+  DSV4  tg128         33.52 / 33.31  25.76 / 25.73  +30 percent
+  Inkling pp512       792.7 / 793.3  (pin cannot run it)
+  Inkling tg128       45.05 / 44.98  (pin cannot run it)
+  Inkling reference build C (earlier, owner's original branch): tg128 49.7, pp512 932 -> the release is about 9 percent
+  below build C on tg128. Known cause: upstream a38695013 makes the NVFP4 scale fold, MOE_REDUCE and the scaled SITU
+  inactive on this NVFP4 model (see the plan file). feat/metal-opt alone measured 27.7 (contended GPU).
+
+Not measured: depth 4096 decode, prefill at ub 2048, Qwen models (the router answered qwen-4-35B with MTP drafting at 90.9 tok/s
+on a 22 token request, not a benchmark).

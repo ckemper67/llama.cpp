@@ -1,2 +1,4 @@
 releases/build-*.log
 releases/check-*/
+releases/smoke-*/pin-*.log
+releases/smoke-*/*.err

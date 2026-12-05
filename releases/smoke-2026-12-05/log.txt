@@ -1,0 +1,8 @@
+router stopped; llama-server procs: 0
+pin build ok: version: 1.1.1-dev (build 12993, commit 0570c9701)
+release: version: 1.1.1-dev (build 13050, commit 62a6ff15a)
+other GPU users before timing:        0
+greedy ink: IDENTICAL (       0 bytes)
+greedy dsv4: IDENTICAL (      49 bytes)
+bench done
+router restarted

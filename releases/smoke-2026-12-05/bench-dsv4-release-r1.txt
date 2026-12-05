@@ -1,0 +1,2 @@
+| deepseek4 ?B IQ2_XXS - 2.0625 bpw |  80.76 GiB |   284.33 B | MTL,BLAS   |      16 |           pp512 |        340.48 ± 2.17 |
+| deepseek4 ?B IQ2_XXS - 2.0625 bpw |  80.76 GiB |   284.33 B | MTL,BLAS   |      16 |           tg128 |         33.52 ± 0.01 |
