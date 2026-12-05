@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-    #define GGML_BACKEND_API_VERSION 3
+    #define GGML_BACKEND_API_VERSION 4
 
     //
     // Backend buffer type
@@ -234,6 +234,18 @@ extern "C" {
         ggml_backend_event_t (*event_new)         (ggml_backend_dev_t dev);
         void                 (*event_free)        (ggml_backend_dev_t dev, ggml_backend_event_t event);
         void                 (*event_synchronize) (ggml_backend_dev_t dev, ggml_backend_event_t event);
+
+        // (optional) host-side access to the events of this device, so that a backend of another device (e.g. an
+        // asynchronous CPU backend) can record and wait on them from its own thread:
+        //   event_host_record: reserve the next value of the event (called in submission order) and return it
+        //   event_host_signal: mark the event as reached up to a value returned by event_host_record
+        //   event_host_value:  the value that event_wait/event_synchronize would wait for at this point
+        //   event_host_wait:   block until the event reaches a value returned by event_host_value
+        // an event that is signaled from the host should not also be recorded by a backend of this device
+        uint64_t (*event_host_record)(ggml_backend_dev_t dev, ggml_backend_event_t event);
+        void     (*event_host_signal)(ggml_backend_dev_t dev, ggml_backend_event_t event, uint64_t value);
+        uint64_t (*event_host_value) (ggml_backend_dev_t dev, ggml_backend_event_t event);
+        void     (*event_host_wait)  (ggml_backend_dev_t dev, ggml_backend_event_t event, uint64_t value);
     };
 
     struct ggml_backend_device {
