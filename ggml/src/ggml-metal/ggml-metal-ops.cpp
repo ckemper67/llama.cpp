@@ -1633,6 +1633,18 @@ int ggml_metal_op_dsv4_comp_pool(ggml_metal_op_t ctx, int idx) {
 int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
+    if (op->op == GGML_OP_DSV4_HC_PRE && ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_DSV4_HC_PRE_NORM) {
+            const int res = ggml_metal_op_dsv4_hc_pre_norm_fused(ctx, idx);
+            if (res > 0) {
+                ctx->count_fusions(fusion);
+                return res;
+            }
+        }
+    }
+
     ggml_metal_encoder_t enc = ctx->enc;
     auto pipeline = ggml_metal_library_get_pipeline_dsv4_hc(ctx->lib, op);
 
@@ -6022,6 +6034,69 @@ int ggml_metal_op_hc_gate_fused(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_dispatch_threadgroups(enc, (n + nth - 1)/nth, 1, 1, nth, 1, 1);
 
     return 4;
+}
+
+// Dispatch kernel_dsv4_hc_pre_rms_norm_mul_f32 for the matched DSV4_HC_PRE -> RMS_NORM -> MUL chain, one
+// threadgroup per token with the thread count of ggml_metal_op_norm. Returns 0 if the pipeline cannot run it.
+int ggml_metal_op_dsv4_hc_pre_norm_fused(ggml_metal_op_t ctx, int idx) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * hc   = ctx->node(idx + 0);
+    const ggml_tensor * norm = ctx->node(idx + 1);
+    const ggml_tensor * mul  = ctx->node(idx + 2);
+
+    const ggml_tensor * x  = hc->src[0];
+    const ggml_tensor * w  = hc->src[1];
+    const ggml_tensor * nw = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+
+    auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_mqa_named(lib, "kernel_dsv4_hc_pre_rms_norm_mul_f32");
+
+    const int ne00_t = (int) (x->ne[0]/4);
+
+    int nth = 32;
+    while (nth < ne00_t && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
+        nth *= 2;
+    }
+    nth = std::min(nth, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    nth = std::min(nth, (ne00_t + 31)/32*32);
+    if (nth < ne00_t) {
+        return 0;
+    }
+
+    // the encode loop pre-checked the hc_pre only, check the rest of the chain
+    for (int i = 1; i < 3; ++i) {
+        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
+            ggml_metal_op_concurrency_reset(ctx);
+
+            break;
+        }
+    }
+
+    ggml_metal_kargs_dsv4_hc_pre_norm args = {
+        /*.n_embd =*/ (int32_t) x->ne[0],
+        /*.ne00_t =*/ ne00_t,
+        /*.nb_x0  =*/ x->nb[0],
+        /*.nb_x1  =*/ x->nb[1],
+        /*.nb_x2  =*/ x->nb[2],
+        /*.nb_w0  =*/ w->nb[0],
+        /*.nb_w1  =*/ w->nb[1],
+        /*.nb_d1  =*/ mul->nb[1],
+        /*.scale  =*/ ggml_get_op_params_f32(hc, 0),
+        /*.eps    =*/ ggml_get_op_params_f32(norm, 0),
+    };
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),   1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),   2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(nw),  3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mul), 4);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, x->ne[2], 1, 1, nth, 1, 1);
+
+    return 3;
 }
 
 // Dispatch kernel_rms_norm_mul_mv_f16_f32 for the matched rms_norm -> mul_mat pair. idx points at the
