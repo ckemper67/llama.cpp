@@ -1575,6 +1575,51 @@ struct test_dsv4_hc_weights : public test_case {
     }
 };
 
+// DeepSeek-V4 hyper-connection gate: MUL(scalar) + ADD(row) + SIGMOID + SCALE(+bias) on a strided [hc, n_tokens]
+// slice of the mixes, as the model builds the pre and post gates (Metal fuses the chain into one kernel)
+struct test_dsv4_hc_gate : public test_dsv4_hc {
+    const int64_t n_tokens;
+    const int64_t i0; // first column of the slice in the mixes (0: pre, hc: post)
+    const float   s;
+    const float   c;
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_GATE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_tokens, i0, s, c);
+    }
+
+    test_dsv4_hc_gate(int64_t n_tokens = 1, int64_t i0 = 0, float s = 1.0f, float c = 0.25f)
+        : n_tokens(n_tokens), i0(i0), s(s), c(c) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // mixes [(2 + hc)*hc, n_tokens]: the gates read hc columns of each row
+        ggml_tensor * mixes = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (2 + hc)*hc, n_tokens);
+        ggml_set_name(mixes, "mixes");
+
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_set_name(scale, "scale");
+
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hc);
+        ggml_set_name(base, "base");
+
+        ggml_tensor * x = ggml_view_2d(ctx, mixes, hc, n_tokens, mixes->nb[1], i0*sizeof(float));
+
+        x = ggml_mul(ctx, x, scale);
+        x = ggml_add(ctx, x, base);
+        x = ggml_sigmoid(ctx, x);
+        out = ggml_scale_bias(ctx, x, s, c);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 struct test_dsv4_hc_chain : public test_case {
     const ggml_type wtype;
     const int64_t   n_embd;
@@ -4562,6 +4607,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_dsv4_hc_weights(4096, n_tokens));
         test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens, true));
         test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens, false, true));
+    }
+    // hyper-connection gates: pre (y = sigmoid(x*a + b) + eps, a bias large enough to matter) and post (2*sigmoid)
+    for (int64_t n_tokens : {1, 5, 33}) {
+        test_cases.emplace_back(new test_dsv4_hc_gate(n_tokens, 0, 1.0f, 0.25f));
+        test_cases.emplace_back(new test_dsv4_hc_gate(n_tokens, 4, 2.0f, 0.0f));
     }
     for (int64_t n_embd : {96, 256}) {
         for (int64_t n_tokens : {1, 64}) {
