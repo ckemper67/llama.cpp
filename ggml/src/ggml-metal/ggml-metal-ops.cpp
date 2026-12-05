@@ -81,6 +81,12 @@ struct ggml_metal_op {
         return ggml_graph_node(gf, idxs[i]);
     }
 
+    // raw graph index of the i-th encoded node
+    int node_idx(int i) const {
+        assert(i >= 0 && i < (int) idxs.size());
+        return idxs[i];
+    }
+
     // set while a fused MUL_MAT + CONT is encoded: the mat-vec writes this tensor instead of its own dst
     const ggml_tensor * dst_alias = nullptr;
 

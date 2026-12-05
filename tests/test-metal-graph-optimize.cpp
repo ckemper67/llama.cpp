@@ -1,8 +1,10 @@
 // checks the MUL_MAT+ADD packs of the Metal graph reorder (devices, pack readers, src1 rows), and that the encoder fuses
-// no MUL_MAT+ADD the reorder leaves unpacked; and that the fusion pass keeps the extra outputs of a fused group allocated
+// no MUL_MAT+ADD the reorder leaves unpacked; and that the fusion pass keeps the extra outputs of a fused group allocated;
+// and the slots of the device's counter buffer
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #include "ggml-metal-common.h"
 #include "ggml-metal-device.h"
@@ -328,13 +330,34 @@ static int run_topk_moe_alloc_dep_cases() {
     return failures;
 }
 
+// the device's counters: one uint32 slot per graph node index modulo GGML_METAL_N_COUNTERS, all in one buffer
+static bool check_counter_slots() {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    ggml_metal_device_t mdev = (ggml_metal_device_t) dev->context;
+
+    const ggml_metal_buffer_id first = ggml_metal_device_get_counter(mdev, 0);
+    bool ok = first.metal != nullptr;
+    for (int slot : { 0, 1, 4097, GGML_METAL_N_COUNTERS - 1, GGML_METAL_N_COUNTERS, GGML_METAL_N_COUNTERS + 3, 3*GGML_METAL_N_COUNTERS + 7 }) {
+        const ggml_metal_buffer_id id = ggml_metal_device_get_counter(mdev, slot);
+        const size_t expected = (size_t) (slot % GGML_METAL_N_COUNTERS)*sizeof(uint32_t);
+        if (id.metal != first.metal || id.offs != expected) {
+            std::printf("counter slot %d: buffer %p offset %zu (expected %p, %zu)\n", slot, id.metal, id.offs, first.metal, expected);
+            ok = false;
+        }
+    }
+    std::printf("counter slots in one device buffer, node index modulo %d: %s\n", GGML_METAL_N_COUNTERS, ok ? "OK" : "FAIL");
+
+    return ok;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1) + run_topk_moe_alloc_dep_cases();
+        (check_encoder_skips_weight_residual() ? 0 : 1) + run_topk_moe_alloc_dep_cases() +
+        (check_counter_slots() ? 0 : 1);
 
     return failures == 0 ? 0 : 1;
 }
