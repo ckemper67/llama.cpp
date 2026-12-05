@@ -12593,6 +12593,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K,    GGML_TYPE_F32, 64, 6, true,  256, 512,  2048));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 64, 6, false, 256, 1024, 4096));
 
+    // DSV4 decode attention (one token, 64 query heads on one KV head, head size 512, K == V, sinks):
+    // dense masks, and the sparse n_kv_max path the CSA layers take
+    for (int64_t kv : {32, 160, 256, 640, 1024, 1056}) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                        GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+    }
+    for (int64_t kv : {1024, 2048}) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                        GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 640));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {32, 1}, 640, 1, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+
     // unary ops
     test_cases.emplace_back(new test_unary_softplus_neg());
     test_cases.emplace_back(new test_unary_elu_small(-1e-5f));

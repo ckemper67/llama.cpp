@@ -565,6 +565,28 @@ typedef struct {
 } ggml_metal_kargs_flash_attn_ext_vec_reduce;
 
 typedef struct {
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne11;
+    int32_t  ne_12_2;
+    int32_t  ne_12_3;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    int32_t  ne31;
+    int32_t  ne32;
+    int32_t  ne33;
+    uint64_t nb33;
+    int32_t  nrows;
+    int32_t  nwg;
+    float    scale;
+    int32_t  n_kv_max_padded;
+    int32_t  has_sinks;
+} ggml_metal_kargs_flash_attn_ext_mqa;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne02;
     uint64_t nb01;
