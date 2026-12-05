@@ -5614,6 +5614,10 @@ static struct ggml_backend_device_i ggml_backend_webgpu_device_i = {
     /* .event_new            = */ ggml_backend_webgpu_device_event_new,
     /* .event_free           = */ ggml_backend_webgpu_device_event_free,
     /* .event_synchronize    = */ ggml_backend_webgpu_device_event_synchronize,
+    /* .event_host_record    = */ NULL,
+    /* .event_host_signal    = */ NULL,
+    /* .event_host_value     = */ NULL,
+    /* .event_host_wait      = */ NULL,
 };
 
 /* End GGML Backend Device Interface */
