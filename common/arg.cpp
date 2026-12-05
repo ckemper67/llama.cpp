@@ -1713,6 +1713,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--kv-disk-dir"}, "PATH",
+        "keep prompt states in this directory so that long prompts survive a restart and a slot switch (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.kv_disk_dir = value;
+        }
+    ).set_env("LLAMA_ARG_KV_DISK_DIR").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--kv-disk-space-mb"}, "N",
+        string_format("size budget of --kv-disk-dir in MiB, the least recently used states are dropped first (default: %d, 0 = no limit)", params.kv_disk_mib),
+        [](common_params & params, int value) {
+            params.kv_disk_mib = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_KV_DISK_SPACE_MB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
