@@ -1148,6 +1148,21 @@ static void ggml_metal_fusion_add_pattern_alloc_deps(
         }
         seen.insert(node);
     }
+
+    // the fused kernel writes the additional outputs together with the last node, so keep them allocated until then
+    // (an output read only inside the group would otherwise be freed early); outs index the non-empty ops
+    for (int out_off : fusion->outs) {
+        int n_ops = 0;
+        for (int j = 0; j < (int) fusion->ops_all.size(); ++j) {
+            if (ggml_op_is_empty(fusion->ops_all[j])) {
+                continue;
+            }
+            if (n_ops++ == out_off) {
+                add_alloc_dep(user_data, gf->nodes[node_idx + j], gf->nodes[last_node]);
+                break;
+            }
+        }
+    }
 }
 
 void ggml_metal_fusion_add_alloc_deps(
