@@ -11,6 +11,8 @@
 #include <Metal/Metal.h>
 
 #include <stdatomic.h>
+#include <mach/mach_time.h>
+#include <unistd.h>
 
 #ifndef TARGET_OS_VISION
 #define TARGET_OS_VISION 0
@@ -900,6 +902,139 @@ void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
     [encoder->obj endEncoding];
 }
 
+//
+// MTLCounterSampleBuffer wrapper
+//
+
+struct ggml_metal_counter_buf {
+    id<MTLCounterSampleBuffer> obj;
+    int capacity; // number of (start, end) pairs
+    // GPU timestamp ticks per ns, measured once at init (~1.0 on Apple Silicon)
+    double gpu_ticks_per_ns;
+};
+
+ggml_metal_counter_buf_t ggml_metal_counter_buf_init(ggml_metal_device_t dev, int capacity) {
+    id<MTLDevice> device = ggml_metal_device_get_obj(dev);
+
+    if (![device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+        GGML_LOG_WARN("%s: device does not support atStageBoundary counter sampling\n", __func__);
+        return NULL;
+    }
+
+    id<MTLCounterSet> ts_set = nil;
+    GGML_LOG_DEBUG("%s: MTLCommonCounterSetTimestamp = %s\n", __func__,
+        MTLCommonCounterSetTimestamp ? [MTLCommonCounterSetTimestamp UTF8String] : "(nil symbol)");
+    for (id<MTLCounterSet> cs in device.counterSets) {
+        GGML_LOG_DEBUG("%s: counterSet: %s\n", __func__, [cs.name UTF8String]);
+        if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+            ts_set = cs;
+            break;
+        }
+    }
+    if (ts_set == nil) {
+        GGML_LOG_WARN("%s: no 'timestamp' counter set found on device\n", __func__);
+        return NULL;
+    }
+
+    MTLCounterSampleBufferDescriptor * desc = [MTLCounterSampleBufferDescriptor new];
+    desc.counterSet   = ts_set;
+    desc.storageMode  = MTLStorageModeShared;
+    desc.sampleCount  = capacity * 2;
+
+    NSError * error = nil;
+    id<MTLCounterSampleBuffer> obj = [device newCounterSampleBufferWithDescriptor:desc error:&error];
+    if (obj == nil) {
+        GGML_LOG_ERROR("%s: error: failed to create counter sample buffer: %s\n", __func__,
+            error ? [[error localizedDescription] UTF8String] : "unknown error");
+        return NULL;
+    }
+
+    ggml_metal_counter_buf_t res = calloc(1, sizeof(struct ggml_metal_counter_buf));
+    res->obj      = [obj retain];
+    res->capacity = capacity;
+
+    // one-time calibration of the GPU timestamp unit against mach_absolute_time
+    // converted to ns. The unit is not documented: on M1 Ultra / macOS 26 the counter
+    // samples (and sampleTimestamps:) are already in ns, NOT mach ticks (which are
+    // 125/3 ns there), so assuming mach ticks inflated every duration by ~41.7x.
+    mach_timebase_info_data_t timebase;
+    mach_timebase_info(&timebase);
+
+    MTLTimestamp cpu0 = 0, gpu0 = 0;
+    MTLTimestamp cpu1 = 0, gpu1 = 0;
+    const uint64_t mach0 = mach_absolute_time();
+    [device sampleTimestamps:&cpu0 gpuTimestamp:&gpu0];
+    usleep(50 * 1000);
+    [device sampleTimestamps:&cpu1 gpuTimestamp:&gpu1];
+    const uint64_t mach1 = mach_absolute_time();
+
+    const double ns_delta  = (double) (mach1 - mach0) * (double) timebase.numer / (double) timebase.denom;
+    const double gpu_delta = (double) (gpu1 - gpu0);
+    res->gpu_ticks_per_ns = (ns_delta > 0.0 && gpu_delta > 0.0) ? (gpu_delta / ns_delta) : 1.0;
+
+    return res;
+}
+
+void ggml_metal_counter_buf_free(ggml_metal_counter_buf_t buf) {
+    if (!buf) {
+        return;
+    }
+    [buf->obj release];
+    free(buf);
+}
+
+int ggml_metal_counter_buf_capacity(ggml_metal_counter_buf_t buf) {
+    return buf ? buf->capacity : 0;
+}
+
+ggml_metal_encoder_t ggml_metal_encoder_init_timed(ggml_metal_cmd_buf_t cmd_buf_raw, ggml_metal_counter_buf_t buf, int start_idx, int end_idx) {
+    ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
+
+    id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+
+    MTLComputePassDescriptor * desc = [MTLComputePassDescriptor computePassDescriptor];
+    MTLComputePassSampleBufferAttachmentDescriptor * att = desc.sampleBufferAttachments[0];
+    att.sampleBuffer               = buf->obj;
+    att.startOfEncoderSampleIndex  = start_idx;
+    att.endOfEncoderSampleIndex    = end_idx;
+
+    res->obj = [cmd_buf computeCommandEncoderWithDescriptor:desc];
+
+    [res->obj retain];
+
+    return res;
+}
+
+bool ggml_metal_counter_buf_resolve(ggml_metal_counter_buf_t buf, int n_pairs, uint64_t * out_deltas_ns) {
+    if (!buf || n_pairs <= 0 || n_pairs > buf->capacity) {
+        return false;
+    }
+
+    NSData * data = [buf->obj resolveCounterRange:NSMakeRange(0, (NSUInteger) n_pairs * 2)];
+    if (data == nil) {
+        return false;
+    }
+
+    const MTLCounterResultTimestamp * results = (const MTLCounterResultTimestamp *) data.bytes;
+
+    for (int i = 0; i < n_pairs; i++) {
+        const uint64_t t0 = results[2*i + 0].timestamp;
+        const uint64_t t1 = results[2*i + 1].timestamp;
+
+        // some samples can be invalid (e.g. MTLCounterErrorValue) if the encoder was
+        // empty or the driver couldn't schedule the sample -- treat as zero duration
+        // rather than producing a garbage (possibly huge) delta.
+        if (t1 <= t0 || t0 == MTLCounterErrorValue || t1 == MTLCounterErrorValue) {
+            out_deltas_ns[i] = 0;
+            continue;
+        }
+
+        out_deltas_ns[i] = (uint64_t) ((double) (t1 - t0) / buf->gpu_ticks_per_ns);
+    }
+
+    return true;
+}
+
 struct ggml_metal_device {
     id<MTLDevice> mtl_device;
 
@@ -1632,7 +1767,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_GLU_OP_GEGLU_ERF:
                 case GGML_GLU_OP_GEGLU_QUICK:
                 case GGML_GLU_OP_SWIGLU_CLAMP:
-                    return ggml_is_contiguous_1(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
+                case GGML_GLU_OP_SIGMOID:
+                case GGML_GLU_OP_SITU:
+                    return (op->src[1] == NULL || ggml_is_contiguous_1(op->src[1])) &&
+                        (op->src[2] == NULL || ggml_is_contiguous(op->src[2])) &&
+                        (op->src[3] == NULL || op->src[3]->nb[0] == sizeof(int32_t)) &&
+                        ggml_is_contiguous_1(op->src[0]) &&
+                        (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
                default:
                     return false;
             }
@@ -1705,6 +1846,34 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_SOFT_MAX:
         case GGML_OP_L2_NORM:
             return has_simdgroup_reduction && ggml_is_contiguous_rows(op->src[0]);
+        case GGML_OP_REL_POS_MASK:
+            // the bias table column in threadgroup memory; contiguous r, sinks, rel_pos rows and the mask / dst rows
+            return op->src[1]->ne[1] <= GGML_METAL_REL_POS_MASK_MAX_EXTENT && op->src[1]->nb[0] == sizeof(float) &&
+                op->src[2]->nb[0] == sizeof(float) && ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op) &&
+                (op->src[3] == NULL || ggml_is_contiguous(op->src[3])) && op->src[4]->nb[0] == sizeof(int32_t);
+        case GGML_OP_LOOP_CTRL_GATE:
+            return has_simdgroup_reduction && ggml_is_contiguous_rows(op->src[1]) && ggml_is_contiguous_rows(op->src[2]);
+        case GGML_OP_LOOP_CTRL_APPLY:
+            return ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[3]) && ggml_is_contiguous_rows(op->src[4]);
+        case GGML_OP_SHORT_CONV:
+            return op->src[1]->nb[0] == sizeof(float) && ggml_is_contiguous_rows(op);
+        case GGML_OP_CONV_STATE_STORE:
+            return op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) && op->nb[0] == sizeof(float);
+        case GGML_OP_MOE_REDUCE:
+            return op->src[0]->ne[1] >= 1 && op->src[0]->ne[1] <= 64 &&
+                ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op) &&
+                (op->src[2] == NULL || (ggml_is_contiguous(op->src[2]) && op->src[3]->nb[0] == sizeof(int32_t)));
+        case GGML_OP_DEPTH_ATTN:
+            // the states' and the queries' rows contiguous, at most the kernel's states and queries
+            return has_simdgroup_reduction && ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1]) &&
+                op->src[1]->ne[1] <= GGML_METAL_DEPTH_ATTN_MAX_QUERY &&
+                (op->src[2] == NULL || (ggml_is_contiguous_rows(op->src[2]) && op->src[2]->ne[1] + 1 <= GGML_METAL_DEPTH_ATTN_MAX_STATES)) &&
+                ggml_is_contiguous_rows(op);
+        case GGML_OP_L2_CLIP:
+            return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]) &&
+                ggml_is_contiguous_rows(op) &&
+                (op->src[1] == NULL || (op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[1]))) &&
+                (op->src[2] == NULL || (op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[2])));
         case GGML_OP_GROUP_NORM:
             return has_simdgroup_reduction &&
                 op->src[0]->type == GGML_TYPE_F32 &&

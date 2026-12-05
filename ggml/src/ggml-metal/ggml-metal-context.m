@@ -45,6 +45,23 @@ struct ggml_metal {
 
     struct ggml_metal_fusion_info * finfo;
 
+    // GGML_METAL_OP_TIMING: per-encoder GPU timestamp sampling for specific ops
+    // (see ggml-metal-device.h for why this is per-encoder and not per-dispatch).
+    int op_timing;
+    ggml_metal_counter_buf_t op_timing_buf; // NULL if disabled or unsupported by the device
+    // next free (start,end) pair index into op_timing_buf. Plain int, not atomic_int:
+    // accessed via __atomic_* builtins on both sides of the ggml-metal-ops.h boundary
+    // (that header is included from both C/ObjC here and C++ in ggml-metal-ops.cpp).
+    int op_timing_next;
+    struct ggml_metal_op_timing_sample * op_timing_samples; // [capacity]: what each pair measured
+
+    // accumulated per (op, src[0] type)
+    uint64_t op_timing_ns   [GGML_OP_COUNT][GGML_TYPE_COUNT];
+    uint64_t op_timing_calls[GGML_OP_COUNT][GGML_TYPE_COUNT];
+    uint64_t op_timing_bytes[GGML_OP_COUNT][GGML_TYPE_COUNT];
+
+    uint64_t op_timing_dropped; // ops encoded untimed because the sample buffer was full
+
     // capture state
     int capture_compute;
     bool capture_started;
@@ -158,7 +175,35 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
             res->n_cb = 0;
         }
 
-        GGML_LOG_INFO("%s: use fusion         = %s\n", __func__, ggml_metal_fusion_info_enabled(res->finfo) ? "true" : "false");
+        res->op_timing_buf = NULL;
+        res->op_timing_samples = NULL;
+        res->op_timing_next = 0;
+        res->op_timing_dropped = 0;
+        memset(res->op_timing_ns,    0, sizeof(res->op_timing_ns));
+        memset(res->op_timing_calls, 0, sizeof(res->op_timing_calls));
+        memset(res->op_timing_bytes, 0, sizeof(res->op_timing_bytes));
+
+        {
+            const char * val = getenv("GGML_METAL_OP_TIMING");
+            res->op_timing = val ? atoi(val) : 0;
+        }
+
+        if (res->op_timing > 0) {
+            // hardware limit observed on M1 Ultra: max sample buffer is 32768 bytes
+            // (8 bytes/timestamp), i.e. 4096 samples = 2048 (start,end) pairs. Leave
+            // headroom below that rather than assume it's a hard/portable ceiling.
+            const int cap = 2000;
+            res->op_timing_buf = ggml_metal_counter_buf_init(res->dev, cap);
+            if (res->op_timing_buf == NULL) {
+                GGML_LOG_WARN("%s: GGML_METAL_OP_TIMING requested but could not create the counter "
+                               "sample buffer (see preceding log line for why) -- disabled\n", __func__);
+                res->op_timing = 0;
+            } else {
+                res->op_timing_samples = calloc(cap, sizeof(struct ggml_metal_op_timing_sample));
+            }
+        }
+
+        GGML_LOG_INFO("%s: use fusion        = %s\n", __func__, ggml_metal_fusion_info_enabled(res->finfo) ? "true" : "false");
         GGML_LOG_INFO("%s: use concurrency    = %s\n", __func__, res->use_concurrency    ? "true" : "false");
         GGML_LOG_INFO("%s: use graph optimize = %s\n", __func__, res->use_graph_optimize ? "true" : "false");
 
@@ -190,6 +235,67 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         return res;
     }
+}
+
+struct ggml_metal_op_timing_entry {
+    int      op;
+    int      type;
+    uint64_t ns;
+};
+
+static int ggml_metal_op_timing_entry_cmp(const void * a, const void * b) {
+    const uint64_t na = ((const struct ggml_metal_op_timing_entry *) a)->ns;
+    const uint64_t nb = ((const struct ggml_metal_op_timing_entry *) b)->ns;
+
+    return na < nb ? 1 : na > nb ? -1 : 0;
+}
+
+// print accumulated GGML_METAL_OP_TIMING stats, slowest (op, src[0] type) first.
+// GB/s is shown for MUL_MAT only: src[0] is read once per call, so its size over the
+// call's GPU time is the effective weight bandwidth (meaningful when src[1] is small,
+// i.e. decode). For other ops the src[0] size is not what the kernel reads.
+static void ggml_metal_op_timing_report(ggml_metal_t ctx) {
+    struct ggml_metal_op_timing_entry * entries = malloc(sizeof(struct ggml_metal_op_timing_entry) * GGML_OP_COUNT * GGML_TYPE_COUNT);
+
+    int      n        = 0;
+    uint64_t total_ns = 0;
+
+    for (int op = 0; op < GGML_OP_COUNT; op++) {
+        for (int type = 0; type < GGML_TYPE_COUNT; type++) {
+            if (ctx->op_timing_calls[op][type] == 0) {
+                continue;
+            }
+
+            entries[n++] = (struct ggml_metal_op_timing_entry) { op, type, ctx->op_timing_ns[op][type] };
+            total_ns += ctx->op_timing_ns[op][type];
+        }
+    }
+
+    qsort(entries, n, sizeof(struct ggml_metal_op_timing_entry), ggml_metal_op_timing_entry_cmp);
+
+    GGML_LOG_DEBUG("%s: op timing stats (GPU time, per-encoder sampling), %.3f ms total, %" PRIu64 " ops untimed (sample buffer full):\n",
+        __func__, (double) total_ns / 1e6, ctx->op_timing_dropped);
+    GGML_LOG_DEBUG("%s:   %-16s %-8s %8s %12s %6s %10s %8s\n", __func__, "op", "src0", "calls", "total ms", "%", "avg us", "GB/s");
+
+    for (int i = 0; i < n; i++) {
+        const int op   = entries[i].op;
+        const int type = entries[i].type;
+
+        const uint64_t ns    = ctx->op_timing_ns[op][type];
+        const uint64_t calls = ctx->op_timing_calls[op][type];
+        const uint64_t bytes = ctx->op_timing_bytes[op][type];
+
+        char gbps[16] = "-";
+        if (op == GGML_OP_MUL_MAT && ns > 0) {
+            snprintf(gbps, sizeof(gbps), "%.1f", (double) bytes / (double) ns);
+        }
+
+        GGML_LOG_DEBUG("%s:   %-16s %-8s %8" PRIu64 " %12.3f %6.1f %10.1f %8s\n",
+            __func__, ggml_op_name((enum ggml_op) op), ggml_type_name((enum ggml_type) type), calls,
+            (double) ns / 1e6, 100.0 * (double) ns / (double) total_ns, (double) ns / 1e3 / (double) calls, gbps);
+    }
+
+    free(entries);
 }
 
 void ggml_metal_free(ggml_metal_t ctx) {
@@ -234,6 +340,15 @@ void ggml_metal_free(ggml_metal_t ctx) {
             GGML_LOG_DEBUG("%s: - %s: %" PRIu64 "\n", __func__, ggml_metal_fusion_info_label(ctx->finfo, i), count);
         }
     }
+
+    if (ctx->op_timing > 0) {
+        ggml_metal_op_timing_report(ctx);
+    }
+
+    if (ctx->op_timing_buf) {
+        ggml_metal_counter_buf_free(ctx->op_timing_buf);
+    }
+    free(ctx->op_timing_samples);
 
     Block_release(ctx->encode_async);
 
@@ -310,6 +425,36 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
 
     @autoreleasepool {
         [ctx->buf_refs removeAllObjects];
+    }
+
+    // resolve and accumulate any op timing samples recorded since the last call.
+    // safe here: all command buffers are confirmed complete above, so every
+    // (start,end) pair up to op_timing_next has real GPU timestamps written.
+    if (ctx->op_timing_buf) {
+        // op_timing_next keeps counting past the capacity; those ops ran untimed
+        const int n_next = __atomic_exchange_n(&ctx->op_timing_next, 0, __ATOMIC_RELAXED);
+        const int cap    = ggml_metal_counter_buf_capacity(ctx->op_timing_buf);
+        const int n_pairs = n_next < cap ? n_next : cap;
+
+        ctx->op_timing_dropped += (uint64_t) (n_next - n_pairs);
+
+        if (n_pairs > 0) {
+            uint64_t * deltas_ns = malloc(sizeof(uint64_t) * (size_t) n_pairs);
+
+            if (ggml_metal_counter_buf_resolve(ctx->op_timing_buf, n_pairs, deltas_ns)) {
+                for (int i = 0; i < n_pairs; i++) {
+                    const struct ggml_metal_op_timing_sample * s = &ctx->op_timing_samples[i];
+
+                    ctx->op_timing_ns   [s->op][s->type] += deltas_ns[i];
+                    ctx->op_timing_calls[s->op][s->type] += 1;
+                    ctx->op_timing_bytes[s->op][s->type] += s->bytes;
+                }
+            } else {
+                GGML_LOG_WARN("%s: failed to resolve %d op timing samples\n", __func__, n_pairs);
+            }
+
+            free(deltas_ns);
+        }
     }
 }
 
@@ -769,7 +914,11 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             idx_end,
             ctx->use_concurrency,
             ctx->capture_compute == 0,
-            ctx->debug_graph);
+            ctx->debug_graph,
+            ctx->op_timing_buf,
+            &ctx->op_timing_next,
+            ctx->op_timing_samples,
+            ggml_metal_counter_buf_capacity(ctx->op_timing_buf));
 
         for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
             const int res = ggml_metal_op_encode(ctx_op, idx);

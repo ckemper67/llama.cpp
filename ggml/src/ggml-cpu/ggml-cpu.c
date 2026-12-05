@@ -1914,6 +1914,38 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_l2_norm(params, tensor);
             } break;
+        case GGML_OP_L2_CLIP:
+            {
+                ggml_compute_forward_l2_clip(params, tensor);
+            } break;
+        case GGML_OP_DEPTH_ATTN:
+            {
+                ggml_compute_forward_depth_attn(params, tensor);
+            } break;
+        case GGML_OP_SHORT_CONV:
+            {
+                ggml_compute_forward_short_conv(params, tensor);
+            } break;
+        case GGML_OP_CONV_STATE_STORE:
+            {
+                ggml_compute_forward_conv_state_store(params, tensor);
+            } break;
+        case GGML_OP_MOE_REDUCE:
+            {
+                ggml_compute_forward_moe_reduce(params, tensor);
+            } break;
+        case GGML_OP_LOOP_CTRL_GATE:
+            {
+                ggml_compute_forward_loop_ctrl_gate(params, tensor);
+            } break;
+        case GGML_OP_LOOP_CTRL_APPLY:
+            {
+                ggml_compute_forward_loop_ctrl_apply(params, tensor);
+            } break;
+        case GGML_OP_REL_POS_MASK:
+            {
+                ggml_compute_forward_rel_pos_mask(params, tensor);
+            } break;
         case GGML_OP_MUL_MAT:
             {
                 ggml_compute_forward_mul_mat(params, tensor);
@@ -2394,6 +2426,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 case GGML_GLU_OP_GEGLU_ERF:
                 case GGML_GLU_OP_GEGLU_QUICK:
                 case GGML_GLU_OP_SWIGLU_CLAMP:
+                case GGML_GLU_OP_SITU:
+                case GGML_GLU_OP_SIGMOID:
                     {
                         n_tasks = n_threads;
                     } break;
@@ -2409,6 +2443,14 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_RMS_NORM:
         case GGML_OP_RMS_NORM_BACK:
         case GGML_OP_L2_NORM:
+        case GGML_OP_L2_CLIP:
+        case GGML_OP_DEPTH_ATTN:
+        case GGML_OP_SHORT_CONV:
+        case GGML_OP_CONV_STATE_STORE:
+        case GGML_OP_MOE_REDUCE:
+        case GGML_OP_LOOP_CTRL_GATE:
+        case GGML_OP_LOOP_CTRL_APPLY:
+        case GGML_OP_REL_POS_MASK:
         case GGML_OP_GROUP_NORM:
         case GGML_OP_CONCAT:
         case GGML_OP_MUL_MAT:
