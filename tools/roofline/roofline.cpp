@@ -49,7 +49,12 @@ struct options {
     double      cache_bust   = 512.0;  // MiB per replayed signature, to defeat device caches
     double      mem_cap      = 4096.0; // MiB cap per replayed signature
     bool        serial       = true;   // ask backends not to overlap the independent replay copies
+    std::string retarget;            // src0 type to re-time each heavy signature with
+    bool        no_sequence  = false; // skip the sequence replay (it is superlinear in node count)
 };
+
+// set by --include-small; consulted by is_heavy() when the sequence is built
+static bool g_include_small = false;
 
 static void print_usage(const char * argv0) {
     fprintf(stderr,
@@ -63,6 +68,9 @@ static void print_usage(const char * argv0) {
         "  --reps N              replay repetitions, median (default: 5)\n"
         "  --cache-bust MIB      working set per replayed signature (default: 512)\n"
         "  --device NAME         replay device (default: first GPU)\n"
+        "  --retarget-src0 TYPE  also time each MUL_MAT/MUL_MAT_ID with src0 converted to TYPE\n"
+        "  --include-small       replay elementwise ops in the sequence too (attribute the residual)\n"
+        "  --no-sequence         skip the sequence replay; report per-op times measured alone\n"
         "  -o, --json PATH       also write the report as JSON\n", argv0);
 }
 
@@ -96,6 +104,12 @@ static bool parse_args(int argc, char ** argv, options & o) {
             o.serial = std::string(next()) != "off";
         } else if (a == "--device") {
             o.device = next();
+        } else if (a == "--retarget-src0") {
+            o.retarget = next();
+        } else if (a == "--include-small") {
+            g_include_small = true;
+        } else if (a == "--no-sequence") {
+            o.no_sequence = true;
         } else if (a == "-o" || a == "--json") {
             o.json_out = next();
         } else if (a == "-h" || a == "--help") {
@@ -239,6 +253,11 @@ static bool cb_harvest(ggml_tensor * t, bool ask, void * user_data) {
 // analytic cost
 //
 
+// --include-small: also replay the elementwise/small ops in the sequence, so the residual can be
+// attributed instead of guessed. Off by default because it multiplies the sequence length
+// (tens of thousands of nodes per step) and is only useful when hunting dispatch overhead.
+// (declared above parse_args, which sets it)
+
 static bool is_heavy(const op_desc & d) {
     switch (d.op) {
         case GGML_OP_MUL_MAT:
@@ -249,9 +268,78 @@ static bool is_heavy(const op_desc & d) {
         case GGML_OP_SSM_SCAN:
             return true;
         default:
+            break;
+    }
+    if (!g_include_small) {
+        return false;
+    }
+    switch (d.op) {
+        case GGML_OP_SCALE:
+        case GGML_OP_UNARY:
+        case GGML_OP_MUL:
+        case GGML_OP_ADD:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_GLU:
+        case GGML_OP_CPY:
+        case GGML_OP_CONT:
+        case GGML_OP_CONCAT:
+        case GGML_OP_ROPE:
+        case GGML_OP_SOFT_MAX:
+        case GGML_OP_SET_ROWS:
+        case GGML_OP_GET_ROWS:
+            return true;
+        default:
             return false;
     }
 }
+
+static ggml_type parse_type_name(const std::string & name) {
+    std::string want = name;
+    for (auto & c : want) {
+        c = (char) tolower((unsigned char) c);
+    }
+    for (int t = 0; t < GGML_TYPE_COUNT; t++) {
+        // ggml_type_name() returns "q4_K", "iq2_xxs", ... so lowercase both sides:
+        // comparing a lowercased argument against the raw name made every *_K type unreachable
+        std::string have = ggml_type_name((ggml_type) t);
+        for (auto & c : have) {
+            c = (char) tolower((unsigned char) c);
+        }
+        if (want == have) {
+            return (ggml_type) t;
+        }
+    }
+    return GGML_TYPE_COUNT;
+}
+
+// Copy a matmul descriptor with src0 retyped, to answer "would fewer weight bytes help?".
+// The replay allocates fresh data of the new type, so this measures the kernel, not a conversion.
+static bool retarget_desc(const op_desc & d, ggml_type T, op_desc & out, double & bytes_new) {
+    if (d.op != GGML_OP_MUL_MAT && d.op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    if (!d.src[0].present || d.src[0].ne[0] <= 0) {
+        return false;
+    }
+    if (d.src[0].ne[0] % ggml_blck_size(T) != 0) {
+        return false;
+    }
+    out = d;
+    out.src[0].type  = T;
+    out.src[0].nb[0] = ggml_type_size(T);
+    for (int i = 1; i < 4; i++) {
+        out.src[0].nb[i] = out.src[0].nb[i-1]*out.src[0].ne[i-1];
+    }
+    const double rows = (double) d.src[0].ne[1]*d.src[0].ne[2]*d.src[0].ne[3];
+    bytes_new = rows*(double) ggml_row_size(T, d.src[0].ne[0]);
+    return true;
+}
+
+struct retarget_row {
+    std::string label;
+    int         count;
+    double      us_old, us_new, bytes_old, bytes_new;
+};
 
 static double nbytes_of(const tensor_desc & t) {
     if (!t.present) {
@@ -700,19 +788,42 @@ static bool build_sequence(ggml_backend_t backend, ggml_backend_dev_t dev, const
         sel.push_back(&e);
     }
 
+    fprintf(stderr, "sequence: %zu candidate nodes (%zu signatures)\n", sel.size(), h.sigs.size());
+    fflush(stderr);
     ggml_init_params ip = { ggml_tensor_overhead() * (sel.size() * (2 * GGML_MAX_SRC + 2) + 16), nullptr, true };
     sq.ctx.reset(ggml_init(ip));
 
     std::map<std::string, int>                         index;
     std::vector<std::vector<src_alloc>>                allocs;
     std::vector<const seq_entry *>                     used;
+    // Share one set of source tensors per signature. Without this, every node allocates its own
+    // copy of any source that is not a real model weight (small-op sources often fall in that
+    // category), which exploded to ~72 GB RSS for ~3.4k nodes and made the build look hung.
+    std::map<std::string, std::vector<ggml_tensor *>>  src_cache;
     for (const seq_entry * e : sel) {
         if (sq.skipped.count(e->key)) {
             continue;
         }
         const op_desc & d = h.sigs.at(e->key);
+        ggml_tensor * use[GGML_MAX_SRC] = {};
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            use[i] = e->real[i];
+            if (!use[i]) {
+                auto ic = src_cache.find(e->key);
+                if (ic != src_cache.end()) {
+                    use[i] = ic->second[i];
+                }
+            }
+        }
         std::vector<src_alloc> a;
-        ggml_tensor * out = make_instance(sq.ctx.get(), d, e->real, a);
+        ggml_tensor * out = make_instance(sq.ctx.get(), d, use, a);
+        if (!src_cache.count(e->key)) {
+            std::vector<ggml_tensor *> created(GGML_MAX_SRC, nullptr);
+            for (int i = 0; i < GGML_MAX_SRC; i++) {
+                created[i] = out->src[i];
+            }
+            src_cache[e->key] = created;
+        }
         if (!index.count(e->key)) {
             if (!ggml_backend_supports_op(backend, out)) {
                 sq.skipped[e->key] = "not supported by the replay backend";
@@ -726,6 +837,11 @@ static bool build_sequence(ggml_backend_t backend, ggml_backend_dev_t dev, const
         sq.sig.push_back(index[e->key]);
         allocs.push_back(a);
         used.push_back(e);
+        if (sq.nodes.size() % 5000 == 0) {
+            fprintf(stderr, "  built %zu/%zu nodes (%.0f%%)\n", sq.nodes.size(), sel.size(),
+                    100.0*(double) sq.nodes.size()/(double) sel.size());
+            fflush(stderr);
+        }
     }
     if (sq.nodes.empty()) {
         return false;
@@ -744,6 +860,24 @@ static bool build_sequence(ggml_backend_t backend, ggml_backend_dev_t dev, const
         shared = ggml_new_tensor_1d(sq.ctx.get(), GGML_TYPE_I8, (int64_t) size);
     }
 
+    {
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+        size_t total = 0;
+        for (const auto & v : allocs) {
+            for (const auto & sa : v) {
+                if (sa.base) {
+                    total += ggml_backend_buft_get_alloc_size(buft, sa.base);
+                }
+            }
+        }
+        fprintf(stderr, "  %zu distinct signatures, source allocation %.1f MiB\n",
+                sq.keys.size(), (double) total/1048576.0);
+        if (total > (size_t) 8u*1024u*1024u*1024u) {
+            fprintf(stderr, "  warning: source allocation exceeds 8 GiB, the build may thrash\n");
+        }
+    }
+    fprintf(stderr, "  allocating %zu nodes on the replay backend ...\n", sq.nodes.size());
+    fflush(stderr);
     sq.buf.reset(ggml_backend_alloc_ctx_tensors(sq.ctx.get(), backend));
     if (!sq.buf) {
         return false;
@@ -1000,7 +1134,14 @@ static int report(const options & o, const harvest & h, double step_us, const ch
     fprintf(stderr, "building the sequence of heavy ops ...\n");
     sequence        sq;
     sequence_timing st;
-    const bool      have_seq = build_sequence(backend.get(), dev, h, sq);
+    // The sequence build allocates one tensor per node and is superlinear in node count: ~1000 heavy
+    // nodes are fine, but the ~3400 nodes --include-small produces spend >8 min at 100% CPU in
+    // ggml_backend_alloc_ctx_tensors. --no-sequence falls back to per-signature "alone" times, which
+    // is what you want for per-op cost anyway.
+    const bool      have_seq = o.no_sequence ? false : build_sequence(backend.get(), dev, h, sq);
+    if (o.no_sequence) {
+        fprintf(stderr, "skipping the sequence replay (--no-sequence), times are alone measurements\n");
+    }
     if (have_seq) {
         st = time_sequence(backend.get(), sq, o.reps);
     } else {
@@ -1023,6 +1164,12 @@ static int report(const options & o, const harvest & h, double step_us, const ch
         bool          noisy  = false;
     };
     std::vector<row> rows;
+    std::vector<retarget_row> rt;
+    const ggml_type rt_type = o.retarget.empty() ? GGML_TYPE_COUNT : parse_type_name(o.retarget);
+    if (!o.retarget.empty() && rt_type == GGML_TYPE_COUNT) {
+        fprintf(stderr, "error: unknown --retarget-src0 type '%s'\n", o.retarget.c_str());
+        return 1;
+    }
     std::map<std::string, int> other_count; // op name -> dispatches per step (not replayed)
     int n_other = 0;
 
@@ -1047,6 +1194,17 @@ static int report(const options & o, const harvest & h, double step_us, const ch
             r.noisy     = std::fabs(st.delta_us[j]) < 2.0 * st.noise_us;
         }
         rows.push_back(r);
+
+        if (rt_type != GGML_TYPE_COUNT) {
+            op_desc d2; double b2 = 0.0;
+            if (retarget_desc(d, rt_type, d2, b2)) {
+                fprintf(stderr, "  retarget %s -> %s ...\n", label_of(d).c_str(), ggml_type_name(rt_type));
+                const replay_result r2 = replay(backend.get(), d2, o);
+                if (r2.ok) {
+                    rt.push_back({ label_of(d), n, r.us, r2.us, r.bytes, b2 });
+                }
+            }
+        }
     }
 
     std::sort(rows.begin(), rows.end(), [](const row & a, const row & b) {
@@ -1100,6 +1258,23 @@ static int report(const options & o, const harvest & h, double step_us, const ch
                label_of(r.d).c_str(), r.count, r.noisy ? "~" : "", r.us, r.in_seq ? "" : " (alone)",
                r.count * r.us / 1e3, 100.0 * r.count * r.us / step_us, alone,
                r.bytes / (us * 1e3), 100.0 * t_mem / us, r.flops / (us * 1e6), limit, 100.0 * floor / us);
+    }
+
+    if (!rt.empty()) {
+        printf("\n## src0 retargeted to %s (same signature, fewer weight bytes)\n\n", ggml_type_name(rt_type));
+        printf("| Op signature | Per step | from us | to us | save ms/step | from MB | to MB | from GB/s | to GB/s |\n");
+        printf("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+        double save_us = 0.0;
+        for (const auto & e : rt) {
+            const double sv = e.count*(e.us_old - e.us_new);
+            save_us += sv;
+            printf("| %s | %d | %.1f | %.1f | %.2f | %.1f | %.1f | %.0f | %.0f |\n",
+                   e.label.c_str(), e.count, e.us_old, e.us_new, sv/1e3,
+                   e.bytes_old/1e6, e.bytes_new/1e6,
+                   e.bytes_old/(e.us_old*1e3), e.bytes_new/(e.us_new*1e3));
+        }
+        printf("\nProjected saving if every listed signature ran as %s: %.2f ms/step (%.1f%% of the step)\n",
+               ggml_type_name(rt_type), save_us/1e3, 100.0*save_us/step_us);
     }
 
     printf("\n## Reconciliation\n\n");
