@@ -5434,6 +5434,60 @@ struct test_dsv4_comp_pool : public test_case {
     }
 };
 
+// DeepSeek-V4 layer end: ADD (MoE output + shared expert) feeding DSV4_HC_POST as its x (Metal fuses the pair when the
+// post has a comb and both summands have the sum's layout)
+struct test_dsv4_add_hc_post : public test_dsv4_hc {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    identity; // no comb: not fused
+    const bool    strided;  // second summand a strided view: not fused
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_ADD_HC_POST";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_tokens, identity, strided);
+    }
+
+    test_dsv4_add_hc_post(int64_t n_embd = 4096, int64_t n_tokens = 1, bool identity = false, bool strided = false)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), strided(strided) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(a, "x");
+
+        ggml_tensor * b;
+        if (strided) {
+            ggml_tensor * b2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n_embd, n_tokens);
+            ggml_set_name(b2, "residual");
+            b = ggml_view_2d(ctx, b2, n_embd, n_tokens, b2->nb[1], 0);
+        } else {
+            b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_name(b, "residual");
+        }
+
+        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(residual, "residual");
+
+        ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+        ggml_set_name(post, "post");
+
+        ggml_tensor * comb = nullptr;
+        if (!identity) {
+            comb = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hc, hc, n_tokens);
+            ggml_set_name(comb, "comb");
+        }
+
+        out = ggml_dsv4_hc_post(ctx, ggml_add(ctx, a, b), residual, post, comb);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // DeepSeek-V4 hyper-connection pre followed by the layer norm: DSV4_HC_PRE + RMS_NORM + MUL (Metal fuses the chain
 // for 4 streams, n_embd % 4 == 0 and an ungated hc_pre)
 struct test_dsv4_hc_pre_norm : public test_dsv4_hc {
@@ -13000,6 +13054,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_comp_pool(512, 4,   true,  8,  16, 5));  // several blocks
     test_cases.emplace_back(new test_dsv4_comp_pool(512, 128, false, 128, 1, 1));  // HCA compressor, decode
     test_cases.emplace_back(new test_dsv4_comp_pool(512, 128, false, 128, 64, 2));
+    // layer end: ADD + hc post, fused with a comb and same-layout summands
+    test_cases.emplace_back(new test_dsv4_add_hc_post(4096, 1));
+    test_cases.emplace_back(new test_dsv4_add_hc_post(4096, 5));
+    test_cases.emplace_back(new test_dsv4_add_hc_post(31,   17));
+    test_cases.emplace_back(new test_dsv4_add_hc_post(4096, 3, true));
+    test_cases.emplace_back(new test_dsv4_add_hc_post(4096, 3, false, true));
     // hyper-connection pre + layer norm: fused for an ungated hc_pre with n_embd % 4 == 0 (also with the norm as src1 of
     // the MUL); the gated hc_pre and n_embd = 30 take the separate ops
     for (int64_t n_tokens : {1, 5, 33}) {

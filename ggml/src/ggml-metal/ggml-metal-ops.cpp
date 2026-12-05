@@ -1794,6 +1794,7 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
                 if (comb) {
                     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(comb), 4);
                     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),   5);
+                    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x),    6); // x1, unused
                 } else {
                     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),   4);
                 }
@@ -4984,6 +4985,59 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// Dispatch kernel_dsv4_hc_post_add_f32 for the matched ADD -> DSV4_HC_POST pair: the post's x is a + b.
+static int ggml_metal_op_add_dsv4_hc_post_fused(ggml_metal_op_t ctx, int idx) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * add = ctx->node(idx + 0);
+    const ggml_tensor * op  = ctx->node(idx + 1);
+
+    const ggml_tensor * residual = op->src[1];
+    const ggml_tensor * post     = op->src[2];
+    const ggml_tensor * comb     = op->src[3];
+
+    // the encode loop pre-checked the add only, check the post too
+    if (!ggml_metal_op_concurrency_check(ctx, op)) {
+        ggml_metal_op_concurrency_reset(ctx);
+    }
+
+    ggml_metal_kargs_dsv4_hc_post args = {
+        /*.n_embd   =*/ (int32_t) add->ne[0],
+        /*.n_tokens =*/ (int32_t) add->ne[1],
+        /*.nb_x0    =*/ add->nb[0],
+        /*.nb_x1    =*/ add->nb[1],
+        /*.nb_r0    =*/ residual->nb[0],
+        /*.nb_r1    =*/ residual->nb[1],
+        /*.nb_r2    =*/ residual->nb[2],
+        /*.nb_p0    =*/ post->nb[0],
+        /*.nb_p1    =*/ post->nb[1],
+        /*.nb_c0    =*/ comb->nb[0],
+        /*.nb_c1    =*/ comb->nb[1],
+        /*.nb_c2    =*/ comb->nb[2],
+        /*.nb_d0    =*/ op->nb[0],
+        /*.nb_d1    =*/ op->nb[1],
+        /*.nb_d2    =*/ op->nb[2],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_mqa_named(lib, "kernel_dsv4_hc_post_add_f32");
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(add->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(residual),    2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(post),        3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(comb),        4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),          5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(add->src[1]), 6);
+
+    const int n_tiles = (args.n_embd + 31)/32;
+    const int nsg = std::min(4, n_tiles);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (n_tiles + nsg - 1)/nsg, args.n_tokens, 1, 32, nsg, 1);
+
+    return 2;
+}
+
 int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
     int n_fuse = 1;
     const ggml_metal_fusion * fusion = nullptr;
@@ -5005,6 +5059,12 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SNAKE) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_snake_fused(ctx, idx);
+        }
+
+        // DeepSeek-V4: the sum feeds the hc post, which adds the two summands itself
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_ADD_DSV4_HC_POST) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_add_dsv4_hc_post_fused(ctx, idx);
         }
 
         // MoE output reduction: experts * weights -> weighted sum

@@ -115,6 +115,24 @@ static bool ggml_metal_fusion_overlap(const ggml_tensor * a, const ggml_tensor *
         : bid_a.offs - bid_b.offs < ggml_nbytes(b);
 }
 
+// true if t (contiguous) is exactly one row of the contiguous dst, in the same Metal buffer
+static bool ggml_metal_fusion_is_dst_row(const ggml_tensor * dst, const ggml_tensor * t) {
+    ggml_backend_buffer_t bd = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    ggml_backend_buffer_t bt = t->view_src   ? t->view_src->buffer   : t->buffer;
+
+    const ggml_metal_buffer_id bid_d = ggml_metal_buffer_get_id((ggml_metal_buffer_t) bd->context, dst);
+    const ggml_metal_buffer_id bid_t = ggml_metal_buffer_get_id((ggml_metal_buffer_t) bt->context, t);
+
+    if (bid_d.metal == nullptr || bid_d.metal != bid_t.metal || bid_t.offs < bid_d.offs ||
+        !ggml_is_contiguous(dst) || !ggml_is_contiguous(t) || ggml_nbytes(t) != dst->nb[1]) {
+        return false;
+    }
+
+    const size_t d = bid_t.offs - bid_d.offs;
+
+    return d % dst->nb[1] == 0 && d/dst->nb[1] < (size_t) ggml_nrows(dst);
+}
+
 // ---- pattern checks ------------------------------------------------------
 
 // NORM/RMS_NORM + MUL + ADD: the weight/bias of each fused step must match the norm input
@@ -523,6 +541,55 @@ static bool ggml_metal_fusion_check_top_k_mask_select(
     // the mask is allocated after the scores are dead and may reuse them: fused, it must not alias the scores it reads
     return tkm->data && sc->data && mask->data &&
         !ggml_metal_fusion_overlap(tkm, sc) && !ggml_metal_fusion_overlap(tkm, mask);
+}
+
+// ADD + DSV4_HC_POST where the sum is the hc post's x (DSV4: ffn_out = MoE output + shared expert, then the
+// layer's hyper-connection post): kernel_dsv4_hc_post_add_f32 adds the two summands itself. Not packed for the
+// graph optimizer; the two nodes are adjacent anyway.
+static bool ggml_metal_fusion_check_add_dsv4_hc_post(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return false;
+    }
+
+    // GGML_METAL_FUSION_ADD_HC_POST=0 disables (A/B)
+    static const bool enabled = !(getenv("GGML_METAL_FUSION_ADD_HC_POST") && atoi(getenv("GGML_METAL_FUSION_ADD_HC_POST")) == 0);
+    if (!enabled) {
+        return false;
+    }
+
+    const ggml_tensor * add  = nodes[0];
+    const ggml_tensor * post = nodes[1];
+
+    const ggml_tensor * a = add->src[0];
+    const ggml_tensor * b = add->src[1];
+
+    // the sum is the post's x, used by the post only; both summands have its shape and strides
+    if (post->src[0] != add || post->src[3] == NULL || add->type != GGML_TYPE_F32 ||
+        a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(a, add) || !ggml_are_same_shape(b, add) ||
+        a->nb[0] != add->nb[0] || a->nb[1] != add->nb[1] || b->nb[0] != add->nb[0] || b->nb[1] != add->nb[1] ||
+        add->ne[2] != 1 || add->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 2, fusion->ops.data(), &node_idxs[idx + 1], 1)) {
+        return false;
+    }
+
+    // the post's output is allocated after the summands are dead and may reuse them. With one token, a summand
+    // that is exactly one row of the output is harmless: each element is read and then overwritten by the same
+    // thread. Any other overlap would race.
+    if (!post->data || !a->data || !b->data) {
+        return false;
+    }
+    const bool one = add->ne[1] == 1;
+    return (!ggml_metal_fusion_overlap(post, a) || (one && ggml_metal_fusion_is_dst_row(post, a))) &&
+           (!ggml_metal_fusion_overlap(post, b) || (one && ggml_metal_fusion_is_dst_row(post, b)));
 }
 
 // RMS_NORM + MUL_MAT for up to 8 rows (a decode token or a speculative verification step) with a few-row f16 matrix: the DeepSeek-V4 hyper-connection
@@ -1236,6 +1303,7 @@ static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_O
 static const std::vector<ggml_op> ops_hc_gate = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
 static const std::vector<ggml_op> ops_dsv4_hc_pre_norm = { GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_top_k_mask_select = { GGML_OP_TOP_K, GGML_OP_CONT, GGML_OP_TOP_K_MASK };
+static const std::vector<ggml_op> ops_add_dsv4_hc_post = { GGML_OP_ADD, GGML_OP_DSV4_HC_POST };
 static const std::vector<ggml_op> ops_rms_norm_mul_mv = { GGML_OP_RMS_NORM, GGML_OP_MUL_MAT };
 
 static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
@@ -1300,6 +1368,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_RMS_NORM_MUL_MV, ops_rms_norm_mul_mv, {}, true, ggml_metal_fusion_check_rms_norm_mul_mv },
     { GGML_METAL_FUSION_DSV4_HC_PRE_NORM, ops_dsv4_hc_pre_norm, {}, true, ggml_metal_fusion_check_dsv4_hc_pre_norm },
     { GGML_METAL_FUSION_TOP_K_MASK_SELECT, ops_top_k_mask_select, {}, true, ggml_metal_fusion_check_top_k_mask_select },
+    { GGML_METAL_FUSION_ADD_DSV4_HC_POST, ops_add_dsv4_hc_post, {}, true, ggml_metal_fusion_check_add_dsv4_hc_post },
 
     { GGML_METAL_FUSION_GDN_CACHE, ops_gdn_cache, {}, true, ggml_metal_fusion_check_gdn_cache },
 
