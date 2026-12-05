@@ -749,6 +749,125 @@ typedef struct {
 } ggml_metal_kargs_mul_mv_multi;
 
 typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne11;
+    int32_t  ne12;
+    int32_t  ne13;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int32_t  has_scale;
+    int32_t  has_post;
+    float    threshold;
+    float    eps;
+} ggml_metal_kargs_l2_clip;
+
+typedef struct {
+    int32_t  n_conv;
+    int32_t  n_channels;
+    int32_t  n_st;      // tokens per sequence
+    int32_t  n_seqs;
+    int32_t  ch_head;   // channels per dynamic head (has_dynamic)
+    int32_t  has_dynamic;
+    int32_t  has_state;
+    uint64_t nb01;      // past
+    uint64_t nb02;
+    uint64_t nb11;      // cur
+    uint64_t nb12;
+    uint64_t nb21;      // weight
+    uint64_t nb31;      // dynamic
+    uint64_t nb32;
+    uint64_t nb1;       // dst
+    uint64_t nb_s1;     // state dst
+    uint64_t nb_s2;
+    float    scale;
+} ggml_metal_kargs_short_conv;
+
+typedef struct {
+    int32_t  n_cols;
+    int32_t  n_channels;
+    int32_t  n_st;
+    int32_t  n_seqs;
+    uint64_t nb01;      // past
+    uint64_t nb02;
+    uint64_t nb11;      // cur
+    uint64_t nb12;
+    uint64_t nb1;       // dst
+    uint64_t nb2;
+} ggml_metal_kargs_conv_state_store;
+
+typedef struct {
+    int32_t  n;        // elements of cur / msg (in units of the kernel's vector type)
+    int32_t  rank;
+    uint64_t nb01;     // down
+    uint64_t nb11;     // cur
+    uint64_t nb21;     // msg
+    uint64_t nb1;      // dst
+    float    rn;       // 1 / elements
+    float    eps;
+} ggml_metal_kargs_loop_ctrl_gate;
+
+typedef struct {
+    int32_t  n;
+    int32_t  rank;     // in units of the kernel's vector type
+    uint64_t nb01;     // gate
+    uint64_t nb11;     // gain
+    uint64_t nb21;     // forget
+    uint64_t nb31;     // cur
+    uint64_t nb41;     // msg
+    uint64_t nb1;      // dst
+} ggml_metal_kargs_loop_ctrl_apply;
+
+#define GGML_METAL_REL_POS_MASK_MAX_EXTENT 4096
+
+typedef struct {
+    int32_t  n_kv;
+    int32_t  n_ts;     // tokens per stream
+    int32_t  n_head;
+    int32_t  n_rel;
+    int32_t  extent;
+    int32_t  has_sinks;
+    uint64_t nb01;     // mask
+    uint64_t nb03;
+    uint64_t nb11;     // bias
+    uint64_t nb21;     // r
+    uint64_t nb22;
+    uint64_t nb41;     // rel_pos
+    uint64_t nb1;      // dst
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_rel_pos_mask;
+
+#define GGML_METAL_DEPTH_ATTN_MAX_STATES 16
+#define GGML_METAL_DEPTH_ATTN_MAX_QUERY   4
+
+typedef struct {
+    int32_t  n;        // elements per state (in units of the kernel's vector type)
+    int32_t  n_states; // including cur
+    int32_t  n_query;
+    int32_t  n_cur1;   // cur->ne[1]: token t is row (t % n_cur1, t / n_cur1) of cur
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb11;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb1;
+    uint64_t nb2;
+    float    rn;       // 1 / (elements per state)
+    float    scale;
+    float    eps;
+} ggml_metal_kargs_depth_attn;
+
+typedef struct {
     int64_t  ne00;
     int64_t  ne01;
     int64_t  ne02;
@@ -930,6 +1049,10 @@ typedef struct{
     int32_t  i10;
     float    alpha;
     float    limit;
+    int32_t  row_scale; // situ: a factor per row in buffer 4
+    int32_t  has_ids;   // situ: buffer 4 indexed by buffer 5 [ne1, n_tokens]
+    int32_t  ne1;
+    uint64_t nb31;
 } ggml_metal_kargs_glu;
 
 typedef struct {
@@ -1374,8 +1497,10 @@ typedef struct {
 } ggml_metal_kargs_topk_moe;
 
 typedef struct {
-    int32_t ne00; // n_embd
-    int32_t ne02; // n_tokens
+    int32_t  ne00; // n_embd
+    int32_t  ne02; // n_tokens
+    int32_t  has_scale;
+    uint64_t nb31; // ids
 } ggml_metal_kargs_moe_reduce;
 
 typedef struct {
