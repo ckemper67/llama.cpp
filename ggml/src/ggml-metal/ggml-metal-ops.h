@@ -25,7 +25,63 @@ void ggml_metal_op_free(ggml_metal_op_t ctx);
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
 
+// op groups encoded so far that reached a kernel (fused nodes count once; no-op views and nodes without the
+// compute flag are not counted)
+int ggml_metal_op_n_groups(ggml_metal_op_t ctx);
+
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
+
+//
+// GGML_METAL_OP_PROFILE (diagnostics, off by default): GPU time per op group or per concurrent segment
+//
+// The backend context owns the state and allocates it only when the variable is set. When it is set, each
+// encoding context gets it via ggml_metal_op_set_prof, and ggml_metal_op_encode then gives every timed unit its
+// own sampled encoder (see ggml_metal_encoder_init_sampled). The samples are resolved in ggml_metal_synchronize.
+//
+
+enum ggml_metal_prof_mode {
+    GGML_METAL_PROF_OFF = 0,
+    GGML_METAL_PROF_OPS = 1, // one timed encoder per op group (a node and the nodes fused into it)
+    GGML_METAL_PROF_SEG = 2, // one timed encoder per concurrent segment (a new one only where a barrier would go)
+};
+
+// what one (start, end) timestamp pair measured
+struct ggml_metal_prof_sample {
+    int32_t  op;       // enum ggml_op of the first node of the op group or segment
+    int32_t  type;     // enum ggml_type of its src[0] (of the node itself when it has no src[0])
+    uint64_t bytes;    // ggml_nbytes(src[0]), 0 without src[0]
+    int32_t  node_idx; // graph index of the first node
+    int32_t  n_nodes;  // graph size    (the report groups by graph size and token count)
+    int32_t  n_tokens; // token count
+    uint32_t graph_id; // serial number of the graph
+};
+
+#define GGML_METAL_PROF_MAX_BUFS 8
+
+struct ggml_metal_prof {
+    int mode; // enum ggml_metal_prof_mode
+
+    ggml_metal_fence_t       fence;                          // orders the sampled encoders
+    ggml_metal_counter_buf_t bufs[GGML_METAL_PROF_MAX_BUFS]; // pair i is pair i % per_buf of bufs[i / per_buf]
+    int                      per_buf;                        // pairs per buffer
+    int                      cap;                            // pairs in all buffers
+
+    // next free pair, shared by the encoder threads (__atomic builtins: this header is also compiled as C++).
+    // it may run past cap: those units are encoded untimed and counted as dropped. reset by the resolve step.
+    int next;
+
+    struct ggml_metal_prof_sample * samples; // [cap]
+    char                          * labels;  // [cap][label_size]
+    int                             label_size;
+
+    // the graph being encoded (set by ggml_metal_graph_compute before the encoding starts)
+    int32_t  cur_n_nodes;
+    int32_t  cur_n_tokens;
+    uint32_t cur_graph_id;
+};
+
+// enable profiling for this encoding context (only called when GGML_METAL_OP_PROFILE is set)
+void ggml_metal_op_set_prof(ggml_metal_op_t ctx, struct ggml_metal_prof * prof, ggml_metal_cmd_buf_t cmd_buf);
 
 //
 // available ops:
