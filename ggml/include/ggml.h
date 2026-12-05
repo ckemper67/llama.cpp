@@ -353,6 +353,14 @@ extern "C" {
         GGML_OP_RMS_NORM_BACK,
         GGML_OP_GROUP_NORM,
         GGML_OP_L2_NORM,
+        GGML_OP_L2_CLIP,
+        GGML_OP_DEPTH_ATTN,
+        GGML_OP_SHORT_CONV,
+        GGML_OP_CONV_STATE_STORE,
+        GGML_OP_MOE_REDUCE,
+        GGML_OP_LOOP_CTRL_GATE,
+        GGML_OP_LOOP_CTRL_APPLY,
+        GGML_OP_REL_POS_MASK,
 
         GGML_OP_MUL_MAT,
         GGML_OP_MUL_MAT_ID,
@@ -475,6 +483,8 @@ extern "C" {
         GGML_GLU_OP_GEGLU_ERF,
         GGML_GLU_OP_GEGLU_QUICK,
         GGML_GLU_OP_SWIGLU_CLAMP,
+        GGML_GLU_OP_SITU,
+        GGML_GLU_OP_SIGMOID,
 
         GGML_GLU_OP_COUNT,
     };
@@ -1210,6 +1220,23 @@ extern "C" {
             float                 alpha,
             float                 limit);
 
+    // sigmoid(a) * b, e.g. a sigmoid output gate
+    GGML_API struct ggml_tensor * ggml_sigmoid_split(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b);
+
+    // situ(a, b) = beta*tanh(a/beta)*sigmoid(a) * linear_beta*tanh(b/linear_beta) (b as is for linear_beta <= 0)
+    // scale: optional F32 factor per row of a and b, or per expert indexed by ids [n_expert_used, n_tokens]
+    GGML_API struct ggml_tensor * ggml_situ_split(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * ids,
+            float                 beta,
+            float                 linear_beta);
+
     GGML_API struct ggml_tensor * ggml_swiglu_clamp(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -1261,6 +1288,86 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_l2_norm_inplace(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
+            float                 eps);
+
+    // scale each row down to an L2 norm of at most threshold:
+    // y = a*b, y * clamp(threshold / (|y| + eps), 0, 1) * post
+    // b: optional per-element scale broadcast over the rows of a; post: optional scalar per (ne2, ne3)
+    GGML_API struct ggml_tensor * ggml_l2_clip(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * post,
+            float                 threshold,
+            float                 eps);
+
+    // causal depthwise short convolution with a residual (Inkling-2): per channel c the input sequence is u =
+    // (past[:, c], cur[c, :]), and out[c, t] = scale * (cur[c, t] + sum_k w[k, c] u[t + k]
+    //                                            + sum_lag dynamic[lag, h(c), t] u[t + n_conv - 1 - lag])
+    // past: [n_conv - 1, n_channels, n_seqs], cur: [n_channels, n_seq_tokens, n_seqs], weight: [n_conv, n_channels],
+    // dynamic: input-dependent taps [n_conv, n_heads, n_seq_tokens*n_seqs] or NULL (channels split evenly over the heads)
+    // -> [n_channels, n_seq_tokens*n_seqs]
+    GGML_API struct ggml_tensor * ggml_short_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * dynamic,
+            float                 scale);
+
+    // write the trailing n_cols inputs of u = (past, cur) into dst [n_cols, n_channels, n_seqs]
+    GGML_API struct ggml_tensor * ggml_conv_state_store(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * dst);
+
+    // weighted sum of experts [n_embd, n_expert_used, n_tokens] with weights [1, n_expert_used, n_tokens]
+    // scale, ids: optional per-expert F32 scale [n_expert] and I32 indices [n_expert_used, n_tokens]
+    GGML_API struct ggml_tensor * ggml_moe_reduce(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * experts,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * ids);
+
+    // the message controller of a looped layer (Inkling-2 loop), in two steps:
+    // gate = down . (rms_norm(cur) ++ rms_norm(msg)), down: [2*n, rank], cur, msg: [n, n_tokens] -> [rank, n_tokens]
+    GGML_API struct ggml_tensor * ggml_loop_ctrl_gate(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * down,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * msg,
+            float                 eps);
+
+    // cur - tanh(forget . gate)*cur + tanh(gain . gate)*msg, gain, forget: [rank, n] -> [n, n_tokens]
+    GGML_API struct ggml_tensor * ggml_loop_ctrl_apply(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * gain,
+            struct ggml_tensor  * forget,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * msg);
+
+    // a KQ mask per head with a relative-position bias (Inkling-2): with d = rel_pos[j, t] and extent = bias->ne[1],
+    // out[j, t, h] = mask[j, t] + (d < extent ? bias[:, d] . r[:, h, t] : 0) - sinks[h, t]
+    // mask: [n_kv, n_tokens/n_stream, 1, n_stream] (F16 or F32), bias: [n_rel, extent], r: [n_rel, n_head, n_tokens],
+    // sinks: [n_head, n_tokens] or NULL, rel_pos: I32 [n_kv, n_tokens] -> [n_kv, n_tokens/n_stream, n_head, n_stream] of type
+    GGML_API struct ggml_tensor * ggml_rel_pos_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * bias,
+            struct ggml_tensor  * r,
+            struct ggml_tensor  * sinks,
+            struct ggml_tensor  * rel_pos,
+            enum   ggml_type      type);
+
+    GGML_API struct ggml_tensor * ggml_depth_attn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * states,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * query,
+            float                 scale,
             float                 eps);
 
     // a - x
