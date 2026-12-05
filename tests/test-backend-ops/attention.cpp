@@ -451,6 +451,10 @@ struct test_flash_attn_ext : public test_case {
                 } else {
                     init_tensor_kq_mask(t);
                 }
+            } else if (strcmp(t->name, "q") == 0 && getenv("TEST_FA_Q_RANGE")) {
+                // diagnostic: peaked score distributions (TEST_FA_Q_RANGE=a draws q from [-a, a])
+                const float a = atof(getenv("TEST_FA_Q_RANGE"));
+                init_tensor_uniform(t, -a, a);
             } else {
                 init_tensor_uniform(t);
             }
