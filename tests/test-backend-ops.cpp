@@ -16841,6 +16841,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
 
+    // Inkling-2-Mini projections and experts
+    for (auto [m, k] : std::initializer_list<std::pair<int64_t, int64_t>>{
+            {201024, 2304}, {3072, 2304}, {2304, 3072}, {1024, 2304}, {384, 2304}, {32, 2304}, {24, 2304}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+    }
+    for (int bs : {1, 512}) {
+        for (ggml_type type_a : {GGML_TYPE_MXFP8, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) { // NVFP4: in the NVFP4 perf cases above
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, bs, 2304));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, bs, 1152));
+        }
+    }
+
     // gpt-oss-20b
     for (int bs : {1, 4, 8, 512}) {
         for (ggml_type type_a : {GGML_TYPE_MXFP4}) {
