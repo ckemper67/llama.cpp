@@ -1,0 +1,24 @@
+# Private llama.cpp release manifest.
+#
+# release.sh builds release/<date> from the pin by merging the lines below in order.
+#   pin <tag>      the upstream commit every branch below is built on
+#   merge <branch> merge this local branch (must be based on the pin)
+#   ext            merge every local ext/pr-<n>-<slug> branch here, in PR number order.
+#                  No ext/ branch is a normal state: the line then does nothing.
+#   skip <branch>  leave this ext/ branch out of the release (it stays on disk)
+#
+# Order: generic base first, the model branches on it, independent features, third-party PRs,
+# diagnostics last (it touches the same Metal files as the tuning features).
+
+pin pin/2026-12-04
+
+merge feat/metal-opt
+merge feat/dsv4-metal
+merge feat/inkling2
+merge feat/disk-kv-cache
+merge feat/backend-async-events
+merge feat/dsv4-chat-template
+
+ext
+
+merge feat/diagnostics
