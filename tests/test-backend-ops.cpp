@@ -233,7 +233,8 @@ static void init_tensor_kq_mask_sparse(ggml_tensor * tensor, int64_t n_kv_max) {
     std::mt19937 gen(0x5A17);
     for (int64_t row = 0; row < nrows; ++row) {
         std::shuffle(order.begin(), order.end(), gen);
-        const int64_t count = n_kv_max - row % std::min<int64_t>(n_kv_max, 17);
+        int64_t count = n_kv_max - row % std::min<int64_t>(n_kv_max, 17);
+        if (getenv("TEST_FA_SPARSE_COUNT")) { count = std::min<int64_t>(count, atoi(getenv("TEST_FA_SPARSE_COUNT"))); } // diagnostic: fewer live keys than n_kv_max
         std::sort(order.begin(), order.begin() + count);
         for (int64_t i = 0; i < count; ++i) {
             data_f32[row*ne0 + order[i]] = -0.03125f * (1 + (i + row) % 7);
@@ -1614,6 +1615,9 @@ struct test_case {
             }
 
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
+            if (getenv("TEST_PRINT_ERR")) { // diagnostic: print every error, not only failures
+                printf("[err %s = %.3e] ", t1->name, err);
+            }
             if (err > ud->tc->max_err(ud->backend1)) {
                 printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
                 //for (int i = 0; i < (int) f1.size(); i++) {
@@ -11440,6 +11444,10 @@ struct test_flash_attn_ext : public test_case {
                 } else {
                     init_tensor_kq_mask(t);
                 }
+            } else if (strcmp(t->name, "q") == 0 && getenv("TEST_FA_Q_RANGE")) {
+                // diagnostic: peaked score distributions (TEST_FA_Q_RANGE=a draws q from [-a, a])
+                const float a = atof(getenv("TEST_FA_Q_RANGE"));
+                init_tensor_uniform(t, -a, a);
             } else {
                 init_tensor_uniform(t);
             }
@@ -17194,6 +17202,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  4096, 1, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,   512, 1, 4096, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  1030, 1, 1024, {1, 1}, {1, 1}));
+
+    // q8_0 mat-vec at one token, large projection shapes (a wide q up-projection and a long-K output projection)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32768, 1, 1024, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  4096, 1, 8192, {1, 1}, {1, 1}));
+
+    // decode: routed experts at one token (256 experts, top-6; gate/up iq2_xxs 4096 -> 2048, down q2_K 2048 -> 4096)
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 256, 6, false, 2048, 1, 4096));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K,    GGML_TYPE_F32, 256, 6, false, 4096, 1, 2048));
 
     // prompt batches: routed experts, gate/up (src1 broadcast over the 6 used experts) and down (one src1 row per
     // used expert, 6x larger), for both expert types
