@@ -911,13 +911,17 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     }
 }
 
-kernel void kernel_dsv4_hc_post_f32(
+// ADD: x is the sum of two tensors (x + x1), added here instead of by a separate ADD (DSV4: the MoE output plus
+// the shared expert); one float add, as in the binary-op kernel
+template <bool ADD>
+kernel void kernel_dsv4_hc_post_impl(
         constant ggml_metal_kargs_dsv4_hc_post & args,
         device const char * x,
         device const char * residual,
         device const char * post,
         device const char * comb,
         device       char * dst,
+        device const char * x1,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]],
@@ -952,7 +956,10 @@ kernel void kernel_dsv4_hc_post_f32(
         return;
     }
 
-    const float xv = *(device const float *) (x + i0*args.nb_x0 + it*args.nb_x1);
+    float xv = *(device const float *) (x + i0*args.nb_x0 + it*args.nb_x1);
+    if (ADD) {
+        xv += *(device const float *) (x1 + i0*args.nb_x0 + it*args.nb_x1);
+    }
     float result[hc];
     FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
         result[idst] = xv*post_reg[idst];
@@ -970,6 +977,11 @@ kernel void kernel_dsv4_hc_post_f32(
         *(device float *) (dst + i0*args.nb_d0 + idst*args.nb_d1 + it*args.nb_d2) = result[idst];
     }
 }
+
+typedef decltype(kernel_dsv4_hc_post_impl<false>) kernel_dsv4_hc_post_t;
+
+template [[host_name("kernel_dsv4_hc_post_f32")]]     kernel kernel_dsv4_hc_post_t kernel_dsv4_hc_post_impl<false>;
+template [[host_name("kernel_dsv4_hc_post_add_f32")]] kernel kernel_dsv4_hc_post_t kernel_dsv4_hc_post_impl<true>;
 
 constant bool FC_top_k_mask_has_score  [[function_constant(FC_TOP_K_MASK + 0)]];
 constant bool FC_top_k_mask_has_blocks [[function_constant(FC_TOP_K_MASK + 1)]];
