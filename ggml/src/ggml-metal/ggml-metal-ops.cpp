@@ -5267,8 +5267,8 @@ int ggml_metal_op_short_conv(ggml_metal_op_t ctx, int idx) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
-    const int n_fuse = 1;
-    const ggml_tensor * st = nullptr; // the CONV_STATE_STORE destination when the store is fused
+    const int n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_SHORT_CONV_CACHE);
+    const ggml_tensor * st = n_fuse > 1 ? ctx->node(idx + n_fuse - 1) : nullptr;
 
     const ggml_tensor * past    = op->src[0];
     const ggml_tensor * cur     = op->src[1];
