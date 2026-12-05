@@ -4677,6 +4677,89 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             use_sparse && // dense masked views: the vec kernel's block skipping is as fast (measured in-graph)
             !(getenv("GGML_METAL_FA_MQA") && atoi(getenv("GGML_METAL_FA_MQA")) == 0);
 
+        // the same for a prompt batch (DeepSeek-V4 CSA layers): kernel_flash_attn_ext_mqa_prefill_f16_dk512 reads
+        // each token's keys through its index list (GGML_METAL_FA_MQA_PREFILL=0 disables)
+        const bool use_mqa_prefill =
+            ne01 > 1 && ne00 == 512 && ne20 == 512 &&
+            op->src[1]->type == GGML_TYPE_F16 &&
+            op->src[1]->data == op->src[2]->data && nb11 == nb21 && nb10 == sizeof(ggml_fp16_t) &&
+            ne02 % 8 == 0 && ne12 == 1 && ne13 == 1 &&
+            has_mask && ne32 == 1 && ne33 == 1 && !has_rows && !has_bias && !has_scap &&
+            use_sparse && ne31 >= ne01 &&
+            !(getenv("GGML_METAL_FA_MQA_PREFILL") && atoi(getenv("GGML_METAL_FA_MQA_PREFILL")) == 0);
+
+        if (use_mqa_prefill) {
+            // a few tokens fill too few threadgroups (8 per token) and each walks the whole list: split the list so that the grid
+            // has about 256 threadgroups, merged by kernel_flash_attn_ext_mqa_reduce (GGML_METAL_FA_MQA_PREFILL_SPLIT=0 disables)
+            const bool split_ok = !(getenv("GGML_METAL_FA_MQA_PREFILL_SPLIT") && atoi(getenv("GGML_METAL_FA_MQA_PREFILL_SPLIT")) == 0);
+            const int  nwg      = split_ok && ne01 <= 32 ? std::max(1, std::min(16, 32/(int) ne01)) : 1;
+
+            GGML_ASSERT(nwg == 1 || (size_t) nwg*ne01*ne02*ne03*(ne20 + 2)*sizeof(float) <= ggml_metal_op_flash_attn_ext_extra_tmp(op));
+
+            ggml_metal_kargs_flash_attn_ext_mqa args = {
+                /*.ne02            =*/ ne02,
+                /*.ne03            =*/ ne03,
+                /*.nb02            =*/ nb02,
+                /*.nb03            =*/ nb03,
+                /*.ne11            =*/ n_kv_max_padded,
+                /*.ne_12_2         =*/ ne12,
+                /*.ne_12_3         =*/ ne13,
+                /*.nb11            =*/ nb11_attn,
+                /*.nb12            =*/ nb12_attn,
+                /*.nb13            =*/ nb13_attn,
+                /*.ne31            =*/ ne31,
+                /*.ne32            =*/ ne32,
+                /*.ne33            =*/ ne33,
+                /*.nb33            =*/ nb33,
+                /*.nrows           =*/ ne1*ne2*ne3, // rows of dst
+                /*.nwg             =*/ nwg,
+                /*.scale           =*/ scale,
+                /*.n_kv_max_padded =*/ n_kv_max_padded,
+                /*.has_sinks       =*/ has_sinks,
+                /*.nb01            =*/ nb01,
+                /*.nb31            =*/ nb31,
+                /*.ne01            =*/ ne01,
+            };
+
+            if (need_sync) {
+                ggml_metal_op_concurrency_reset(ctx);
+            }
+
+            auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_mqa_named(lib, "kernel_flash_attn_ext_mqa_prefill_f16_dk512");
+
+            // partial scores [4][16][8] (floats), probabilities [8][16] (halfs), rescale [8][8] (floats),
+            // key rows and mask values of the block, staged keys [16][512 + 8] (halfs)
+            const size_t smem = GGML_PAD(4*16*8*4 + 8*16*2 + 8*8*4 + 16*4 + 16*4 + 16*(512 + 8)*2, 16);
+            GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_k,    2);
+            ggml_metal_encoder_set_buffer  (enc, bid_src3, 3);
+            ggml_metal_encoder_set_buffer  (enc, bid_src4, 4);
+            ggml_metal_encoder_set_buffer  (enc, bid_idx,  5);
+            ggml_metal_encoder_set_buffer  (enc, nwg > 1 ? bid_tmp : bid_dst, 6);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, nwg*(ne02/8), ne01, ne03, 32, 4, 1);
+
+            if (nwg > 1) {
+                ggml_metal_op_concurrency_reset(ctx);
+
+                auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_mqa_named(lib, "kernel_flash_attn_ext_mqa_reduce");
+
+                ggml_metal_encoder_set_pipeline(enc, pipeline0);
+                ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
+                ggml_metal_encoder_set_buffer  (enc, bid_dst, 2);
+
+                ggml_metal_encoder_dispatch_threadgroups(enc, args.nrows, 1, 1, 128, 1, 1);
+            }
+
+            return 1;
+        }
+
         if (use_mqa) {
             if (need_sync) {
                 ggml_metal_op_concurrency_reset(ctx);
@@ -4712,6 +4795,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 /*.scale           =*/ scale,
                 /*.n_kv_max_padded =*/ n_kv_max_padded,
                 /*.has_sinks       =*/ has_sinks,
+                /*.nb01            =*/ nb01,
+                /*.nb31            =*/ nb31,
+                /*.ne01            =*/ ne01,
             };
 
             const size_t size_part = (size_t) 16*nrows*(ne20 + 2)*sizeof(float);
