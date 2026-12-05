@@ -348,6 +348,78 @@ static bool ggml_metal_fusion_check_snake(
     return types_ok && shape_ok && dim_ok && contig_ok && x_in_add == x;
 }
 
+// TOP_K + CONT + TOP_K_MASK without score, blocks or extra: only the set of picks reaches the mask, so
+// kernel_top_k_mask_select compares the scores against the k-th key instead of sorting them. The CONT is viewed
+// (reshaped) by the mask, so the subgraph check is done by hand: the top-k and its copy feed only the mask.
+// Not packed for the graph optimizer; the three nodes are adjacent anyway.
+static bool ggml_metal_fusion_check_top_k_mask_select(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return false;
+    }
+
+    // GGML_METAL_FUSION_TOP_K_MASK=0 disables (A/B)
+    static const bool enabled = !(getenv("GGML_METAL_FUSION_TOP_K_MASK") && atoi(getenv("GGML_METAL_FUSION_TOP_K_MASK")) == 0);
+    if (!enabled) {
+        return false;
+    }
+
+    const ggml_tensor * tk   = nodes[0];
+    const ggml_tensor * cont = nodes[1];
+    const ggml_tensor * tkm  = nodes[2];
+
+    const ggml_tensor * sc   = tk->src[0];
+    const ggml_tensor * mask = tkm->src[0];
+    const ggml_tensor * picks = tkm->src[1];
+
+    if (cont->src[0] != tk || picks == NULL || (picks != cont && picks->view_src != cont) ||
+        tkm->src[2] != NULL || tkm->src[3] != NULL || tkm->src[4] != NULL) {
+        return false;
+    }
+    if (sc->type != GGML_TYPE_F32 || tk->type != GGML_TYPE_I32 || cont->type != GGML_TYPE_I32 ||
+        (tkm->type != GGML_TYPE_F16 && tkm->type != GGML_TYPE_F32) || mask->type != tkm->type) {
+        return false;
+    }
+    // rows: one score row per dst row, the mask rows broadcast; no higher dims
+    const int64_t nrows = tkm->ne[1];
+    if (sc->ne[1] != nrows || ggml_nrows(sc) != nrows || tkm->ne[2] != 1 || tkm->ne[3] != 1 ||
+        mask->ne[2] != 1 || mask->ne[3] != 1 || mask->ne[0] != tkm->ne[0] || nrows % mask->ne[1] != 0 ||
+        tk->ne[1] != nrows || ggml_nelements(cont) != ggml_nelements(tk) ||
+        sc->nb[0] != sizeof(float) || mask->nb[0] != ggml_type_size(mask->type) || tkm->nb[0] != ggml_type_size(tkm->type)) {
+        return false;
+    }
+
+    // the top-k and its copy are used by the group only (the copy through one view)
+    const int i_tk   = node_idxs[idx + 0];
+    const int i_cont = node_idxs[idx + 1];
+    if ((tk->flags & GGML_TENSOR_FLAG_OUTPUT) || (cont->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        ggml_node_get_use_count(gf, i_tk) != 1 || ggml_node_get_use_count(gf, i_cont) != 1) {
+        return false;
+    }
+    if (picks != cont) {
+        int i_view = -1;
+        for (int i = i_cont + 1; i < node_idxs[idx + 2]; i++) {
+            if (gf->nodes[i] == picks) {
+                i_view = i;
+            }
+        }
+        if (i_view < 0 || (picks->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(gf, i_view) != 1) {
+            return false;
+        }
+    }
+
+    // the mask is allocated after the scores are dead and may reuse them: fused, it must not alias the scores it reads
+    return tkm->data && sc->data && mask->data &&
+        !ggml_metal_fusion_overlap(tkm, sc) && !ggml_metal_fusion_overlap(tkm, mask);
+}
+
 #define GGML_METAL_TOPK_MOE_MAX_EXPERTS 1024
 
 static const std::vector<ggml_op> ops_topk_moe = {
@@ -1010,6 +1082,7 @@ static const std::vector<ggml_op> ops_add_5 = { GGML_OP_ADD, GGML_OP_ADD, GGML_O
 static const std::vector<ggml_op> ops_add_6 = { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_add_7 = { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_OP_SQR, GGML_OP_MUL, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_top_k_mask_select = { GGML_OP_TOP_K, GGML_OP_CONT, GGML_OP_TOP_K_MASK };
 
 static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
 
@@ -1068,6 +1141,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_7, {}, false, ggml_metal_fusion_check_add_chain },
 
     { GGML_METAL_FUSION_SNAKE, ops_snake, {}, false, ggml_metal_fusion_check_snake },
+
+    { GGML_METAL_FUSION_TOP_K_MASK_SELECT, ops_top_k_mask_select, {}, true, ggml_metal_fusion_check_top_k_mask_select },
 
     { GGML_METAL_FUSION_GDN_CACHE, ops_gdn_cache, {}, true, ggml_metal_fusion_check_gdn_cache },
 
