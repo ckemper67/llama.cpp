@@ -565,6 +565,60 @@ typedef struct {
 } ggml_metal_kargs_flash_attn_ext_vec_reduce;
 
 typedef struct {
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne11;
+    int32_t  ne_12_2;
+    int32_t  ne_12_3;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    int32_t  ne31;
+    int32_t  ne32;
+    int32_t  ne33;
+    uint64_t nb33;
+    int32_t  nrows;
+    int32_t  nwg;
+    float    scale;
+    int32_t  n_kv_max_padded;
+    int32_t  has_sinks;
+    uint64_t nb01;
+    uint64_t nb31;
+    int32_t  ne01;
+} ggml_metal_kargs_flash_attn_ext_mqa;
+
+typedef struct {
+    int32_t  ne0;
+    int32_t  ne1;
+    uint64_t nb01; // x row stride (bytes)
+    float    s;
+    float    c;
+} ggml_metal_kargs_hc_gate;
+
+typedef struct {
+    int32_t  ne00; // K: norm row width = matrix row width
+    int32_t  ne01; // N: matrix rows (outputs), <= 32
+    uint64_t nb01; // matrix row stride (bytes)
+    float    eps;
+    int32_t  nrows; // rows of x (tokens), <= 8
+} ggml_metal_kargs_rms_norm_mul_mv;
+
+typedef struct {
+    int32_t  d;
+    int32_t  n_blocks;
+    int32_t  n_state;
+    int32_t  n_cur;
+    int32_t  ratio;
+    int32_t  overlap;
+    uint64_t nb_ks;
+    uint64_t nb_kc;
+    uint64_t nb_ss;
+    uint64_t nb_sc;
+} ggml_metal_kargs_dsv4_comp_pool;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne02;
     uint64_t nb01;
@@ -1479,6 +1533,19 @@ typedef struct {
     uint64_t nb_d1;
     float    scale;
 } ggml_metal_kargs_dsv4_hc_pre;
+
+typedef struct {
+    int32_t  n_embd;
+    int32_t  ne00_t; // n_embd/4, float4 per thread
+    uint64_t nb_x0;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_w0;
+    uint64_t nb_w1;
+    uint64_t nb_d1;
+    float    scale;  // DSV4_HC_PRE scale
+    float    eps;    // RMS_NORM eps
+} ggml_metal_kargs_dsv4_hc_pre_norm;
 
 typedef struct {
     int32_t  n_embd;
