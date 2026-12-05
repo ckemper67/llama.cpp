@@ -16774,6 +16774,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, n_tokens, 8192, {1, 1}, {1, 1}));
     }
 
+    // DSV4 decode attention: one token, 64 query heads on 1 KV head (MQA), head size 512, K == V
+    for (int64_t kv : {160, 640, 1024}) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                        GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+    }
+
     // DSV4 prompt attention, CSA layers: 64 query heads on 1 KV head, per token key lists of up to 640 (ub 2048) / 384 (ub 512)
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 2560, 2048, true, true, 0.0f, 0.0f, GGML_PREC_F32,
                                                     GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 640));
