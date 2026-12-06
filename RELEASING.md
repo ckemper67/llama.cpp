@@ -123,9 +123,10 @@ request, e.g. `"model": "qwen-4-35B"` (verified on the release build: answers, M
 - Delegation that worked: Haiku for mechanical read-only censuses, Sonnet for scoped ports, Opus for
   the hard ports; the main session verifies every report itself (tips, hygiene, its own suite run).
 
-## Open items (see the plan file for the live list)
+## Open items
 
-Model smoke run and tag for release-2026-12-05; dead `kernel_depth_attn_fused` on feat/inkling2
-(remove or enable); NVFP4 scale fold inactive since upstream `a38695013`; hc-mix fusion default on
-dsv4-metal; rename the named-pipeline helper to a generic name; diagnostics `graph_idx()` vs
-`node_idx()`; idle-GPU re-measure of Inkling and DSV4; old local branches not on the fork.
+The open decisions and the backlog are in `~/work/llama-private-release-plan.md` (sections 4 and 5), not here. Two things
+are specific to the release procedure and easy to forget: the release check must run the whole of ctest (a fix that passed
+the Metal suite and graph-optimize still broke test-llama-context under GGML_SCHED_DEBUG_REALLOC=1), and the model smoke
+run is not part of release.sh check (set LLAMACPP_TEST_MODELFILE for the ctest model tests; the Inkling and DSV4 greedy and
+speed comparisons against the pin are in releases/smoke-*/).
