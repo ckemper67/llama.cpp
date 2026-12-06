@@ -1,0 +1,2 @@
+| inkling2_loop ?B NVFP4         |  17.66 GiB |    26.07 B | MTL,BLAS   |      16 |           pp512 |        776.55 ± 3.48 |
+| inkling2_loop ?B NVFP4         |  17.66 GiB |    26.07 B | MTL,BLAS   |      16 |           tg128 |         46.08 ± 0.40 |

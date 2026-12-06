@@ -1,0 +1,20 @@
+NVFP4 scale pass on Inkling-2-Mini (release/2026-12-05 = 62049dbfe, M1 Ultra, router stopped, no other llama processes)
+
+Experiment: throwaway build of the release with GGML_METAL_EXP_SKIP_SCALE=1 making ggml_metal_op_mul_mat_scale return at once.
+The output is wrong, the timing shows the most that fusing the scale into the mat-vec epilogue could recover.
+llama-bench -p 512 -n 128 -r 3, three rounds interleaved (base / no scale pass):
+  tg128  base 44.97 44.76 44.11   (mean 44.6)     no scale pass 46.08 45.31 46.17  (mean 45.9)     +1.3 tok/s, +2.8 percent
+  pp512  base 794.0 792.4 790.0                    no scale pass 776.6 767.0 777.3  (lower: not explained, probably noise or
+         the unscaled kernels timing differently; not a speed-up either way)
+Reference: build C (owner's original branch) tg128 49.7 -> gap to the release 5.1 tok/s (about 2.3 ms per token).
+So the scale pass explains about a quarter of the gap at most (about 0.6 ms of the 2.3 ms).
+
+GGML_METAL_OP_PROFILE=1, 48 decode graphs, 29.55 ms/graph of timed encoders (encoders timed one by one, so larger than the real token time):
+  MUL_MAT bf16            25.7 percent   21.9 us avg   454 GB/s      <- far below the M1 Ultra bandwidth: a lead of its own
+  MUL_MAT_ID nvfp4        23.1 percent   gate_up 84.1 us, down 63.8 us per call, 48 layers   (the scale pass is inside these)
+  DEPTH_ATTN              8.3 percent
+  SHORT_CONV              5.8, RMS_NORM 5.5, LOOP_CTRL_GATE 4.6, L2_CLIP 4.0, LOOP_CTRL_APPLY 3.9, FLASH_ATTN_EXT 3.8 percent
+  routing weights: SCALE+7 ffn_moe_weights_scaled 11.3 us and ADD+7 ffn_moe_out 7.8 us per layer (the pieces the old fold + MOE_REDUCE merged)
+Not measured here: the owner's #56 LUT kernel in this graph (earlier op-level numbers, h6: MUL_MAT_ID n=1 45.7 / 30.7 us against 72.8 / 55.6 us
+for upstream's kernel; at 48 layers that would be about 3 ms per token, more than the whole gap, so it must be tested in place).
+Raw: bench-*.txt, profile.txt, dispatch.txt in this directory.

@@ -2,3 +2,7 @@ releases/build-*.log
 releases/check-*/
 releases/smoke-*/pin-*.log
 releases/smoke-*/*.err
+releases/nvfp4-*/build.log
+releases/nvfp4-*/configure.log
+releases/nvfp4-*/dispatch*.txt
+releases/nvfp4-*/profile-out.txt
