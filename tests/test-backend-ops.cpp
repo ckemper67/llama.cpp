@@ -14362,8 +14362,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP8, GGML_TYPE_F32, 8, 2, false, 64, 32, 1152));
 
-    // MXFP8 and F8_E4M3 mat-vec with a row count that is not a multiple of the rows per simdgroup (partial row group)
-    for (ggml_type type : {GGML_TYPE_MXFP8, GGML_TYPE_F8_E4M3}) {
+    // MXFP8, F8_E4M3 and NVFP4 mat-vec with a row count that is not a multiple of the rows per simdgroup (partial row group)
+    for (ggml_type type : {GGML_TYPE_MXFP8, GGML_TYPE_F8_E4M3, GGML_TYPE_NVFP4}) {
         for (int64_t m : {1, 3, 17, 33, 50}) {
             for (int64_t k : {256, 1152}) {
                 for (int64_t n : {1, 4, 8}) {
