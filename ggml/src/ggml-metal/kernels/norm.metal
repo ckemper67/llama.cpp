@@ -459,9 +459,9 @@ kernel void kernel_rel_pos_mask(
     device const float * bias = (device const float *) (src1 + (in_range ? d : 0)*args.nb11);
 
     float bv[16];
-    if (staged) {
+    if (staged && in_range) {
         for (int k = 0; k < 16; k++) {
-            bv[k] = in_range ? bias[k] : 0.0f;
+            bv[k] = bias[k];
         }
     }
 
@@ -471,13 +471,14 @@ kernel void kernel_rel_pos_mask(
 
     for (int h = 0; h < args.n_head; h++) {
         float b = 0.0f;
-        if (staged) {
-            // out of range: bv is zero, b stays zero
+        if (!in_range) {
+            // b stays zero
+        } else if (staged) {
             threadgroup const float * rv = rs + h*16;
             for (int k = 0; k < 16; k++) {
                 b += bv[k]*rv[k];
             }
-        } else if (in_range) {
+        } else {
             device const float * rv = (device const float *) (src2 + h*args.nb21 + t*args.nb22);
             for (int k = 0; k < args.n_rel; k++) {
                 b += bias[k]*rv[k];
