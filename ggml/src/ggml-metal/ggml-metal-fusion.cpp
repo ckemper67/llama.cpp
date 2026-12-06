@@ -258,6 +258,11 @@ static bool ggml_metal_fusion_check_gdn_cache(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
+    // GGML_METAL_NO_GDN_FUSE=1 (measurement): disable this fusion to isolate the cost of the GDN state write-through
+    static const bool no_gdn_fuse = getenv("GGML_METAL_NO_GDN_FUSE") != nullptr;
+    if (no_gdn_fuse) {
+        return false;
+    }
     GGML_UNUSED(fusion);
     GGML_UNUSED(gf);
     GGML_UNUSED(node_idxs);
