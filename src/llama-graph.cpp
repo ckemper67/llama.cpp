@@ -1981,8 +1981,9 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * cur, // ggml_tensor * b
           ggml_tensor * ids,
           ggml_tensor * slots,
-                 bool   cached) const {
-    ggml_tensor * w_s = get_weight_scale(w);
+                 bool   cached,
+                 bool   apply_scale) const {
+    ggml_tensor * w_s = apply_scale ? get_weight_scale(w) : nullptr;
     ggml_tensor * x_s = get_input_scale(w);
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
@@ -2604,6 +2605,27 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(cur, "ffn_moe_weighted", il);
     }
 
+    // per-expert scales folded where they commute, off the critical path: down's into the router weights, gate_up's
+    // into SITU; not with the MoE cache (experts selected by slots), biases, post-expert norms or LoRA in between
+    auto has_lora = [&](ggml_tensor * w) {
+        for (const auto & lora : *loras) {
+            if (lora.first->get_weight(w)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    // only a scale of one value per expert ([n_expert]) folds; a single value or one per output row does not, and
+    // neither does the scale of a type that needs it inside MUL_MAT_ID (ggml_needs_scale, e.g. NVFP4)
+    auto expert_scale = [&](ggml_tensor * w) -> ggml_tensor * {
+        ggml_tensor * s = w ? get_weight_scale(w) : nullptr;
+        return s && !ggml_needs_scale(w->type) && s->ne[0] == w->ne[2] && ggml_nelements(s) == w->ne[2] ? s : nullptr;
+    };
+    const bool fold_down_s = cache.slots == nullptr && !down_exps_b && !post_exp_norm && !weight_before_ffn &&
+                             expert_scale(down_exps) && !has_lora(down_exps);
+    const bool fold_gu_s   = cache.slots == nullptr && gate_up_exps && !gate_up_exps_b && type_op == LLM_FFN_SITU &&
+                             expert_scale(gate_up_exps) && !has_lora(gate_up_exps);
+
     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
     // ids are the selected experts, for the biases and scales
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
@@ -2611,7 +2633,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
-            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached); // [n_ff*2, n_expert_used, n_tokens]
+            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached, !fold_gu_s); // [n_ff*2, n_expert_used, n_tokens]
             cb(gate_up, "ffn_moe_gate_up", il);
 
             if (gate_up_exps_b) {
@@ -2687,12 +2709,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     const float beta = hparams.situ_beta;
                     const float lb   = hparams.situ_linear_beta;
 
-                    ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
-                    act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
-                    if (lb > 0.0f) {
-                        up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
-                    }
-                    cur = ggml_mul(ctx0, act, up);
+                    cur = ggml_situ_split(ctx0, cur, up, fold_gu_s ? expert_scale(gate_up_exps) : nullptr, fold_gu_s ? ids : nullptr, beta, lb);
                     cb(cur, "ffn_moe_situ", il);
                 } break;
             case LLM_FFN_GELU:
@@ -2745,7 +2762,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, !fold_down_s); // [n_embd, n_expert_used, n_tokens]
         cb(experts, "ffn_moe_down", il);
 
         if (amax_src1.scale_s) {
@@ -2782,6 +2799,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
         experts = ggml_mul(ctx0, experts, norm_w);
         cb(experts, "ffn_moe_post_exp_norm", il);
+    }
+
+    if (fold_down_s) {
+        ggml_tensor * moe_out = ggml_moe_reduce(ctx0, experts, weights, expert_scale(down_exps), selected_experts);
+        cb(moe_out, "ffn_moe_out", il);
+        return moe_out;
     }
 
     if (!weight_before_ffn) {
@@ -4556,6 +4579,26 @@ ggml_tensor * llm_graph_context::build_attn(
 
     return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, attn_mask.raw, nullptr,
             sinks, nullptr, kq_scale, il, bias, bias_idxs);
+}
+
+ggml_tensor * llm_graph_context::build_attn_rel_mask(
+        llm_graph_input_mem_hybrid_iswa_rel * inp,
+        ggml_tensor * wo,
+        ggml_tensor * wo_b,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * kq_mask,
+        ggml_tensor * sinks,
+            float     kq_scale,
+            int       il) const {
+    auto * inp_attn = inp->get_attn();
+
+    GGML_ASSERT((hparams.is_swa(il) ? inp_attn->self_attn_mask_swa : inp_attn->self_attn_mask).rows == nullptr);
+    GGML_ASSERT(kq_mask->type == (cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32));
+    cb(kq_mask, "kq_mask_rel_pos", il);
+
+    return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, nullptr, sinks, nullptr, kq_scale, il);
 }
 
 void llm_graph_context::build_dense_out(

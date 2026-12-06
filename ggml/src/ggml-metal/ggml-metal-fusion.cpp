@@ -312,6 +312,31 @@ static bool ggml_metal_fusion_check_gdn_cache(
     return true;
 }
 
+// SHORT_CONV + CONV_STATE_STORE is never fused. kernel_short_conv_f32 (one thread per channel and token) writes the new state from the
+// thread of the last token of a sequence, while the threads of its other tokens still read the past, which is a view of the cell the
+// state goes to, and nothing orders the write after those reads: with more than one token per sequence that is a race (under GPU load
+// the tokens of a batch got a wrong conv input and the logits were off by up to 6e-3). The decision cannot depend on the token count
+// either: the fusion table feeds the allocation dependencies, so a prefill graph and a decode graph would get different allocation
+// plans and the scheduler would reallocate when the batch type switches (GGML_SCHED_DEBUG_REALLOC aborts on that). The two ops, with
+// a barrier between them, are the pattern of upstream's ssm_conv. A race-free kernel would let one thread own the state of a channel
+// and loop over the tokens, as gated_delta_net does; then the check can return true again, for every shape.
+static bool ggml_metal_fusion_check_short_conv_cache(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(nodes);
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+    GGML_UNUSED(mode);
+
+    return false;
+}
+
 // MUL + SIN + SQR + MUL + ADD (snake activation)
 static bool ggml_metal_fusion_check_snake(
         const ggml_metal_fusion       * fusion,
@@ -1308,7 +1333,8 @@ static const std::vector<ggml_op> ops_rms_norm_mul_mv = { GGML_OP_RMS_NORM, GGML
 
 static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
 
-static const std::vector<ggml_op> ops_ssm_conv_silu = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
+static const std::vector<ggml_op> ops_ssm_conv_silu    = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
+static const std::vector<ggml_op> ops_short_conv_cache = { GGML_OP_SHORT_CONV, GGML_OP_CONV_STATE_STORE };
 
 static const std::vector<ggml_op> ops_moe_reduce_2 = {
     GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_ADD
@@ -1399,7 +1425,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_7, {}, true, ggml_metal_fusion_check_moe_reduce },
     { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_8, {}, true, ggml_metal_fusion_check_moe_reduce },
 
-    { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
+    { GGML_METAL_FUSION_SSM_CONV_SILU,    ops_ssm_conv_silu,    {},  false, ggml_metal_fusion_check_ssm_conv_silu },
+    { GGML_METAL_FUSION_SHORT_CONV_CACHE, ops_short_conv_cache, {0}, true,  ggml_metal_fusion_check_short_conv_cache },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD,  ops_mul_mat_add,  {}, false, ggml_metal_fusion_check_mul_mat_add },
     { GGML_METAL_FUSION_MUL_MAT_CONT, ops_mul_mat_cont, {}, true,  ggml_metal_fusion_check_mul_mat_cont },

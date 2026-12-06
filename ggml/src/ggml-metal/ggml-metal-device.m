@@ -1672,7 +1672,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_GLU_OP_GEGLU_ERF:
                 case GGML_GLU_OP_GEGLU_QUICK:
                 case GGML_GLU_OP_SWIGLU_CLAMP:
-                    return ggml_is_contiguous_1(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
+                case GGML_GLU_OP_SIGMOID:
+                case GGML_GLU_OP_SITU:
+                    return (op->src[1] == NULL || ggml_is_contiguous_1(op->src[1])) &&
+                        (op->src[2] == NULL || ggml_is_contiguous(op->src[2])) &&
+                        (op->src[3] == NULL || op->src[3]->nb[0] == sizeof(int32_t)) &&
+                        ggml_is_contiguous_1(op->src[0]) &&
+                        (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
                default:
                     return false;
             }
@@ -1745,6 +1751,34 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_SOFT_MAX:
         case GGML_OP_L2_NORM:
             return has_simdgroup_reduction && ggml_is_contiguous_rows(op->src[0]);
+        case GGML_OP_REL_POS_MASK:
+            // the bias table column in threadgroup memory; contiguous r, sinks, rel_pos rows and the mask / dst rows
+            return op->src[1]->ne[1] <= GGML_METAL_REL_POS_MASK_MAX_EXTENT && op->src[1]->nb[0] == sizeof(float) &&
+                op->src[2]->nb[0] == sizeof(float) && ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op) &&
+                (op->src[3] == NULL || ggml_is_contiguous(op->src[3])) && op->src[4]->nb[0] == sizeof(int32_t);
+        case GGML_OP_LOOP_CTRL_GATE:
+            return has_simdgroup_reduction && ggml_is_contiguous_rows(op->src[1]) && ggml_is_contiguous_rows(op->src[2]);
+        case GGML_OP_LOOP_CTRL_APPLY:
+            return ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[3]) && ggml_is_contiguous_rows(op->src[4]);
+        case GGML_OP_SHORT_CONV:
+            return op->src[1]->nb[0] == sizeof(float) && ggml_is_contiguous_rows(op);
+        case GGML_OP_CONV_STATE_STORE:
+            return op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) && op->nb[0] == sizeof(float);
+        case GGML_OP_MOE_REDUCE:
+            return op->src[0]->ne[1] >= 1 && op->src[0]->ne[1] <= 64 &&
+                ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op) &&
+                (op->src[2] == NULL || (ggml_is_contiguous(op->src[2]) && op->src[3]->nb[0] == sizeof(int32_t)));
+        case GGML_OP_DEPTH_ATTN:
+            // the states' and the queries' rows contiguous, at most the kernel's states and queries
+            return has_simdgroup_reduction && ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1]) &&
+                op->src[1]->ne[1] <= GGML_METAL_DEPTH_ATTN_MAX_QUERY &&
+                (op->src[2] == NULL || (ggml_is_contiguous_rows(op->src[2]) && op->src[2]->ne[1] + 1 <= GGML_METAL_DEPTH_ATTN_MAX_STATES)) &&
+                ggml_is_contiguous_rows(op);
+        case GGML_OP_L2_CLIP:
+            return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]) &&
+                ggml_is_contiguous_rows(op) &&
+                (op->src[1] == NULL || (op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[1]))) &&
+                (op->src[2] == NULL || (op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[2])));
         case GGML_OP_GROUP_NORM:
             return has_simdgroup_reduction &&
                 op->src[0]->type == GGML_TYPE_F32 &&

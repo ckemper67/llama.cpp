@@ -333,6 +333,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_glu(ggml_metal_l
                 case GGML_GLU_OP_GEGLU_ERF:    op_str = "geglu_erf";    break;
                 case GGML_GLU_OP_GEGLU_QUICK:  op_str = "geglu_quick";  break;
                 case GGML_GLU_OP_SWIGLU_CLAMP: op_str = "swiglu_clamp"; break;
+                case GGML_GLU_OP_SITU:         op_str = "situ";         break;
+                case GGML_GLU_OP_SIGMOID:      op_str = "sigmoid";      break;
                 default: GGML_ABORT("fatal error");
             } break;
         default: GGML_ABORT("fatal error");
@@ -2537,6 +2539,117 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm(ggml_met
 
     res.c4   = is_c4;
     res.smem = 32*sizeof(float);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_clip(ggml_metal_library_t lib, const ggml_tensor * op) {
+    assert(op->op == GGML_OP_L2_CLIP);
+
+    char base[256];
+    char name[256];
+
+    const bool is_c4 = op->src[0]->ne[0] % 4 == 0;
+
+    snprintf(base, 256, "kernel_l2_clip_%s%s", ggml_type_name(op->src[0]->type), is_c4 ? "_4" : "");
+    snprintf(name, 256, "%s", base);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+    }
+
+    res.c4   = is_c4;
+    res.smem = 32*sizeof(float);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_pos_mask(ggml_metal_library_t lib, const ggml_tensor * op) {
+    assert(op->op == GGML_OP_REL_POS_MASK);
+
+    char base[256];
+    char name[256];
+
+    snprintf(base, 256, "kernel_rel_pos_mask_%s_%s", ggml_type_name(op->src[0]->type), ggml_type_name(op->type));
+    snprintf(name, 256, "%s", base);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_loop_ctrl(ggml_metal_library_t lib, const ggml_tensor * op) {
+    assert(op->op == GGML_OP_LOOP_CTRL_GATE || op->op == GGML_OP_LOOP_CTRL_APPLY);
+
+    char base[256];
+    char name[256];
+
+    // gate: float4 over the rows of n; apply: scalar, its lanes split the rank
+    const bool is_c4 = op->op == GGML_OP_LOOP_CTRL_GATE && op->src[1]->ne[0] % 4 == 0;
+
+    snprintf(base, 256, "kernel_loop_ctrl_%s_f32%s", op->op == GGML_OP_LOOP_CTRL_GATE ? "gate" : "apply", is_c4 ? "_4" : "");
+    snprintf(name, 256, "%s", base);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+    }
+
+    res.c4 = is_c4;
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_short_conv(ggml_metal_library_t lib, const ggml_tensor * op) {
+    assert(op->op == GGML_OP_SHORT_CONV);
+    GGML_UNUSED(op);
+
+    const char * name = "kernel_short_conv_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_state_store(ggml_metal_library_t lib, const ggml_tensor * op) {
+    assert(op->op == GGML_OP_CONV_STATE_STORE);
+    GGML_UNUSED(op);
+
+    const char * name = "kernel_conv_state_store_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_attn(ggml_metal_library_t lib, const ggml_tensor * op, int mode) {
+    assert(op->op == GGML_OP_DEPTH_ATTN);
+
+    char base[256];
+    char name[256];
+
+    const bool is_c4 = op->ne[0] % 4 == 0;
+    const char * sub = mode == 2 ? "fused" : (mode == 1 ? "apply" : "scores");
+
+    snprintf(base, 256, "kernel_depth_attn_%s_f32%s", sub, is_c4 ? "_4" : "");
+    snprintf(name, 256, "%s", base);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+    }
+
+    res.c4 = is_c4;
 
     return res;
 }
