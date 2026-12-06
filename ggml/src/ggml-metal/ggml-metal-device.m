@@ -11,6 +11,8 @@
 #include <Metal/Metal.h>
 
 #include <stdatomic.h>
+#include <mach/mach_time.h>
+#include <unistd.h>
 
 #ifndef TARGET_OS_VISION
 #define TARGET_OS_VISION 0
@@ -839,6 +841,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
 struct ggml_metal_encoder {
     id<MTLComputeCommandEncoder> obj;
+    id<MTLFence> fence; // GGML_METAL_OP_PROFILE only (ggml_metal_encoder_init_sampled), nil otherwise
 };
 
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
@@ -904,7 +907,170 @@ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
 }
 
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
+    if (encoder->fence) {
+        [encoder->obj updateFence:encoder->fence];
+    }
     [encoder->obj endEncoding];
+}
+
+//
+// GPU timestamp sampling (GGML_METAL_OP_PROFILE)
+//
+
+struct ggml_metal_counter_buf {
+    id<MTLCounterSampleBuffer> obj;
+    int n_pairs;
+};
+
+struct ggml_metal_fence {
+    id<MTLFence> obj;
+};
+
+ggml_metal_counter_buf_t ggml_metal_counter_buf_init(ggml_metal_device_t dev, int n_pairs) {
+    id<MTLDevice> device = ggml_metal_device_get_obj(dev);
+
+    if (![device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+        GGML_LOG_WARN("%s: the device does not support counter sampling at stage boundaries\n", __func__);
+        return NULL;
+    }
+
+    id<MTLCounterSet> ts_set = nil;
+    for (id<MTLCounterSet> cs in device.counterSets) {
+        if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+            ts_set = cs;
+            break;
+        }
+    }
+    if (ts_set == nil) {
+        GGML_LOG_WARN("%s: the device has no timestamp counter set\n", __func__);
+        return NULL;
+    }
+
+    MTLCounterSampleBufferDescriptor * desc = [MTLCounterSampleBufferDescriptor new];
+    desc.counterSet  = ts_set;
+    desc.storageMode = MTLStorageModeShared;
+    desc.sampleCount = 2*n_pairs;
+
+    NSError * error = nil;
+    id<MTLCounterSampleBuffer> obj = [device newCounterSampleBufferWithDescriptor:desc error:&error];
+    [desc release];
+    if (obj == nil) {
+        GGML_LOG_WARN("%s: failed to create a counter sample buffer of %d samples: %s\n", __func__, 2*n_pairs,
+                error ? [[error localizedDescription] UTF8String] : "unknown error");
+        return NULL;
+    }
+
+    ggml_metal_counter_buf_t res = calloc(1, sizeof(struct ggml_metal_counter_buf));
+    res->obj     = obj; // owned (new...)
+    res->n_pairs = n_pairs;
+
+    return res;
+}
+
+void ggml_metal_counter_buf_free(ggml_metal_counter_buf_t buf) {
+    if (!buf) {
+        return;
+    }
+    [buf->obj release];
+    free(buf);
+}
+
+int ggml_metal_counter_buf_capacity(ggml_metal_counter_buf_t buf) {
+    return buf ? buf->n_pairs : 0;
+}
+
+bool ggml_metal_counter_buf_resolve(ggml_metal_counter_buf_t buf, int n_pairs, uint64_t * out_ticks) {
+    if (!buf || n_pairs <= 0 || n_pairs > buf->n_pairs) {
+        return false;
+    }
+
+    @autoreleasepool {
+        NSData * data = [buf->obj resolveCounterRange:NSMakeRange(0, (NSUInteger) n_pairs*2)];
+        if (data == nil) {
+            return false;
+        }
+
+        const MTLCounterResultTimestamp * r = (const MTLCounterResultTimestamp *) data.bytes;
+
+        for (int i = 0; i < n_pairs; i++) {
+            const uint64_t t0 = r[2*i + 0].timestamp;
+            const uint64_t t1 = r[2*i + 1].timestamp;
+
+            // a pair can be invalid (MTLCounterErrorValue), e.g. when the driver could not take the sample
+            if (t0 == MTLCounterErrorValue || t1 == MTLCounterErrorValue || t1 < t0) {
+                out_ticks[i] = 0;
+                continue;
+            }
+
+            out_ticks[i] = t1 - t0;
+        }
+    }
+
+    return true;
+}
+
+double ggml_metal_device_gpu_ticks_per_ns(ggml_metal_device_t dev) {
+    id<MTLDevice> device = ggml_metal_device_get_obj(dev);
+
+    // the unit of the GPU timestamps is not documented, so measure it: two GPU timestamps 50 ms apart against
+    // mach_absolute_time converted to ns. the CPU timestamp of sampleTimestamps is not used: its unit is not
+    // documented either (taking it for mach ticks gave a 41.7x error on M1 Ultra / macOS 26)
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+
+    MTLTimestamp cpu0 = 0, gpu0 = 0;
+    MTLTimestamp cpu1 = 0, gpu1 = 0;
+    const uint64_t mach0 = mach_absolute_time();
+    [device sampleTimestamps:&cpu0 gpuTimestamp:&gpu0];
+    usleep(50*1000);
+    [device sampleTimestamps:&cpu1 gpuTimestamp:&gpu1];
+    const uint64_t mach1 = mach_absolute_time();
+
+    const double cpu_ns    = (double) (mach1 - mach0)*(double) tb.numer/(double) tb.denom;
+    const double gpu_ticks = (double) (gpu1 - gpu0);
+
+    return (cpu_ns > 0.0 && gpu_ticks > 0.0) ? gpu_ticks/cpu_ns : 1.0;
+}
+
+ggml_metal_fence_t ggml_metal_fence_init(ggml_metal_device_t dev) {
+    id<MTLDevice> device = ggml_metal_device_get_obj(dev);
+
+    ggml_metal_fence_t res = calloc(1, sizeof(struct ggml_metal_fence));
+    res->obj = [device newFence];
+
+    return res;
+}
+
+void ggml_metal_fence_free(ggml_metal_fence_t fence) {
+    if (!fence) {
+        return;
+    }
+    [fence->obj release];
+    free(fence);
+}
+
+ggml_metal_encoder_t ggml_metal_encoder_init_sampled(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent,
+        ggml_metal_fence_t fence, ggml_metal_counter_buf_t buf, int pair_idx) {
+    ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
+
+    id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+
+    MTLComputePassDescriptor * desc = [MTLComputePassDescriptor computePassDescriptor];
+    desc.dispatchType = concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+    if (buf) {
+        GGML_ASSERT(pair_idx >= 0 && pair_idx < buf->n_pairs);
+        desc.sampleBufferAttachments[0].sampleBuffer              = buf->obj;
+        desc.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2*pair_idx;
+        desc.sampleBufferAttachments[0].endOfEncoderSampleIndex   = 2*pair_idx + 1;
+    }
+
+    res->obj = [cmd_buf computeCommandEncoderWithDescriptor:desc];
+    [res->obj retain];
+
+    res->fence = fence->obj;
+    [res->obj waitForFence:res->fence];
+
+    return res;
 }
 
 struct ggml_metal_device {
