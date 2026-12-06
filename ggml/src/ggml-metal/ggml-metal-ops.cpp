@@ -3515,7 +3515,13 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         ggml_metal_op_concurrency_reset(ctx);
 
         {
-            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op, src1_f16 ? GGML_TYPE_F16 : op->src[1]->type, src1_sorted);
+            static const bool scale_fuse_disabled = getenv("GGML_METAL_MUL_MM_ID_SCALE_FUSE_DISABLE") != nullptr;
+
+            // the weight scale (NVFP4, FP8) is multiplied into the rows the kernel stores, instead of the separate pass
+            const ggml_tensor * scale = ggml_get_src_scale(op, 0);
+
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op, src1_f16 ? GGML_TYPE_F16 : op->src[1]->type, src1_sorted,
+                    scale != nullptr && !scale_fuse_disabled);
 
             ggml_metal_kargs_mul_mm_id args = {
                 /*.ne00  =*/ ne00,
@@ -3542,6 +3548,17 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_tpe,  3);
             ggml_metal_encoder_set_buffer  (enc, bid_ids,  4);
             ggml_metal_encoder_set_buffer  (enc, bid_dst,  5);
+
+            // always bound: the kernel declares them, they are only read when the pipeline fuses the scale
+            const ggml_metal_kargs_mul_mv_scale sargs = pipeline.fuse_scale ? ggml_metal_op_mul_mv_scale_strides(op, scale) :
+                ggml_metal_kargs_mul_mv_scale { 0, 0 };
+
+            ggml_metal_encoder_set_buffer(enc, pipeline.fuse_scale ? ggml_metal_get_buffer_id(scale) : bid_dst, 6);
+            ggml_metal_encoder_set_bytes (enc, (void *) &sargs, sizeof(sargs), 7);
+
+            if (pipeline.fuse_scale) {
+                ctx->scale_fused = true;
+            }
 
             const size_t smem = pipeline.smem;
 

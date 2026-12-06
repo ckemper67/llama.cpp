@@ -9,6 +9,7 @@ constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
 constant bool FC_mul_mm_id_sorted [[function_constant(FC_MUL_MM + 8)]]; // src1 is the f16 copy in the order of the id list
+constant bool FC_mul_mm_id_scale  [[function_constant(FC_MUL_MM + 9)]]; // multiply the weight scale of the op into the stored rows
 
 // each block_q contains 16*nl weights
 
@@ -623,6 +624,8 @@ kernel void kernel_mul_mm_id(
         device const char * htpe,
         device const char * hids,
         device       char * dst,
+        device const char * scale,                       // FC_mul_mm_id_scale: the weight scale of the op
+        constant ggml_metal_kargs_mul_mv_scale & sargs,  // FC_mul_mm_id_scale: its strides
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -845,14 +848,29 @@ kernel void kernel_mul_mm_id(
         threadgroup float  * C  = (threadgroup float  *) shmem + j*NR0;
         threadgroup float4 * C4 = (threadgroup float4 *) C;
 
+        // the scale of this expert, per output row (s_nb0 != 0) or one value
+        device const char * sc = scale + (uint64_t) im*sargs.s_nb1;
+
         int i = tiisg;
         for (; i < nr0/4; i += 32) {
-            *(D4 + i) = *(C4 + i);
+            float4 v = *(C4 + i);
+            if (FC_mul_mm_id_scale) {
+                device const char * s4 = sc + (uint64_t) (r0 + 4*i)*sargs.s_nb0;
+                v *= float4(*((device const float *) (s4)),
+                            *((device const float *) (s4 +   sargs.s_nb0)),
+                            *((device const float *) (s4 + 2*sargs.s_nb0)),
+                            *((device const float *) (s4 + 3*sargs.s_nb0)));
+            }
+            *(D4 + i) = v;
         }
 
         i = (4*(nr0/4)) + tiisg;
         for (; i < nr0; i += 32) {
-            *(D + i) = *(C + i);
+            float v = *(C + i);
+            if (FC_mul_mm_id_scale) {
+                v *= *((device const float *) (sc + (uint64_t) (r0 + i)*sargs.s_nb0));
+            }
+            *(D + i) = v;
         }
     }
 }

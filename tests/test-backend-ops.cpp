@@ -14234,6 +14234,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, false, 32, n, 256, 0, false, false, 0, true));
     }
 
+    // the weight scale on the mat-mat path of MUL_MAT_ID (k >= 64 and at least 32 tokens): multiplied into the rows the kernel stores.
+    // 70 rows: the second 64-row tile has 6, not a multiple of 4; skipped slots stay unscaled
+    for (int scale_gran : {1, 2}) {
+        for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_NVFP4}) {
+            for (int64_t m : {128, 70}) {
+                test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 8, 2, false, m, 64, 256, 0, false, false, scale_gran));
+                test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 8, 2, false, m, 64, 256, 0, false, true, scale_gran));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 2, false, 70, 64, 256));
+
 #if 0
     // > 2^31-element dst (8.9 GB), about 45 GB peak memory. Too large to be enabled by default.
     // kernel_mul_mm dst offset of the last batch is past INT32_MAX: rows 0-31 use full tiles, rows 32-39 use edge tiles.

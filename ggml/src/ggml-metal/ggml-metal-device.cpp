@@ -1534,7 +1534,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero(g
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_metal_library_t lib, const ggml_tensor * op, enum ggml_type tsrc1, bool sorted) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_metal_library_t lib, const ggml_tensor * op, enum ggml_type tsrc1, bool sorted, bool fuse_scale) {
     char base[256];
     char name[256];
 
@@ -1555,7 +1555,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
     const char * infix = use_tensor ? "_tensor" : "";
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
     snprintf(base, 256, "kernel_mul_mm_id%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
-    snprintf(name, 256, "%s_bci=%d_srt=%d", base, bc_inp, sorted);
+    // the tensor API kernels do not take the scale: the separate pass stays
+    fuse_scale = fuse_scale && !use_tensor;
+
+    snprintf(name, 256, "%s_bci=%d_srt=%d_fs=%d", base, bc_inp, sorted, fuse_scale);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1563,6 +1566,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
         ggml_metal_cv_set_bool(cv, bc_inp, FC_MUL_MM + 0);
         ggml_metal_cv_set_bool(cv, sorted, FC_MUL_MM + 8);
+        ggml_metal_cv_set_bool(cv, fuse_scale, FC_MUL_MM + 9);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -1570,6 +1574,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
     }
 
     res.smem = prec_f32 ? 12288 : 8192;
+    res.fuse_scale = fuse_scale;
 
     return res;
 }
