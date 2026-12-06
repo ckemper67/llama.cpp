@@ -1150,6 +1150,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     const ggml_type tsrc1 = op->src[1]->type;
 
     const char * suffix = "";
+    bool fuse_scale = false;
 
     bool split = false;
     bool ksplit = false;
@@ -1228,6 +1229,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                     nr0    = N_R0_NVFP4_LUT;
                     smem   = GGML_METAL_NVFP4_LUT_SMEM;
                     suffix = "_lut";
+                    if (ggml_get_src_scale(op, 0) != nullptr) {
+                        // the kernel multiplies the scale into the rows it writes, the separate scale pass is skipped
+                        suffix     = "_lut_s";
+                        fuse_scale = true;
+                    }
                 } else if (ggml_metal_nvfp4_mv_alt()) {
                     nsg    = N_SG_NVFP4_ALT;
                     nr0    = N_R0_NVFP4_ALT;
@@ -1424,6 +1430,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     res.nsg  = nsg;
     res.smem = smem;
     res.ksplit = ksplit;
+    res.fuse_scale = fuse_scale;
 
     return res;
 }
@@ -1580,6 +1587,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     const ggml_type tsrc1 = op->src[1]->type;
 
     const char * suffix = "";
+    bool fuse_scale = false;
 
     bool split = false;
 
@@ -1645,6 +1653,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                     nr0    = N_R0_NVFP4_LUT;
                     smem   = GGML_METAL_NVFP4_LUT_SMEM;
                     suffix = "_lut";
+                    if (ggml_get_src_scale(op, 0) != nullptr) {
+                        // the kernel multiplies the scale into the rows it writes, the separate scale pass is skipped
+                        suffix     = "_lut_s";
+                        fuse_scale = true;
+                    }
                 } else if (ggml_metal_nvfp4_mv_alt()) {
                     nsg    = N_SG_NVFP4_ALT;
                     nr0    = N_R0_NVFP4_ALT;
@@ -1815,6 +1828,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     res.nr1  = nr1;
     res.nsg  = nsg;
     res.smem = smem;
+    res.fuse_scale = fuse_scale;
 
     return res;
 }

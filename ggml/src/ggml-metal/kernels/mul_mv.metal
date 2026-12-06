@@ -3558,8 +3558,11 @@ kernel void kernel_mul_mv_nvfp4_f32_alt(
 //  - rows and simdgroups: N_R0_NVFP4_LUT = N_SG_NVFP4_LUT = 4; a separate loop handles the last, partial row group
 // Like the other mat-vec kernels it writes the unscaled product (the tensor scale is applied by a separate pass).
 // The sum order differs from the upstream kernel, so results can differ in the last float bits.
-template<int NR0, typename args_t>
-void kernel_mul_mv_nvfp4_lut_f32_impl(
+// SCALED: the weight scale is multiplied into the rows written: sc points at the scale of this op (of this expert for
+// MUL_MAT_ID) and the scale of row r is the float at sc + r*sc_nb0 (sc_nb0 = 0: one value for all rows). The product is the same
+// float multiplication as in the separate scale pass (kernel_mul_mat_scale), so the result is bit identical.
+template<int NR0, bool SCALED, typename args_t>
+void kernel_mul_mv_nvfp4_lut_f32_core(
         args_t args,
         device const char * src0,
         device const char * src1,
@@ -3567,7 +3570,9 @@ void kernel_mul_mv_nvfp4_lut_f32_impl(
         threadgroup  char * shmem,
         uint3  tgpig,
         ushort tiisg,
-        ushort sgitg) {
+        ushort sgitg,
+        device const char * sc,
+        uint64_t sc_nb0) {
     const short NSG = FC_mul_mv_nsg;
 
     threadgroup half2 * q_lut = (threadgroup half2 *) shmem;
@@ -3664,9 +3669,26 @@ void kernel_mul_mv_nvfp4_lut_f32_impl(
     for (int row = 0; row < NR0 && first_row + row < args.ne0; ++row) {
         float sum_all = simd_sum(sumf[row]);
         if (tiisg == 0) {
+            if (SCALED) {
+                sum_all *= *(device const float *) (sc + (uint64_t)(first_row + row)*sc_nb0);
+            }
             dst_f32[first_row + row] = sum_all;
         }
     }
+}
+
+// unscaled: the scale, if any, is applied by the separate scale pass
+template<int NR0, typename args_t>
+void kernel_mul_mv_nvfp4_lut_f32_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    kernel_mul_mv_nvfp4_lut_f32_core<NR0, false, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg, nullptr, 0);
 }
 
 [[host_name("kernel_mul_mv_nvfp4_f32_lut")]]
@@ -3681,6 +3703,23 @@ kernel void kernel_mul_mv_nvfp4_f32_lut(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
 
     kernel_mul_mv_nvfp4_lut_f32_impl<N_R0_NVFP4_LUT, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+}
+
+// the same with the weight scale of the op multiplied in (buffer 4: the F32 scale, buffer 5: its strides)
+[[host_name("kernel_mul_mv_nvfp4_f32_lut_s")]]
+kernel void kernel_mul_mv_nvfp4_f32_lut_s(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device const char * scale,
+        constant ggml_metal_kargs_mul_mv_scale & sargs,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+
+    kernel_mul_mv_nvfp4_lut_f32_core<N_R0_NVFP4_LUT, true, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg, scale, sargs.s_nb0);
 }
 
 // the 4 E4M3 weights in the bytes of w, scaled by 2^-8
@@ -4158,6 +4197,77 @@ template [[host_name("kernel_mul_mv_id_mxfp4_f32")]]   kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_nvfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_f32_impl<N_R0_NVFP4>>>;
 template [[host_name("kernel_mul_mv_id_nvfp4_f32_alt")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_alt_f32_impl<N_R0_NVFP4_ALT>>>;
 template [[host_name("kernel_mul_mv_id_nvfp4_f32_lut")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_lut_f32_impl<N_R0_NVFP4_LUT>>>;
+
+// the same with the weight scale of the op multiplied in, a copy of kernel_mul_mv_id (buffer 5: the F32 scale, buffer 6: its
+// strides): the scale of row r of expert e is the float at scale + e*s_nb1 + r*s_nb0
+[[host_name("kernel_mul_mv_id_nvfp4_f32_lut_s")]]
+kernel void kernel_mul_mv_id_nvfp4_f32_lut_s(
+        constant ggml_metal_kargs_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        device const char * scale,
+        constant ggml_metal_kargs_mul_mv_scale & sargs,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const int iid1 = tgpig.z/args.nei0;
+    const int idx  = tgpig.z%args.nei0;
+
+    tgpig.z = 0;
+
+    const int32_t i02 = ((device const int32_t *) (ids + iid1*args.nbi1))[idx];
+
+    const int64_t i11 = idx % args.ne11;
+    const int64_t i12 = iid1;
+
+    const int64_t i1 = idx;
+    const int64_t i2 = i12;
+
+    device char * dst_cur = dst + (i1*args.ne0 + i2*args.ne1*args.ne0)*sizeof(float);
+
+    if (i02 == -1) {
+        device float * dst_f32 = (device float *) dst_cur;
+        const ushort nth = ntg.x*ntg.y*ntg.z;
+        for (int i0 = tiitg; i0 < args.ne0; i0 += nth) {
+            dst_f32[i0] = 0.0f;
+        }
+        return;
+    }
+
+    device const char * src0_cur = src0s + i02*args.nb02;
+    device const char * src1_cur = src1  + i11*args.nb11 + i12*args.nb12;
+
+    ggml_metal_kargs_mul_mv args0 = {
+        /*.ne00 =*/ args.ne00,
+        /*.ne01 =*/ args.ne01,
+        /*.ne02 =*/ 1, // args.ne02,
+        /*.nb00 =*/ args.nb00,
+        /*.nb01 =*/ args.nb01,
+        /*.nb02 =*/ args.nb02,
+        /*.nb03 =*/ args.nb02, // args.ne02 == 1
+        /*.ne10 =*/ args.ne10,
+        /*.ne11 =*/ 1, // args.ne11,
+        /*.ne12 =*/ 1, // args.ne12,
+        /*.nb10 =*/ args.nb10,
+        /*.nb11 =*/ args.nb11,
+        /*.nb12 =*/ args.nb12,
+        /*.nb13 =*/ args.nb12, // ne12 == 1
+        /*.ne0  =*/ args.ne0,
+        /*.ne1  =*/ 1, // args.ne1,
+        /*.nr0  =*/ args.nr0,
+        /*.r2   =*/ 1,
+        /*.r3   =*/ 1,
+    };
+
+    kernel_mul_mv_nvfp4_lut_f32_core<N_R0_NVFP4_LUT, true, ggml_metal_kargs_mul_mv>(
+        args0, src0_cur, src1_cur, dst_cur, shmem, tgpig, tiisg, sgitg,
+        scale + (uint64_t) i02*sargs.s_nb1, sargs.s_nb0);
+}
 template [[host_name("kernel_mul_mv_id_f8_e4m3_f32")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_f8_e4m3_f32_impl<N_R0_F8_E4M3>>>;
 template [[host_name("kernel_mul_mv_id_mxfp8_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp8_f32_impl<N_R0_MXFP8>>>;
 

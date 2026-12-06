@@ -716,6 +716,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_meta
         /*.c4       =*/ false,
         /*.cnt      =*/ false,
         /*.ksplit   =*/ false,
+        /*.fuse_scale =*/ false,
     };
 
     res.pipeline = ggml_metal_pipelines_get(lib->pipelines, name);
@@ -735,6 +736,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         /*.c4       =*/ false,
         /*.cnt      =*/ false,
         /*.ksplit   =*/ false,
+        /*.fuse_scale =*/ false,
     };
 
     [lib->lock lock];

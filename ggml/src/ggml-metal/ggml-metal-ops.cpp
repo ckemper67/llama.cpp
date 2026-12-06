@@ -90,6 +90,9 @@ struct ggml_metal_op {
     // set while a fused MUL_MAT + CONT is encoded: the mat-vec writes this tensor instead of its own dst
     const ggml_tensor * dst_alias = nullptr;
 
+    // set by a mat-vec kernel that applied the weight scale of the op itself: ggml_metal_op_mul_mat_scale skips its pass once
+    bool scale_fused = false;
+
     // consult the fusion table for the longest pattern starting at i0
     // returns the matching pattern (nullptr if no fusion) and sets *n_out to the number of nodes
     const ggml_metal_fusion * can_fuse(int i0, enum ggml_metal_fusion_mode mode, int * n_out) const {
@@ -2763,6 +2766,27 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
 }
 
 // the generic mat-vec kernel, or its 2-row Q4_0 variant if nc
+// how the mat-vec kernels with a fused weight scale index it: the stride over the output rows (0: one value) and over the
+// experts (0: not per expert), the same cases as the scale pass below
+static ggml_metal_kargs_mul_mv_scale ggml_metal_op_mul_mv_scale_strides(const ggml_tensor * op, const ggml_tensor * scale) {
+    GGML_ASSERT(scale->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->type    == GGML_TYPE_F32);
+
+    const ggml_tensor * src0 = op->src[0];
+
+    const bool has_ids            = op->op == GGML_OP_MUL_MAT_ID;
+    const bool per_channel_expert = has_ids && scale->ne[0] == op->ne[0] && scale->ne[1] == src0->ne[2];
+    const bool per_expert         = has_ids && (ggml_nelements(scale) == src0->ne[2] || per_channel_expert);
+    const bool per_channel        = per_expert ? per_channel_expert : scale->ne[0] == op->ne[0] && ggml_nelements(scale) > 1;
+
+    ggml_metal_kargs_mul_mv_scale sargs = {
+        /*.s_nb0 =*/ per_channel ? scale->nb[0] : 0,
+        /*.s_nb1 =*/ per_expert ? (per_channel_expert ? scale->nb[1] : scale->nb[0]) : 0,
+    };
+
+    return sargs;
+}
+
 static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -2863,6 +2887,18 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ctx->dst_alias ? ctx->dst_alias : op), 3);
 
+    if (pipeline.fuse_scale) {
+        GGML_ASSERT(ctx->dst_alias == nullptr);
+
+        const ggml_tensor * scale = ggml_get_src_scale(op, 0);
+        const ggml_metal_kargs_mul_mv_scale sargs = ggml_metal_op_mul_mv_scale_strides(op, scale);
+
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(scale), 4);
+        ggml_metal_encoder_set_bytes (enc, (void *) &sargs, sizeof(sargs),  5);
+
+        ctx->scale_fused = true;
+    }
+
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
     if (pipeline.ksplit ||
@@ -2881,7 +2917,13 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
 
 // apply the weight scale of a MUL_MAT or MUL_MAT_ID built by ggml_mul_mat_ext / ggml_mul_mat_id_ext
 // the matmul kernels write the unscaled result, so this pass runs after them with a barrier
+// (the mat-vec kernels that multiply the scale in themselves set ctx->scale_fused and skip it)
 static void ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, const ggml_tensor * op) {
+    if (ctx->scale_fused) {
+        ctx->scale_fused = false;
+        return;
+    }
+
     const ggml_tensor * scale = ggml_get_src_scale(op, 0);
     if (scale == nullptr) {
         return;
@@ -3545,6 +3587,16 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer(enc, bid_src1, 2);
         ggml_metal_encoder_set_buffer(enc, bid_dst,  3);
         ggml_metal_encoder_set_buffer(enc, bid_src2, 4);
+
+        if (pipeline.fuse_scale) {
+            const ggml_tensor * scale = ggml_get_src_scale(op, 0);
+            const ggml_metal_kargs_mul_mv_scale sargs = ggml_metal_op_mul_mv_scale_strides(op, scale);
+
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(scale), 5);
+            ggml_metal_encoder_set_bytes (enc, (void *) &sargs, sizeof(sargs),  6);
+
+            ctx->scale_fused = true;
+        }
 
         const int64_t _ne1 = 1;
         const int64_t ne123 = ne20*ne21;
