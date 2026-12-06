@@ -11595,6 +11595,72 @@ static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps) {
     }
 }
 
+// ggml_compute_forward_dsv4_comp_pool
+
+void ggml_compute_forward_dsv4_comp_pool(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * kv_state    = dst->src[0];
+    const ggml_tensor * kv_cur      = dst->src[1];
+    const ggml_tensor * score_state = dst->src[2];
+    const ggml_tensor * score_cur   = dst->src[3];
+    const ggml_tensor * idxs        = dst->src[4];
+
+    const int32_t ratio   = ggml_get_op_params_i32(dst, 0);
+    const bool    overlap = ggml_get_op_params_i32(dst, 1) != 0;
+
+    const int64_t d        = dst->ne[0];
+    const int64_t n_blocks = dst->ne[1];
+    const int64_t n_state  = kv_state->ne[1];
+    const int64_t n_cur    = kv_cur->ne[1];
+    const int64_t n_pool   = overlap ? 2*ratio : ratio;
+
+    const int32_t * ids = (const int32_t *) idxs->data;
+
+    std::vector<float> s(n_pool);
+
+    // one task per (block, column) range
+    const int64_t n_tot = n_blocks*d;
+    const int64_t dr    = (n_tot + params->nth - 1)/params->nth;
+    const int64_t i0    = dr*params->ith;
+    const int64_t i1    = std::min(i0 + dr, n_tot);
+
+    for (int64_t i = i0; i < i1; ++i) {
+        const int64_t b = i/d;
+        const int64_t c = i%d;
+
+        auto row = [&](int64_t j, const ggml_tensor * st, const ggml_tensor * cu, float zero) -> float {
+            const int32_t id  = overlap && j >= ratio ? ids[ratio*n_blocks + b*ratio + j - ratio] : ids[b*ratio + j];
+            const int64_t col = overlap && j >= ratio ? d + c : c;
+            if (id < n_state) {
+                return *(const float *) ((const char *) st->data + id*st->nb[1] + col*sizeof(float));
+            }
+            if (id < n_state + n_cur) {
+                return *(const float *) ((const char *) cu->data + (id - n_state)*cu->nb[1] + col*sizeof(float));
+            }
+            GGML_ASSERT(overlap && id == n_state + n_cur);
+            return zero;
+        };
+
+        float m = -INFINITY;
+        for (int64_t j = 0; j < n_pool; ++j) {
+            s[j] = row(j, score_state, score_cur, -INFINITY);
+            m = std::max(m, s[j]);
+        }
+        float sum = 0.0f;
+        for (int64_t j = 0; j < n_pool; ++j) {
+            s[j] = expf(s[j] - m);
+            sum += s[j];
+        }
+        float acc = 0.0f;
+        for (int64_t j = 0; j < n_pool; ++j) {
+            acc += row(j, kv_state, kv_cur, 0.0f)*(s[j]/sum);
+        }
+
+        ((float *) dst->data)[b*d + c] = acc;
+    }
+}
+
 static void ggml_compute_forward_dsv4_hc_comb_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {

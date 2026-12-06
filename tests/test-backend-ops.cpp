@@ -5372,6 +5372,267 @@ struct test_dsv4_wo_a : public test_case {
     }
 };
 
+// GGML_OP_DSV4_COMP_POOL: KV compressor pooling over gathered state rows (state as a strided view)
+struct test_dsv4_comp_pool : public test_case {
+    const int64_t d;
+    const int32_t ratio;
+    const bool    overlap;
+    const int64_t n_state;
+    const int64_t n_cur;
+    const int64_t n_blocks;
+
+    std::string vars() override {
+        return VARS_TO_STR6(d, ratio, overlap, n_state, n_cur, n_blocks);
+    }
+
+    test_dsv4_comp_pool(int64_t d = 512, int32_t ratio = 4, bool overlap = true, int64_t n_state = 8, int64_t n_cur = 1, int64_t n_blocks = 1)
+        : d(d), ratio(ratio), overlap(overlap), n_state(n_state), n_cur(n_cur), n_blocks(n_blocks) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t w = overlap ? 2*d : d;
+
+        ggml_tensor * kv_all    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w, n_state + 3);
+        ggml_tensor * score_all = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w, n_state + 3);
+        ggml_set_name(kv_all, "kv_all");
+        ggml_set_name(score_all, "score_all");
+
+        ggml_tensor * kv_state    = ggml_view_2d(ctx, kv_all,    w, n_state, kv_all->nb[1],    kv_all->nb[1]);
+        ggml_tensor * score_state = ggml_view_2d(ctx, score_all, w, n_state, score_all->nb[1], score_all->nb[1]);
+
+        ggml_tensor * kv_cur    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w, n_cur);
+        ggml_tensor * score_cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w, n_cur);
+        ggml_set_name(kv_cur, "kv_cur");
+        ggml_set_name(score_cur, "score_cur");
+
+        ggml_tensor * idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (overlap ? 2 : 1)*ratio*n_blocks);
+        ggml_set_name(idxs, "idxs");
+
+        ggml_tensor * out = ggml_dsv4_comp_pool(ctx, kv_state, kv_cur, score_state, score_cur, idxs, ratio, overlap);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(7);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "idxs") == 0) {
+                // any state or cur row, and with overlap the zero row (n_state + n_cur) now and then
+                const int64_t n_rows = n_state + n_cur + (overlap ? 1 : 0);
+                std::uniform_int_distribution<int32_t> dist(0, (int32_t) n_rows - 1);
+                std::vector<int32_t> data(t->ne[0]);
+                for (auto & v : data) {
+                    v = dist(gen);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strncmp(t->name, "score", 5) == 0) {
+                init_tensor_uniform(t, -6.0f, 6.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// DeepSeek-V4 layer end: ADD (MoE output + shared expert) feeding DSV4_HC_POST as its x (Metal fuses the pair when the
+// post has a comb and both summands have the sum's layout)
+struct test_dsv4_add_hc_post : public test_dsv4_hc {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    identity; // no comb: not fused
+    const bool    strided;  // second summand a strided view: not fused
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_ADD_HC_POST";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_tokens, identity, strided);
+    }
+
+    test_dsv4_add_hc_post(int64_t n_embd = 4096, int64_t n_tokens = 1, bool identity = false, bool strided = false)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), strided(strided) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(a, "x");
+
+        ggml_tensor * b;
+        if (strided) {
+            ggml_tensor * b2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n_embd, n_tokens);
+            ggml_set_name(b2, "residual");
+            b = ggml_view_2d(ctx, b2, n_embd, n_tokens, b2->nb[1], 0);
+        } else {
+            b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_name(b, "residual");
+        }
+
+        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(residual, "residual");
+
+        ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+        ggml_set_name(post, "post");
+
+        ggml_tensor * comb = nullptr;
+        if (!identity) {
+            comb = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hc, hc, n_tokens);
+            ggml_set_name(comb, "comb");
+        }
+
+        out = ggml_dsv4_hc_post(ctx, ggml_add(ctx, a, b), residual, post, comb);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// DeepSeek-V4 hyper-connection pre followed by the layer norm: DSV4_HC_PRE + RMS_NORM + MUL (Metal fuses the chain
+// for 4 streams, n_embd % 4 == 0 and an ungated hc_pre)
+struct test_dsv4_hc_pre_norm : public test_dsv4_hc {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    gated;
+    const bool    swap; // the norm output as src1 of the MUL (one token only: ggml_mul broadcasts src1)
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_PRE_NORM";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_tokens, gated, swap);
+    }
+
+    test_dsv4_hc_pre_norm(int64_t n_embd = 4096, int64_t n_tokens = 1, bool gated = false, bool swap = false)
+        : n_embd(n_embd), n_tokens(n_tokens), gated(gated), swap(swap) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * y;
+        if (gated) {
+            ggml_tensor * gate = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+            ggml_set_name(gate, "gate");
+            y = ggml_dsv4_hc_pre_gated(ctx, x, gate, 1.0f/hc);
+        } else {
+            ggml_tensor * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+            ggml_set_name(weights, "weights");
+            y = ggml_dsv4_hc_pre(ctx, x, weights);
+        }
+
+        ggml_tensor * nw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+        ggml_set_name(nw, "norm_w");
+
+        y = ggml_rms_norm(ctx, y, 1e-6f);
+        out = swap ? ggml_mul(ctx, nw, y) : ggml_mul(ctx, y, nw);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
+// DeepSeek-V4 hyper-connection mixes: RMS_NORM of the flattened streams [K, rows] followed by a mat-vec with a few-row
+// f16 matrix [K, N] (Metal fuses the pair for K % 256 == 0, N <= 32 and up to 8 rows)
+struct test_dsv4_hc_mix : public test_dsv4_hc {
+    const int64_t k;
+    const int64_t n;
+    const int64_t rows;
+    const bool    scaled; // weight and input scales (ggml_mul_mat_ext): never fused
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_MIX";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(k, n, rows, scaled);
+    }
+
+    // measured below 1e-9 (fused and separate ops); tight enough to see a 0.1% error of the norm
+    double max_nmse_err() override {
+        return 1e-8;
+    }
+
+    test_dsv4_hc_mix(int64_t k = 16384, int64_t n = 24, int64_t rows = 1, bool scaled = false)
+        : k(k), n(n), rows(rows), scaled(scaled) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, k, n);
+        ggml_set_name(w, "hc_fn");
+
+        ggml_tensor * norm = ggml_rms_norm(ctx, x, 1e-6f);
+
+        if (scaled) {
+            ggml_tensor * scale_a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+            ggml_set_name(scale_a, "scale_a");
+            ggml_tensor * scale_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            ggml_set_name(scale_b, "scale_b");
+            out = ggml_mul_mat_ext(ctx, w, norm, scale_a, scale_b);
+        } else {
+            out = ggml_mul_mat(ctx, w, norm);
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
+// DeepSeek-V4 hyper-connection gate: MUL(scalar) + ADD(row) + SIGMOID + SCALE(+bias) on a strided [hc, n_tokens]
+// slice of the mixes, as the model builds the pre and post gates (Metal fuses the chain into one kernel)
+struct test_dsv4_hc_gate : public test_dsv4_hc {
+    const int64_t n_tokens;
+    const int64_t i0; // first column of the slice in the mixes (0: pre, hc: post)
+    const float   s;
+    const float   c;
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_GATE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_tokens, i0, s, c);
+    }
+
+    test_dsv4_hc_gate(int64_t n_tokens = 1, int64_t i0 = 0, float s = 1.0f, float c = 0.25f)
+        : n_tokens(n_tokens), i0(i0), s(s), c(c) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // mixes [(2 + hc)*hc, n_tokens]: the gates read hc columns of each row
+        ggml_tensor * mixes = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (2 + hc)*hc, n_tokens);
+        ggml_set_name(mixes, "mixes");
+
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_set_name(scale, "scale");
+
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hc);
+        ggml_set_name(base, "base");
+
+        ggml_tensor * x = ggml_view_2d(ctx, mixes, hc, n_tokens, mixes->nb[1], i0*sizeof(float));
+
+        x = ggml_mul(ctx, x, scale);
+        x = ggml_add(ctx, x, base);
+        x = ggml_sigmoid(ctx, x);
+        out = ggml_scale_bias(ctx, x, s, c);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
+
 struct test_dsv4_hc_pre : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_hc;
@@ -12593,6 +12854,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K,    GGML_TYPE_F32, 64, 6, true,  256, 512,  2048));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 64, 6, false, 256, 1024, 4096));
 
+    // DSV4 decode attention (one token, 64 query heads on one KV head, head size 512, K == V, sinks):
+    // dense masks, and the sparse n_kv_max path the CSA layers take
+    for (int64_t kv : {32, 160, 256, 640, 1024, 1056}) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                        GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+    }
+    for (int64_t kv : {1024, 2048}) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                        GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 640));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {32, 1}, 640, 1, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+    // the same for a prompt batch: several query tokens, each with its own key list (CSA layers at prefill)
+    for (int64_t nb : {2, 3, 4, 8, 16, 33}) { // 2..16 tokens split the key list over 16..2 threadgroups
+        for (int64_t kv : {1024, 2048}) {
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, nb, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                            GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 640));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 768, 32, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 384));
+
     // unary ops
     test_cases.emplace_back(new test_unary_softplus_neg());
     test_cases.emplace_back(new test_unary_elu_small(-1e-5f));
@@ -12775,6 +13058,39 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_comb(n_tokens, 20));
     }
 
+    test_cases.emplace_back(new test_dsv4_comp_pool(512, 4,   true,  8,   1, 1));  // CSA compressor, decode
+    test_cases.emplace_back(new test_dsv4_comp_pool(128, 4,   true,  8,   1, 1));  // indexer compressor, decode
+    test_cases.emplace_back(new test_dsv4_comp_pool(512, 4,   true,  8,  16, 5));  // several blocks
+    test_cases.emplace_back(new test_dsv4_comp_pool(512, 128, false, 128, 1, 1));  // HCA compressor, decode
+    test_cases.emplace_back(new test_dsv4_comp_pool(512, 128, false, 128, 64, 2));
+    // layer end: ADD + hc post, fused with a comb and same-layout summands
+    test_cases.emplace_back(new test_dsv4_add_hc_post(4096, 1));
+    test_cases.emplace_back(new test_dsv4_add_hc_post(4096, 5));
+    test_cases.emplace_back(new test_dsv4_add_hc_post(31,   17));
+    test_cases.emplace_back(new test_dsv4_add_hc_post(4096, 3, true));
+    test_cases.emplace_back(new test_dsv4_add_hc_post(4096, 3, false, true));
+    // hyper-connection pre + layer norm: fused for an ungated hc_pre with n_embd % 4 == 0 (also with the norm as src1 of
+    // the MUL); the gated hc_pre and n_embd = 30 take the separate ops
+    for (int64_t n_tokens : {1, 5, 33}) {
+        test_cases.emplace_back(new test_dsv4_hc_pre_norm(4096, n_tokens));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_pre_norm(128,  1, false, true)); // one token: the norm row as src1 of the MUL
+    test_cases.emplace_back(new test_dsv4_hc_pre_norm(4096, 2, true));
+    test_cases.emplace_back(new test_dsv4_hc_pre_norm(30,   2));
+    // hyper-connection mixes: fused for 1..8 rows; 9 rows, K % 256 != 0, N > 32 and scaled mat-muls take the separate ops
+    for (int64_t rows : {1, 2, 3, 8, 9}) {
+        test_cases.emplace_back(new test_dsv4_hc_mix(16384, 24, rows));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_mix(4096, 32, 4));
+    test_cases.emplace_back(new test_dsv4_hc_mix(4096 + 128, 24, 1));
+    test_cases.emplace_back(new test_dsv4_hc_mix(4096, 33, 1));
+    test_cases.emplace_back(new test_dsv4_hc_mix(16384, 24, 1, true));
+    test_cases.emplace_back(new test_dsv4_hc_mix(16384, 24, 4, true));
+    // hyper-connection gates: pre (y = sigmoid(x*a + b) + eps, a bias large enough to matter) and post (2*sigmoid)
+    for (int64_t n_tokens : {1, 5, 33}) {
+        test_cases.emplace_back(new test_dsv4_hc_gate(n_tokens, 0, 1.0f, 0.25f));
+        test_cases.emplace_back(new test_dsv4_hc_gate(n_tokens, 4, 2.0f, 0.0f));
+    }
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));
     test_cases.emplace_back(new test_dsv4_hc_pre(128, 4, 257));
@@ -16459,6 +16775,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_wo_a(n_tokens, 2));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, n_tokens, 8192, {1, 1}, {1, 1}));
     }
+
+    // DSV4 decode attention: one token, 64 query heads on 1 KV head (MQA), head size 512, K == V
+    for (int64_t kv : {160, 640, 1024}) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                        GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+    }
+
+    // DSV4 prompt attention, CSA layers: 64 query heads on 1 KV head, per token key lists of up to 640 (ub 2048) / 384 (ub 512)
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 2560, 2048, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 640));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 768, 512, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 384));
 
     // DSV4_HC_PRE: n_tokens 1 is decode, 128 and 512 are prompt batches
     for (int64_t n_tokens : {1, 128, 512}) {
