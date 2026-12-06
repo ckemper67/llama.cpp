@@ -11,7 +11,6 @@
 #include "ggml-metal-fusion.h"
 
 #include <cstdio>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -396,18 +395,19 @@ static bool encoder_fuses_short_conv_cache(int64_t n_st, int64_t n_seqs) {
     return fused;
 }
 
-// the fused kernel writes the new state, which is the history the other tokens of the sequence still read (the past aliases the
-// cell), from the thread of the last token, with nothing ordering it after the other threads: with more than one token per
-// sequence that is a race (the Inkling-2 graph hit it as a rare wrong result under GPU load), with one token the same thread
-// reads before it writes
+// SHORT_CONV + CONV_STATE_STORE must not be fused, for any shape. The fused kernel writes the new state, which is the history the
+// other tokens of the sequence still read (the past aliases the cell), from the thread of the last token, with nothing ordering it
+// after the other threads: with more than one token per sequence that is a race (the Inkling-2 graph hit it as a rare wrong result
+// under GPU load). And the decision must not depend on the token count: the fusion table feeds the allocation dependencies, so a
+// prefill graph and a decode graph would get different allocation plans and the scheduler would reallocate when the batch type
+// switches (GGML_SCHED_DEBUG_REALLOC aborts on that)
 static bool check_short_conv_cache_fusion() {
     bool ok = true;
-    for (auto [n_st, n_seqs, expected] : std::vector<std::tuple<int64_t, int64_t, bool>>{
-            { 1, 1, true }, { 1, 3, true }, { 2, 1, false }, { 4, 2, false }, { 7, 1, false } }) {
+    for (auto [n_st, n_seqs] : std::vector<std::pair<int64_t, int64_t>>{ { 1, 1 }, { 1, 3 }, { 2, 1 }, { 4, 2 }, { 7, 1 } }) {
         const bool fused = encoder_fuses_short_conv_cache(n_st, n_seqs);
-        std::printf("SHORT_CONV + CONV_STATE_STORE with the past aliasing the cell, %d tokens x %d sequences: fused %d (expected %d): %s\n",
-            (int) n_st, (int) n_seqs, fused, expected, fused == expected ? "OK" : "FAIL");
-        ok = ok && fused == expected;
+        std::printf("SHORT_CONV + CONV_STATE_STORE with the past aliasing the cell, %d tokens x %d sequences: fused %d (expected 0): %s\n",
+            (int) n_st, (int) n_seqs, fused, fused ? "FAIL" : "OK");
+        ok = ok && !fused;
     }
     return ok;
 }
