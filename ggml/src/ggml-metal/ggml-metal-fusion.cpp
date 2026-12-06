@@ -293,6 +293,14 @@ static bool ggml_metal_fusion_check_gdn_cache(
     return true;
 }
 
+// SHORT_CONV + CONV_STATE_STORE is never fused. kernel_short_conv_f32 (one thread per channel and token) writes the new state from the
+// thread of the last token of a sequence, while the threads of its other tokens still read the past, which is a view of the cell the
+// state goes to, and nothing orders the write after those reads: with more than one token per sequence that is a race (under GPU load
+// the tokens of a batch got a wrong conv input and the logits were off by up to 6e-3). The decision cannot depend on the token count
+// either: the fusion table feeds the allocation dependencies, so a prefill graph and a decode graph would get different allocation
+// plans and the scheduler would reallocate when the batch type switches (GGML_SCHED_DEBUG_REALLOC aborts on that). The two ops, with
+// a barrier between them, are the pattern of upstream's ssm_conv. A race-free kernel would let one thread own the state of a channel
+// and loop over the tokens, as gated_delta_net does; then the check can return true again, for every shape.
 static bool ggml_metal_fusion_check_short_conv_cache(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -301,33 +309,13 @@ static bool ggml_metal_fusion_check_short_conv_cache(
               int                       idx,
               ggml_metal_fusion_mode    mode) {
     GGML_UNUSED(fusion);
+    GGML_UNUSED(nodes);
     GGML_UNUSED(gf);
     GGML_UNUSED(node_idxs);
     GGML_UNUSED(idx);
+    GGML_UNUSED(mode);
 
-    const ggml_tensor * sc = nodes[0];
-    const ggml_tensor * st = nodes[1];
-
-    if (sc->op != GGML_OP_SHORT_CONV || st->op != GGML_OP_CONV_STATE_STORE) {
-        return false;
-    }
-
-    if (st->src[0] != sc->src[0] || st->src[1] != sc->src[1]) {
-        return false;
-    }
-
-    // the kernel writes the new state from the thread of the last token of a sequence, while the threads of its other tokens
-    // still read the past, which is a view of the cell the state goes to: with more than one token per sequence nothing orders
-    // the write after those reads (a race that gave wrong results under GPU load), with one token the same thread reads first
-    if (sc->src[1]->ne[1] > 1) {
-        return false;
-    }
-
-    if (mode == GGML_METAL_FUSION_FULL && st->data == nullptr) {
-        return false;
-    }
-
-    return true;
+    return false;
 }
 
 // MUL + SIN + SQR + MUL + ADD (snake activation)
