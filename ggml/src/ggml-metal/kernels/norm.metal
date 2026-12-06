@@ -412,9 +412,12 @@ typedef decltype(kernel_loop_ctrl_apply<float>) kernel_loop_ctrl_apply_t;
 template [[host_name("kernel_loop_ctrl_apply_f32")]]   kernel kernel_loop_ctrl_apply_t kernel_loop_ctrl_apply<float>;
 template [[host_name("kernel_loop_ctrl_apply_f32_4")]] kernel kernel_loop_ctrl_apply_t kernel_loop_ctrl_apply<float4>;
 
-// one thread per (kv position, token, head): the bias of its distance projected on r directly -- n_rel
-// multiply-adds per output, cheaper than a table of every distance while n_kv is below the extent, and with
-// no barrier or serial table loop on the critical path
+// one thread per (kv position, token), looping over the heads: the bias row of its distance is read once and
+// projected on r of every head directly (n_rel multiply-adds per output, no table of distances), the mask element
+// is read once and the heads' outputs are written to consecutive positions of consecutive threads. The r rows of the
+// token are staged in threadgroup memory (the same for every thread of the group) while they fit.
+#define REL_POS_MASK_STAGE 1024 // floats of r staged per token: n_head*n_rel at most
+
 template <typename TM, typename TD>
 kernel void kernel_rel_pos_mask(
         constant ggml_metal_kargs_rel_pos_mask & args,
@@ -427,9 +430,23 @@ kernel void kernel_rel_pos_mask(
         uint3 tgpig[[threadgroup_position_in_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]]) {
+    threadgroup float rs[REL_POS_MASK_STAGE];
+
     const int j  = tgpig.x*ntg.x + tpitg.x;
     const int t  = tgpig.y;   // token over the streams
-    const int h  = tgpig.z;
+
+    // staged r of this token, [n_head][n_rel]; the condition is the same for the whole group
+    const bool staged = args.n_rel == 16 && args.n_head*args.n_rel <= REL_POS_MASK_STAGE;
+    if (staged) {
+        const int n = args.n_head*args.n_rel;
+        for (int i = tpitg.x; i < n; i += ntg.x) {
+            const int h = i/args.n_rel;
+            const int k = i - h*args.n_rel;
+            rs[i] = ((device const float *) (src2 + h*args.nb21 + t*args.nb22))[k];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
     if (j >= args.n_kv) {
         return;
     }
@@ -437,20 +454,40 @@ kernel void kernel_rel_pos_mask(
     const int ts = t % args.n_ts;
 
     const int d = ((device const int32_t *) (src4 + t*args.nb41))[j];
+    const bool in_range = d >= 0 && d < args.extent;
 
-    float b = 0.0f;
-    if (d >= 0 && d < args.extent) {
-        device const float * rv   = (device const float *) (src2 + h*args.nb21 + t*args.nb22);
-        device const float * bias = (device const float *) (src1 + d*args.nb11);
-        for (int k = 0; k < args.n_rel; k++) {
-            b += bias[k]*rv[k];
+    device const float * bias = (device const float *) (src1 + (in_range ? d : 0)*args.nb11);
+
+    float bv[16];
+    if (staged) {
+        for (int k = 0; k < 16; k++) {
+            bv[k] = in_range ? bias[k] : 0.0f;
         }
     }
 
-    const float sink = args.has_sinks ? ((device const float *) src3)[t*args.n_head + h] : 0.0f;
-    const float m    = ((device const TM *) (src0 + ts*args.nb01 + s*args.nb03))[j];
+    const float m = ((device const TM *) (src0 + ts*args.nb01 + s*args.nb03))[j];
 
-    ((device TD *) (dst + ts*args.nb1 + h*args.nb2 + s*args.nb3))[j] = (TD) (m + b - sink);
+    device TD * out = (device TD *) (dst + ts*args.nb1 + s*args.nb3) + j;
+
+    for (int h = 0; h < args.n_head; h++) {
+        float b = 0.0f;
+        if (staged) {
+            // out of range: bv is zero, b stays zero
+            threadgroup const float * rv = rs + h*16;
+            for (int k = 0; k < 16; k++) {
+                b += bv[k]*rv[k];
+            }
+        } else if (in_range) {
+            device const float * rv = (device const float *) (src2 + h*args.nb21 + t*args.nb22);
+            for (int k = 0; k < args.n_rel; k++) {
+                b += bias[k]*rv[k];
+            }
+        }
+
+        const float sink = args.has_sinks ? ((device const float *) src3)[t*args.n_head + h] : 0.0f;
+
+        *((device TD *) ((device char *) out + h*args.nb2)) = (TD) (m + b - sink);
+    }
 }
 
 typedef decltype(kernel_rel_pos_mask<half, half>) kernel_rel_pos_mask_t;
