@@ -352,6 +352,9 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // the prompt state changed since it was last offered to the disk cache
+    bool disk_pending = false;
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -707,6 +710,8 @@ struct server_slot {
             callback_on_reset(*this);
 
             reset();
+
+            disk_pending = prompt.tokens.size() > 0;
 
             callback_on_release(id);
         }
@@ -1147,6 +1152,8 @@ private:
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+
+    server_kv_disk kv_disk;
 
     server_metrics metrics;
 
@@ -1645,6 +1652,69 @@ private:
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
+
+        if (!params_base.kv_disk_dir.empty()) {
+            if (mctx != nullptr) {
+                SRV_WRN("%s", "kv disk cache: not supported with multimodal input, disabled\n");
+            } else {
+                char desc[256] = {0};
+                llama_model_desc(model_tgt, desc, sizeof(desc));
+                uint64_t h = 1469598103934665603ull;
+
+                // a file that was replaced by another with the same shape (a fine tune, a re-quantization) must not match
+                auto file_id = [](const std::string & path) {
+                    std::error_code ec;
+                    const auto size  = std::filesystem::file_size(path, ec);
+                    const auto mtime = ec ? 0 : std::filesystem::last_write_time(path, ec).time_since_epoch().count();
+                    return "|" + path + ":" + std::to_string(ec ? 0 : (uint64_t) size) + ":" + std::to_string((int64_t) mtime);
+                };
+
+                std::string key = std::string(desc) + "|" + std::to_string(llama_model_size(model_tgt)) + "|" +
+                                  std::to_string(llama_model_n_params(model_tgt)) + "|" + (ctx_dft ? "d" : "n") +
+                                  file_id(params_base.model.path) +
+                                  // the state layout depends on how the cache is stored
+                                  "|k" + std::to_string((int) params_base.cache_type_k) +
+                                  "|v" + std::to_string((int) params_base.cache_type_v) +
+                                  "|d" + std::to_string((int) params_base.speculative.draft.cache_type_k) +
+                                  std::to_string((int) params_base.speculative.draft.cache_type_v) +
+                                  "|fa" + std::to_string((int) params_base.flash_attn_type) +
+                                  "|swa" + std::to_string((int) params_base.swa_full);
+
+                // the draft and speculative state is stored in the file as well
+                if (ctx_dft) {
+                    key += "|dm" + file_id(params_base.speculative.draft.mparams.path);
+                }
+                for (const auto type : params_base.speculative.types) {
+                    key += "|sp" + std::to_string((int) type);
+                }
+
+                // what the keys and values of the cache are made of
+                key += "|rope" + std::to_string(params_base.rope_scaling_type) +
+                       "," + std::to_string(params_base.rope_freq_base) + "," + std::to_string(params_base.rope_freq_scale) +
+                       "|yarn" + std::to_string(params_base.yarn_ext_factor) + "," + std::to_string(params_base.yarn_attn_factor) +
+                       "," + std::to_string(params_base.yarn_beta_fast) + "," + std::to_string(params_base.yarn_beta_slow) +
+                       "," + std::to_string(params_base.yarn_orig_ctx);
+                for (const auto & cvec : params_base.control_vectors) {
+                    key += "|cv" + cvec.fname + ":" + std::to_string(cvec.strength);
+                }
+                for (const auto & kvo : params_base.kv_overrides) {
+                    key += "|ov" + std::string(kvo.key) + ":" + std::to_string((int) kvo.tag) + ":";
+                    switch (kvo.tag) {
+                        case LLAMA_KV_OVERRIDE_TYPE_INT:   key += std::to_string(kvo.val_i64);       break;
+                        case LLAMA_KV_OVERRIDE_TYPE_FLOAT: key += std::to_string(kvo.val_f64);       break;
+                        case LLAMA_KV_OVERRIDE_TYPE_BOOL:  key += std::to_string((int) kvo.val_bool); break;
+                        case LLAMA_KV_OVERRIDE_TYPE_STR:   key += std::string(kvo.val_str, strnlen(kvo.val_str, sizeof(kvo.val_str))); break;
+                    }
+                }
+
+                for (char c : key) {
+                    h = (h ^ (uint8_t) c) * 1099511628211ull;
+                }
+                char tag[32];
+                snprintf(tag, sizeof(tag), "kv%08x", (unsigned) (h ^ (h >> 32)));
+                kv_disk.init(params_base.kv_disk_dir, tag, 1024ull*1024ull*(size_t) params_base.kv_disk_mib);
+            }
+        }
 
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
@@ -2992,6 +3062,136 @@ private:
         return n_read;
     }
 
+    // offer the slot state to the disk cache, only when it adds enough to what the disk holds
+    void kv_disk_flush(server_slot & slot) {
+        if (!slot.disk_pending || slot.is_processing()) {
+            return;
+        }
+        slot.disk_pending = false;
+
+        // a state is only used again with the lora config it was made with
+        const uint32_t lora = server_kv_disk::lora_key(slot.prompt.lora);
+
+        if (!kv_disk.enabled() || !kv_disk.wants(slot.prompt.tokens, lora)) {
+            return;
+        }
+
+        const int64_t t_start = ggml_time_us();
+
+        const std::string base = kv_disk.make_base(slot.prompt.tokens, lora);
+        const std::string path = base + ".kv";
+
+        std::vector<char> packed;
+        try {
+            packed = slot.prompt.tokens.serialize();
+        } catch (const std::exception & err) {
+            SLT_WRN(slot, "kv disk cache: cannot pack the tokens: %s\n", err.what());
+            return;
+        }
+
+        // the size of the file as the prompt cache does: it is known before anything is written, so the budget can
+        // be kept and a state that can never fit does not disturb the others
+        size_t n_est = packed.size() + llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) +
+                       (ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0);
+        for (const auto & ckpt : slot.prompt.checkpoints) {
+            n_est += ckpt->size();
+        }
+        if (!kv_disk.reserve(n_est, slot.prompt.tokens, lora)) {
+            return;
+        }
+
+        GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+        const size_t n_state = llama_state_seq_save_file(
+            ctx_tgt, path.c_str(), slot.id,
+            reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+
+        size_t n_ckpt = 0;
+        size_t n_dft  = 0;
+        if (n_state == 0 || !save_slot_checkpoints(path, slot, n_ckpt) || !save_slot_draft(path, slot, n_dft) ||
+            !kv_disk.add(base, slot.prompt.tokens, lora)) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            SLT_WRN(slot, "%s", "kv disk cache: failed to save the prompt state\n");
+            return;
+        }
+
+        SLT_DBG(slot, "%s", "__TEST_TAG_KV_DISK_SAVE__\n");
+
+        SLT_INF(slot, "kv disk cache: saved %zu tokens, %.1f MiB in %.0f ms (cache: %zu entries, %.1f MiB)\n",
+                slot.prompt.tokens.size(), (n_state + n_ckpt + n_dft) / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
+                kv_disk.entries.size(), kv_disk.size() / (1024.0 * 1024.0));
+    }
+
+    // replace the slot state with a stored one if that shares clearly more of the new prompt
+    void kv_disk_restore(server_slot & slot, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) {
+        if (!kv_disk.enabled() || kv_disk.entries.empty()) {
+            return;
+        }
+
+        // judged like a prompt cache hit, only states made with the lora config of the new prompt count
+        size_t n_lcp = 0;
+        auto * e = kv_disk.find_better(slot.prompt, tokens_new, lora_new, n_lcp);
+        if (e == nullptr) {
+            return;
+        }
+
+        const int64_t t_start = ggml_time_us();
+
+        // the live state is about to go, keep it where it can be found again
+        if (prompt_cache && slot.prompt_save(*prompt_cache)) {
+            prompt_cache->update();
+        }
+
+        const std::string base = e->base;
+        const std::string path = base + ".kv";
+
+        size_t nread = 0;
+        try {
+            size_t n_packed = 0;
+            llama_tokens packed;
+            nread = llama_state_seq_load_file(ctx_tgt, path.c_str(), slot.id, nullptr, 0, &n_packed);
+            if (nread != 0) {
+                packed.resize(std::max<size_t>(1, n_packed));
+                nread = llama_state_seq_load_file(ctx_tgt, path.c_str(), slot.id, packed.data(), packed.size(), &n_packed);
+            }
+            if (nread == 0) {
+                throw std::runtime_error("invalid state file");
+            }
+            packed.resize(n_packed);
+
+            server_tokens restored = server_tokens::deserialize(packed, false);
+            if (restored.size() > (size_t) slot.n_ctx) {
+                throw std::runtime_error("the prompt does not fit in the slot context");
+            }
+            if (!restored.validate(ctx_tgt)) {
+                throw std::runtime_error("invalid tokens");
+            }
+
+            slot.prompt.clear();
+            slot.prompt.tokens = std::move(restored);
+            // the state was made with this config, the task is launched next and compares its own with it
+            slot.prompt.lora = lora_new;
+        } catch (const std::exception & err) {
+            SLT_WRN(slot, "kv disk cache: cannot restore '%s': %s - entry dropped\n", path.c_str(), err.what());
+            slot.prompt_clear();
+            kv_disk.remove(base);
+            return;
+        }
+
+        const size_t nread_ckpt = load_slot_checkpoints(path, nread, slot);
+        const size_t nread_dft  = load_slot_draft(path, nread + nread_ckpt, slot);
+
+        kv_disk.touch(*e);
+
+        // what is on the disk now is what the slot holds
+        slot.disk_pending = false;
+
+        SLT_DBG(slot, "%s", "__TEST_TAG_KV_DISK_RESTORE__\n");
+
+        SLT_INF(slot, "kv disk cache: restored %zu tokens (%zu shared with the new prompt), %.1f MiB in %.0f ms\n",
+                slot.prompt.tokens.size(), n_lcp, (nread + nread_ckpt + nread_dft) / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
@@ -3062,6 +3262,11 @@ private:
                     // the task is not deferred past this point
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
+                    }
+
+                    if (kv_disk.enabled() && !task.is_parent()) {
+                        kv_disk_flush(*slot);
+                        kv_disk_restore(*slot, task.tokens, get_task_lora(task));
                     }
 
                     if (task.is_parent()) {
@@ -3546,6 +3751,10 @@ private:
             SRV_INF("avg t_sampl       = %f ms\n", (double) t_sampl / n_sampl / 1000.0);
         }
 #endif
+
+        for (auto & slot : slots) {
+            kv_disk_flush(slot);
+        }
 
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
