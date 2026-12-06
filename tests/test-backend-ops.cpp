@@ -10406,21 +10406,24 @@ struct test_rel_pos_mask : public test_case {
     const ggml_type type_mask;
     const ggml_type type;
     const bool      sinks;
+    const int64_t   n_rel; // the width of the bias table and of r: 16 in Inkling-2 (the kernel stages r then), others use the generic path
 
     std::string vars() override {
-        return VARS_TO_STR8(n_kv, n_tokens, n_stream, n_head, extent, type_mask, type, sinks);
+        return VARS_TO_STR9(n_kv, n_tokens, n_stream, n_head, extent, type_mask, type, sinks, n_rel);
     }
 
     test_rel_pos_mask(int64_t n_kv = 300, int64_t n_tokens = 1, int64_t n_stream = 1, int64_t n_head = 24, int64_t extent = 1024,
-            ggml_type type_mask = GGML_TYPE_F16, ggml_type type = GGML_TYPE_F16, bool sinks = true)
-        : n_kv(n_kv), n_tokens(n_tokens), n_stream(n_stream), n_head(n_head), extent(extent), type_mask(type_mask), type(type), sinks(sinks) {}
+            ggml_type type_mask = GGML_TYPE_F16, ggml_type type = GGML_TYPE_F16, bool sinks = true,
+            int64_t n_rel = 16)
+        : n_kv(n_kv), n_tokens(n_tokens), n_stream(n_stream), n_head(n_head), extent(extent), type_mask(type_mask), type(type), sinks(sinks),
+          n_rel(n_rel) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * mask = ggml_new_tensor_4d(ctx, type_mask, n_kv, n_tokens/n_stream, 1, n_stream);
         ggml_set_name(mask, "mask");
-        ggml_tensor * bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, extent);
+        ggml_tensor * bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rel, extent);
         ggml_set_name(bias, "bias");
-        ggml_tensor * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 16, n_head, n_tokens);
+        ggml_tensor * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_rel, n_head, n_tokens);
         ggml_set_name(r, "r");
         ggml_tensor * s = nullptr;
         if (sinks) {
@@ -14216,6 +14219,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_rel_pos_mask(1100, 3, 1, 24, 1024, GGML_TYPE_F16, GGML_TYPE_F16, false));
+    // the generic path of the kernel: r too wide to stage (70 heads x 16), another bias width (12, 20), no sinks
+    test_cases.emplace_back(new test_rel_pos_mask(300, 3, 1, 70, 64, GGML_TYPE_F16, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_rel_pos_mask(77, 6, 2, 5, 64, GGML_TYPE_F16, GGML_TYPE_F32, true, 12));
+    test_cases.emplace_back(new test_rel_pos_mask(77, 3, 1, 7, 64, GGML_TYPE_F32, GGML_TYPE_F16, false, 20));
 
     // Inkling-2's loop controllers (rank 64); 2303 / 63: not a multiple of 4
     for (int64_t n_tokens : {1, 3}) {
@@ -17313,6 +17320,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, n, k));
         }
     }
+
+    // Inkling-2-Mini relative-position mask of a global layer (24 heads, extent 1024) at prefill (512 tokens) and decode,
+    // over the context depth: the op writes [n_kv, n_tokens, 24] and takes a quarter of a long prefill
+    for (int64_t n_kv : {8192, 32768, 131072}) {
+        test_cases.emplace_back(new test_rel_pos_mask(n_kv, 512, 1, 24, 1024, GGML_TYPE_F16, GGML_TYPE_F16, true));
+    }
+    test_cases.emplace_back(new test_rel_pos_mask(32768, 1, 1, 24, 1024, GGML_TYPE_F16, GGML_TYPE_F16, true));
 
     for (int K : {3, 5}) {
         for (int IC : {256, 2560}) {

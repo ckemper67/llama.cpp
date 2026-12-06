@@ -5191,7 +5191,7 @@ int ggml_metal_op_rel_pos_mask(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, sinks ? ggml_metal_get_buffer_id(sinks) : ggml_metal_get_buffer_id(r), 4);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), 5);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 6);
-    ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_kv + nth - 1)/nth, op->ne[1]*op->ne[3], op->ne[2], nth, 1, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_kv + nth - 1)/nth, op->ne[1]*op->ne[3], 1, nth, 1, 1);
 
     return 1;
 }
