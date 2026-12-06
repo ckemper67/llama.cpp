@@ -1006,16 +1006,13 @@ template [[host_name("kernel_mul_mm_id_q5_0_f32")]]    kernel mul_mm_id kernel_m
 template [[host_name("kernel_mul_mm_id_q5_1_f32")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_q5_1, 2, dequantize_q5_1, float, float>;
 template [[host_name("kernel_mul_mm_id_q8_0_f32")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_q8_0, 2, dequantize_q8_0, float, float>;
 template [[host_name("kernel_mul_mm_id_f8_e4m3_f32")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_f8x16,   1,     dequantize_f8_e4m3, float, float>;
-#if defined(GGML_METAL_HAS_BF16)
-template [[host_name("kernel_mul_mm_id_mxfp4_f32")]]   kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_mxfp4, 2, dequantize_mxfp4, float, float>;
-template [[host_name("kernel_mul_mm_id_mxfp8_f32")]]   kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_mxfp8,   QK_MXFP8/16, dequantize_mxfp8, float, float>;
-#else
 template [[host_name("kernel_mul_mm_id_mxfp4_f32")]]   kernel mul_mm_id kernel_mul_mm_id<half, half, block_mxfp4, 2, dequantize_mxfp4, float, float>;
 template [[host_name("kernel_mul_mm_id_mxfp8_f32")]]   kernel mul_mm_id kernel_mul_mm_id<half, half, block_mxfp8,   QK_MXFP8/16, dequantize_mxfp8, float, float>;
-#endif
-// NVFP4 always stages its tiles as half, also where bf16 is available: a 4-bit E2M1 value times a UE4M3 scale has at most
-// 6 significant bits and a magnitude between 2^-10 and 2688, exact in half, and the bfloat tiles make this kernel about 25
-// percent slower on the M1 Ultra (7.4 against 9.4 TFLOPS in the down projection of Inkling-2-Mini)
+// the 4-bit and 8-bit float types stage their tiles as half, as kernel_mul_mm does, also where bf16 is available: the bfloat
+// tiles make these kernels about 30 percent slower on the M1 Ultra. NVFP4 values (an E2M1 value times a UE4M3 scale: at most
+// 6 significant bits, magnitude 2^-10 to 2688) are exact in half. MXFP4 and MXFP8 have E8M0 block scales, so a block whose
+// values are below 2^-14 loses low bits in half (below 2^-24 all of them) and one above 65504 overflows; the weights of real
+// models are far inside that range (Inkling-2-Mini: 2^-21 to 0.5)
 template [[host_name("kernel_mul_mm_id_nvfp4_f32")]]   kernel mul_mm_id kernel_mul_mm_id<half, half, block_nvfp4, 4, dequantize_nvfp4, float, float>;
 template [[host_name("kernel_mul_mm_id_q2_K_f32")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_q2_K,    QK_NL, dequantize_q2_K,    float, float>;
 template [[host_name("kernel_mul_mm_id_q3_K_f32")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_q3_K,    QK_NL, dequantize_q3_K,    float, float>;
@@ -1034,9 +1031,11 @@ template [[host_name("kernel_mul_mm_id_iq4_xs_f32")]]  kernel mul_mm_id kernel_m
 template [[host_name("kernel_mul_mm_id_tq2_0_f32")]]   kernel mul_mm_id kernel_mul_mm_id<half, half, block_tq2_0,   QK_NL, dequantize_tq2_0,   float, float>;
 
 #if defined(GGML_METAL_HAS_BF16)
-// the default instantiation of NVFP4 stages half tiles: a request for bf16 src1 precision (GGML_PREC_BF16, src1 values beyond
-// the F16 range) takes this one
+// the default instantiations of NVFP4, MXFP4 and MXFP8 stage half tiles: a request for bf16 src1 precision (GGML_PREC_BF16, src1 values beyond
+// the F16 range) takes these
 template [[host_name("kernel_mul_mm_id_nvfp4_f32_prec_bf16")]]   kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_nvfp4, 4, dequantize_nvfp4, float, float>;
+template [[host_name("kernel_mul_mm_id_mxfp4_f32_prec_bf16")]]   kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_mxfp4, 2, dequantize_mxfp4, float, float>;
+template [[host_name("kernel_mul_mm_id_mxfp8_f32_prec_bf16")]]   kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_mxfp8,   QK_MXFP8/16, dequantize_mxfp8, float, float>;
 template [[host_name("kernel_mul_mm_id_f32_f32_prec_bf16")]] kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, float4x4, 1, dequantize_f32, float, float>;
 #endif
 
@@ -1110,13 +1109,8 @@ template [[host_name("kernel_mul_mm_id_q5_0_f16")]]    kernel mul_mm_id kernel_m
 template [[host_name("kernel_mul_mm_id_q5_1_f16")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_q5_1, 2, dequantize_q5_1, float, half>;
 template [[host_name("kernel_mul_mm_id_q8_0_f16")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_q8_0, 2, dequantize_q8_0, float, half>;
 template [[host_name("kernel_mul_mm_id_f8_e4m3_f16")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_f8x16,   1,     dequantize_f8_e4m3, float, half>;
-#if defined(GGML_METAL_HAS_BF16)
-template [[host_name("kernel_mul_mm_id_mxfp4_f16")]]   kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_mxfp4, 2, dequantize_mxfp4, float, half>;
-template [[host_name("kernel_mul_mm_id_mxfp8_f16")]]   kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_mxfp8,   QK_MXFP8/16, dequantize_mxfp8, float, half>;
-#else
 template [[host_name("kernel_mul_mm_id_mxfp4_f16")]]   kernel mul_mm_id kernel_mul_mm_id<half, half, block_mxfp4, 2, dequantize_mxfp4, float, half>;
 template [[host_name("kernel_mul_mm_id_mxfp8_f16")]]   kernel mul_mm_id kernel_mul_mm_id<half, half, block_mxfp8,   QK_MXFP8/16, dequantize_mxfp8, float, half>;
-#endif
 template [[host_name("kernel_mul_mm_id_nvfp4_f16")]]   kernel mul_mm_id kernel_mul_mm_id<half, half, block_nvfp4, 4, dequantize_nvfp4, float, half>;
 template [[host_name("kernel_mul_mm_id_q2_K_f16")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_q2_K,    QK_NL, dequantize_q2_K,    float, half>;
 template [[host_name("kernel_mul_mm_id_q3_K_f16")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_q3_K,    QK_NL, dequantize_q3_K,    float, half>;
