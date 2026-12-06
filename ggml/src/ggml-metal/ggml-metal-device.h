@@ -96,6 +96,40 @@ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder);
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder);
 
 //
+// GPU timestamp sampling (GGML_METAL_OP_PROFILE, diagnostics only)
+//
+// Apple GPUs do not support MTLCounterSamplingPointAtDispatchBoundary (verified: false on M1 Ultra), only
+// AtStageBoundary: a timestamp at the start and at the end of a whole compute encoder. To time an op group, it
+// gets its own encoder with a sample buffer attachment, and the (start, end) pair is read back after the command
+// buffer has completed. A fence orders the sampled encoders, so that each pair brackets exactly its own work.
+//
+
+typedef struct ggml_metal_counter_buf * ggml_metal_counter_buf_t;
+typedef struct ggml_metal_fence       * ggml_metal_fence_t;
+
+// NULL if the device cannot sample timestamps at stage boundaries or the buffer cannot be created
+ggml_metal_counter_buf_t ggml_metal_counter_buf_init(ggml_metal_device_t dev, int n_pairs);
+void ggml_metal_counter_buf_free(ggml_metal_counter_buf_t buf);
+
+// number of (start, end) pairs the buffer holds
+int ggml_metal_counter_buf_capacity(ggml_metal_counter_buf_t buf);
+
+// resolve pairs [0, n_pairs) and write end - start in GPU timestamp ticks (0 for an invalid pair). Only call after
+// the command buffers that wrote the samples have completed. Returns false on failure.
+bool ggml_metal_counter_buf_resolve(ggml_metal_counter_buf_t buf, int n_pairs, uint64_t * out_ticks);
+
+// GPU timestamp ticks per nanosecond, measured against the CPU clock (sleeps 50 ms)
+double ggml_metal_device_gpu_ticks_per_ns(ggml_metal_device_t dev);
+
+ggml_metal_fence_t ggml_metal_fence_init(ggml_metal_device_t dev);
+void ggml_metal_fence_free(ggml_metal_fence_t fence);
+
+// like ggml_metal_encoder_init, but the encoder first waits for the fence and updates it when it ends; with a
+// non-NULL buf, it also samples a GPU timestamp into pair pair_idx of buf at its start and at its end
+ggml_metal_encoder_t ggml_metal_encoder_init_sampled(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent,
+        ggml_metal_fence_t fence, ggml_metal_counter_buf_t buf, int pair_idx);
+
+//
 // MTLLibrary wrapper
 //
 
