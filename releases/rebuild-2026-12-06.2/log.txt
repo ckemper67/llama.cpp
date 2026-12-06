@@ -1,0 +1,34 @@
+start Sun Dec  6 09:32:41 PST 2026
+== build (release.sh build --force --date 2026-12-06.2)
+release/2026-12-06.2 from pin/2026-12-04 (0570c9701), worktree /Users/ckemper/work/llama.cpp-release
+merging feat/metal-opt
+merging feat/dsv4-metal
+merging feat/inkling2
+  conflicts in feat/inkling2 were resolved by rerere
+merging feat/qwen-metal
+merging feat/disk-kv-cache
+merging feat/backend-async-events
+merging feat/dsv4-chat-template
+merging feat/force-exit
+merging feat/diagnostics
+record: /Users/ckemper/work/llama.cpp-tooling/releases/release-2026-12-06.2.txt
+done: release/2026-12-06.2 at e12b685ba
+build exit 0
+== check
+  ok    configure
+  ok    build
+  ok    ctest-main
+  ok    backend-ops
+  ok    backend-ops-multi
+  ok    backend-ops-nvfp4
+  ok    graph-optimize
+  skip  ctest-model (LLAMACPP_TEST_MODELFILE is not set)
+logs: /Users/ckemper/work/llama.cpp-tooling/releases/check-2026-12-06.2; failed steps: 0
+(test-backend-ops prints e.g. '22614/22614 tests passed' in its log; a step is ok only if its exit status was 0)
+check exit 0
+== test-llama-archs + test-llama-context x40, fresh models each time
+pair failed runs: 0 of 40
+head e12b685ba branch release/2026-12-06.2; other llama procs:        0
+bench done
+end Sun Dec  6 10:02:47 PST 2026
+router restart requested
