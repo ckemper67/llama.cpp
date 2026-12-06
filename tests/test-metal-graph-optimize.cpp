@@ -11,6 +11,7 @@
 #include "ggml-metal-fusion.h"
 
 #include <cstdio>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -350,6 +351,67 @@ static bool check_counter_slots() {
     return ok;
 }
 
+// true if the encoder's check fuses SHORT_CONV + CONV_STATE_STORE of n_st tokens per sequence, with the past aliasing the state
+// cell as in the Inkling-2 graph (the history is a view of the cell the state is stored to); the check reads the tensors'
+// data pointers, so they live in Metal buffers
+static bool encoder_fuses_short_conv_cache(int64_t n_st, int64_t n_seqs) {
+    const int64_t n_conv = 4, n_channels = 64;
+
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU));
+    ggml_init_params params = { n_tensors*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+
+    ggml_tensor * state  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_conv - 1, n_channels + 16, n_seqs);
+    ggml_tensor * cell   = ggml_view_3d(ctx, state, n_conv - 1, n_channels, n_seqs, state->nb[1], state->nb[2], 4*state->nb[1]);
+    ggml_tensor * cur    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_channels, n_st, n_seqs);
+    ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv, n_channels);
+    ggml_tensor * out    = ggml_short_conv(ctx, cell, cur, weight, nullptr, 1.0f);
+    ggml_tensor * store  = ggml_conv_state_store(ctx, cell, cur, cell);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+
+    ggml_init_params params_gf = { ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx_gf = ggml_init(params_gf);
+    ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+    ggml_build_forward_expand(gf, out);
+    ggml_build_forward_expand(gf, store);
+
+    int sc = -1;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+        if (ggml_graph_node(gf, i)->op == GGML_OP_SHORT_CONV) {
+            sc = i;
+        }
+    }
+
+    bool fused = false;
+    if (sc >= 0 && sc + 1 < ggml_graph_n_nodes(gf)) {
+        const int idxs[] = { sc, sc + 1 };
+        int n_fused = 1;
+        const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs, 2, 0, GGML_METAL_FUSION_FULL, &n_fused);
+        fused = fusion != nullptr && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SHORT_CONV_CACHE;
+    }
+    ggml_free(ctx_gf);
+
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return fused;
+}
+
+// the fused kernel writes the new state, which is the history the other tokens of the sequence still read (the past aliases the
+// cell), from the thread of the last token, with nothing ordering it after the other threads: with more than one token per
+// sequence that is a race (the Inkling-2 graph hit it as a rare wrong result under GPU load), with one token the same thread
+// reads before it writes
+static bool check_short_conv_cache_fusion() {
+    bool ok = true;
+    for (auto [n_st, n_seqs, expected] : std::vector<std::tuple<int64_t, int64_t, bool>>{
+            { 1, 1, true }, { 1, 3, true }, { 2, 1, false }, { 4, 2, false }, { 7, 1, false } }) {
+        const bool fused = encoder_fuses_short_conv_cache(n_st, n_seqs);
+        std::printf("SHORT_CONV + CONV_STATE_STORE with the past aliasing the cell, %d tokens x %d sequences: fused %d (expected %d): %s\n",
+            (int) n_st, (int) n_seqs, fused, expected, fused == expected ? "OK" : "FAIL");
+        ok = ok && fused == expected;
+    }
+    return ok;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
@@ -357,7 +419,7 @@ int main() {
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
         (check_encoder_skips_weight_residual() ? 0 : 1) + run_topk_moe_alloc_dep_cases() +
-        (check_counter_slots() ? 0 : 1);
+        (check_counter_slots() ? 0 : 1) + (check_short_conv_cache_fusion() ? 0 : 1);
 
     return failures == 0 ? 0 : 1;
 }

@@ -316,6 +316,13 @@ static bool ggml_metal_fusion_check_short_conv_cache(
         return false;
     }
 
+    // the kernel writes the new state from the thread of the last token of a sequence, while the threads of its other tokens
+    // still read the past, which is a view of the cell the state goes to: with more than one token per sequence nothing orders
+    // the write after those reads (a race that gave wrong results under GPU load), with one token the same thread reads first
+    if (sc->src[1]->ne[1] > 1) {
+        return false;
+    }
+
     if (mode == GGML_METAL_FUSION_FULL && st->data == nullptr) {
         return false;
     }
