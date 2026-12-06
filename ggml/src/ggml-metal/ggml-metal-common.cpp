@@ -1,5 +1,8 @@
 #include "ggml-metal-common.h"
+#include "ggml-metal-device.h"
+#include "ggml-metal-tuning.h"
 #include "ggml-metal-fusion.h"
+#include "ggml-metal-impl.h"
 
 #include "ggml.h"
 #include "ggml-impl.h"
@@ -39,6 +42,60 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
     return !ggml_is_transposed(op->src[0]) &&
            !ggml_is_transposed(op->src[1]) &&
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
+}
+
+// the f32 src1 reads of kernel_mul_mm slow down sharply once src1 outgrows the system-level cache
+// (M1 Ultra: between 25 and 34 MB at 512 rows), e.g. the gemma-4-31B ffn_down at 512 tokens (K = 21504)
+// runs at 9.2 TFLOPS with f32 src1 and 14.0 with f16, and below that f16 src1 is still a few percent
+// faster. above a per-chip size (ggml_metal_tuning::mul_mm_src1_f16_min) the mat-mat kernel reads an
+// f16 copy of src1 instead; the result is the same, since the f32 kernel rounds src1 to f16 when it
+// stages it in threadgroup memory. not with the tensor API kernel, which reads src1 without rounding it
+// GGML_METAL_MUL_MM_SRC1_F16_DISABLE=1 turns this off (for A/B comparisons)
+bool ggml_metal_op_mul_mat_use_src1_f16(const struct ggml_tensor * op, const struct ggml_metal_device_props * props) {
+    static const bool disabled = getenv("GGML_METAL_MUL_MM_SRC1_F16_DISABLE") != nullptr;
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    // bf16 src0 stages src1 as bfloat, there is no kernel_mul_mm_bf16_f16
+    // an op that asks for f32 or bf16 precision of src1 has its own kernels, the f16 copy would round it
+    return !disabled && !props->has_tensor &&
+        ggml_prec_get_src(op, 1) != GGML_PREC_F32 && ggml_prec_get_src(op, 1) != GGML_PREC_BF16 &&
+        src1->type == GGML_TYPE_F32 && src0->type != GGML_TYPE_BF16 &&
+        src1->ne[0] % 4 == 0 && src1->nb[0] == sizeof(float) &&
+        src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0 &&
+        // batched src1 only when it is strided (e.g. a permuted view with a power of two row stride, DSV4
+        // attn_wo_a: 5.4 -> 2.3 ms at 512 tokens); a dense batch reads as fast as its copy
+        (src1->ne[2]*src1->ne[3] == 1 || !ggml_is_contiguous(src1)) &&
+        ggml_nbytes(src1) >= ggml_metal_tuning::mul_mm_src1_f16_min(props->device_id);
+}
+
+// the f32 src1 of the down projection of the routed experts is one row per (token, used expert), 6x the size of
+// the one of gate and up, and kernel_mul_mm_id gathers rows of it by id: at 2048 tokens that is 100 MB of f32
+// GGML_METAL_MUL_MM_ID_SRC1_F16_DISABLE=1 turns this off (for A/B comparisons)
+bool ggml_metal_op_mul_mat_id_use_src1_f16(const struct ggml_tensor * op, const struct ggml_metal_device_props * props) {
+    static const bool disabled = getenv("GGML_METAL_MUL_MM_ID_SRC1_F16_DISABLE") != nullptr;
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    // an op that asks for f32 or bf16 precision of src1 has its own kernels, the f16 copy would round it
+    return !disabled && !props->has_tensor && ggml_metal_op_mul_mat_id_use_mm(op, props->has_simdgroup_mm) &&
+        ggml_prec_get_src(op, 1) != GGML_PREC_F32 && ggml_prec_get_src(op, 1) != GGML_PREC_BF16 &&
+        src1->type == GGML_TYPE_F32 && src0->type != GGML_TYPE_BF16 &&
+        src1->ne[3] == 1 &&
+        src1->ne[0] % 4 == 0 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
+        ggml_nbytes(src1) >= ggml_metal_tuning::mul_mm_src1_f16_min(props->device_id);
+}
+
+// the tiles of kernel_mul_mm_id gather their 32 src1 rows by id: rows 4 KB (down) to 8 KB (gate, up) apart, a pattern
+// that cost the down projection 40% of its time at 2048 tokens. with the f16 copy ordered like the id list a tile reads
+// contiguous rows (GGML_METAL_MUL_MM_ID_SORT_DISABLE=1 turns it off). only for a src1 with a row per used expert: for
+// gate and up (one row per token, broadcast over the experts) the copy is 6x larger than src1 and measured no faster
+bool ggml_metal_op_mul_mat_id_use_src1_sorted(const struct ggml_tensor * op, const struct ggml_metal_device_props * props) {
+    static const bool disabled = getenv("GGML_METAL_MUL_MM_ID_SORT_DISABLE") != nullptr;
+
+    return !disabled && op->src[1]->ne[1] > 1 && ggml_metal_op_mul_mat_id_use_src1_f16(op, props);
 }
 
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
@@ -86,6 +143,8 @@ static bool ggml_metal_mul_mv_mma_type_supported(enum ggml_type type) {
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:
+        case GGML_TYPE_F8_E4M3:
+        case GGML_TYPE_MXFP8:
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_IQ2_XXS:
@@ -142,9 +201,48 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
     }
 }
 
+bool ggml_metal_op_mul_mat_use_sb(const struct ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne11 = src1->ne[1];
+
+    if (src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float) || ne00 % N_MM_SB_NK != 0 ||
+        ne11 < N_MM_SB_NE11_MIN || ne11 > N_MM_SB_NE11_MAX) {
+        return false;
+    }
+
+    switch (src0->type) {
+        // types without a few-row MMA kernel
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+            return ne11 > 8 || ne00*ne01 >= (ne11 >= 6 ? N_MM_SB_NE_MIN_6 : N_MM_SB_NE_MIN_5);
+        // the few-row MMA Q5_K kernel for 9..16 rows is ~2x slower than kernel_mul_mm_sb from
+        // 8192 rows on M1 Ultra (e.g. 17408 x 5120: 820-852 us vs 406-412 us)
+        case GGML_TYPE_Q5_K:
+            return ne11 > 8 && ne01 >= 8192;
+        default:
+            return false;
+    }
+}
+
 bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
+
+    if (ggml_metal_op_mul_mat_use_sb(op)) {
+        return false;
+    }
+
+    // Q5_K at 2 rows: the mat-vec kernel is faster from 4096 rows on M1 Ultra (e.g. 5120 x 17408:
+    // 206 us vs 271 us)
+    if (src0->type == GGML_TYPE_Q5_K && src1->ne[1] == 2 && src0->ne[1] >= 4096) {
+        return false;
+    }
 
     // the batch shape goes into int16 function constants
     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
@@ -289,7 +387,10 @@ static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
             continue;
         }
 
-        if (mr.p0 < cmp.p1 && mr.p1 >= cmp.p0) {
+        // [p0, p1) is half-open: ranges that only touch (one ends where the other begins) do not overlap.
+        // with >= here, adjacent allocations (common with the linear allocator) forced barriers, e.g. the
+        // DSV4 MoE up projection waited for gate because its input buffer ends where gate's output begins
+        if (mr.p0 < cmp.p1 && mr.p1 > cmp.p0) {
             if (mrs->debug > 2) {
                 GGML_LOG_DEBUG("%s: the %s range buf=%lld, [%lld, %lld) overlaps with a previous %s range buf=%lld, [%lld, %lld)\n",
                         __func__,
@@ -372,7 +473,18 @@ struct node_info {
     }
 };
 
-static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node_info> & nodes) {
+// a packed MUL_MAT + ADD with nothing between them (the ADD consumes the mat-mul) - the reorder may hoist the
+// mat-mul without the ADD
+static bool ggml_metal_node_is_mul_mat_add(const node_info & node) {
+    if (node.op() != GGML_OP_MUL_MAT || node.fused.size() != 1) {
+        return false;
+    }
+    const ggml_tensor * add = node.fused[0];
+    return add->op == GGML_OP_ADD && (add->src[0] == node.node || add->src[1] == node.node);
+}
+
+// nodes may grow: a split pack appends its hoisted head
+static std::vector<int> ggml_metal_graph_optimize_reorder(std::vector<node_info> & nodes) {
     // helper to add node src and dst ranges
     const auto & h_add = [](ggml_mem_ranges_t mrs, const node_info & node) {
         // only external sources matter: sources produced by the fused group are internal
@@ -481,6 +593,9 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
 
     const int n = nodes.size();
 
+    // split packs append to nodes: no reallocation, node0 and node1 below are references into it
+    nodes.reserve(2*n);
+
     std::vector<int> res;
     res.reserve(n);
 
@@ -538,6 +653,22 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
 
                     // mark as used, so we skip re-processing it later
                     used[i1] = true;
+                } else if (ggml_metal_node_is_mul_mat_add(node1) &&
+                           h_check(mrs0, node_info{ node1.node, {} }) && h_check(mrs1, node_info{ node1.node, {} })) {
+                    // the ADD is what blocks the pack (its other operand is still pending): hoist the mat-mul alone
+                    // and leave the ADD (with any views) in place. the fused add saves one small op at 2-16 rows and
+                    // nothing at one row, less than overlapping the mat-mul (DSV4: the shared expert's ffn_down with
+                    // the routed experts). only hazards decide, so every row count gets the same order
+                    node_info head = { node1.node,     {} };
+                    node_info tail = { node1.fused[0], {} };
+
+                    h_add(mrs0, head);
+                    nodes.push_back(head);
+                    used.push_back(true);
+                    res.push_back((int) nodes.size() - 1);
+
+                    nodes[i1] = tail;
+                    h_add(mrs1, nodes[i1]);
                 } else {
                     // expand the set of nodes that haven't been processed yet
                     h_add(mrs1, node1);
