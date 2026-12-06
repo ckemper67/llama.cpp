@@ -1556,9 +1556,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
 
+    // the 4-bit and 8-bit float types have _prec_bf16 instantiations of kernel_mul_mm_id only (their default stages half
+    // tiles); the tensor kernels have none for them, so with tensor support they keep the default kernel as upstream does
+    const bool fp_lowbit = tsrc0 == GGML_TYPE_NVFP4 || tsrc0 == GGML_TYPE_MXFP4 || tsrc0 == GGML_TYPE_MXFP8 || tsrc0 == GGML_TYPE_F8_E4M3;
+
     const bool prec_bf16 = props_dev->has_bfloat &&
         ggml_prec_get_src(op, 1) == GGML_PREC_BF16 && tsrc1 == GGML_TYPE_F32 &&
-        tsrc0 != GGML_TYPE_BF16 && tsrc0 != GGML_TYPE_MXFP4 && tsrc0 != GGML_TYPE_F8_E4M3 && tsrc0 != GGML_TYPE_MXFP8;
+        tsrc0 != GGML_TYPE_BF16 && !(props_dev->has_tensor && fp_lowbit);
 
     const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
 
