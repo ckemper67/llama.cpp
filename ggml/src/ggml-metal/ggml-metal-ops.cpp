@@ -2790,6 +2790,10 @@ static ggml_metal_kargs_mul_mv_scale ggml_metal_op_mul_mv_scale_strides(const gg
 static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
+    // set by the mat-vec kernels that multiply the weight scale in, and consumed by ggml_metal_op_mul_mat_scale right after: it must not
+    // be pending when the next op is encoded
+    GGML_ASSERT(!ctx->scale_fused);
+
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
@@ -3333,6 +3337,10 @@ size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
 
 static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    // set by the mat-vec kernels that multiply the weight scale in, and consumed by ggml_metal_op_mul_mat_scale right after: it must not
+    // be pending when the next op is encoded
+    GGML_ASSERT(!ctx->scale_fused);
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;

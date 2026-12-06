@@ -14362,10 +14362,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP8, GGML_TYPE_F32, 8, 2, false, 64, 32, 1152));
 
-    // MXFP8, F8_E4M3 and NVFP4 mat-vec with a row count that is not a multiple of the rows per simdgroup (partial row group)
-    for (ggml_type type : {GGML_TYPE_MXFP8, GGML_TYPE_F8_E4M3, GGML_TYPE_NVFP4}) {
+    // MXFP8, F8_E4M3, NVFP4 and the K-quants with 4 rows per simdgroup: mat-vec with a row count that is not a multiple of the rows
+    // per simdgroup (partial row group); the rows past the end must not change the others
+    for (ggml_type type : {GGML_TYPE_MXFP8, GGML_TYPE_F8_E4M3, GGML_TYPE_NVFP4, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS}) {
         for (int64_t m : {1, 3, 17, 33, 50}) {
-            for (int64_t k : {256, 1152}) {
+            // the K-quants need a multiple of 256, the others of 64 at most
+            for (int64_t k : ggml_blck_size(type) == 256 ? std::vector<int64_t>{256, 2048} : std::vector<int64_t>{256, 1152}) {
                 for (int64_t n : {1, 4, 8}) {
                     // a mat-vec with one to three outputs: the error is relative to one to three random values, which
                     // can be near zero (the MXFP8 CPU reference rounds src1 to Q8_0), so the test would fail by chance.
