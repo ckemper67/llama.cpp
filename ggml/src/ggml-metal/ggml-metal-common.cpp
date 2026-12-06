@@ -566,6 +566,14 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(std::vector<node_info>
             case GGML_OP_RMS_NORM:
             case GGML_OP_GROUP_NORM:
             case GGML_OP_L2_NORM:
+            case GGML_OP_L2_CLIP:
+            case GGML_OP_DEPTH_ATTN:
+            case GGML_OP_SHORT_CONV:
+            case GGML_OP_CONV_STATE_STORE:
+            case GGML_OP_MOE_REDUCE:
+            case GGML_OP_LOOP_CTRL_GATE:
+            case GGML_OP_LOOP_CTRL_APPLY:
+            case GGML_OP_REL_POS_MASK:
             case GGML_OP_SUM_ROWS:
             case GGML_OP_SSM_CONV:
             case GGML_OP_SSM_SCAN:

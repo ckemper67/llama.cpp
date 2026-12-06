@@ -378,6 +378,70 @@ kernel void kernel_swiglu_oai(
 
 typedef decltype(kernel_swiglu_oai<float>) kernel_swiglu_oai_t;
 
+template<typename T>
+kernel void kernel_sigmoid(
+        constant ggml_metal_kargs_glu & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint2 tgpig[[threadgroup_position_in_grid]],
+        uint2 tpitg[[thread_position_in_threadgroup]],
+        uint2   ntg[[threads_per_threadgroup]],
+        uint2  ntgs[[threadgroups_per_grid]]) {
+    device const T * src0_row = (device const T *) ((device const char *) src0 + tgpig.y*args.nb01) + args.i00;
+    device const T * src1_row = (device const T *) ((device const char *) src1 + tgpig.y*args.nb11) + args.i10;
+    device       T * dst_row  = (device       T *) ((device       char *) dst  + tgpig.y*args.nb1);
+
+    for (int i0 = tgpig.x*ntg.x + tpitg.x; i0 < args.ne0; i0 += ntg.x*ntgs.x) {
+        dst_row[i0] = (T) (float(src1_row[i0])/(1.0f + exp(-float(src0_row[i0]))));
+    }
+}
+
+typedef decltype(kernel_sigmoid<float>) kernel_sigmoid_glu_t;
+
+template [[host_name("kernel_sigmoid_f32")]] kernel kernel_sigmoid_glu_t kernel_sigmoid<float>;
+template [[host_name("kernel_sigmoid_f16")]] kernel kernel_sigmoid_glu_t kernel_sigmoid<half>;
+
+// situ: alpha = beta, limit = the linear beta (<= 0: the up input as is)
+template<typename T>
+kernel void kernel_situ(
+        constant ggml_metal_kargs_glu & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device const float * scale,
+        device const char  * ids,
+        uint2 tgpig[[threadgroup_position_in_grid]],
+        uint2 tpitg[[thread_position_in_threadgroup]],
+        uint2   ntg[[threads_per_threadgroup]],
+        uint2  ntgs[[threadgroups_per_grid]]) {
+    device const T * src0_row = (device const T *) ((device const char *) src0 + tgpig.y*args.nb01) + args.i00;
+    device const T * src1_row = (device const T *) ((device const char *) src1 + tgpig.y*args.nb11) + args.i10;
+    device       T * dst_row  = (device       T *) ((device       char *) dst  + tgpig.y*args.nb1);
+
+    float s = 1.0f;
+    if (args.has_ids) {
+        const uint e = tgpig.y % (uint) args.ne1;
+        const uint t = tgpig.y / (uint) args.ne1;
+        const int32_t id = ((device const int32_t *) (ids + t*args.nb31))[e];
+        s = scale[id];
+    } else if (args.row_scale) {
+        s = scale[tgpig.y];
+    }
+
+    for (int i0 = tgpig.x*ntg.x + tpitg.x; i0 < args.ne0; i0 += ntg.x*ntgs.x) {
+        const float g = s*float(src0_row[i0]);
+        const float u = args.limit > 0.0f ? args.limit*precise::tanh(s*float(src1_row[i0])/args.limit) : s*float(src1_row[i0]);
+
+        dst_row[i0] = (T) (args.alpha*precise::tanh(g/args.alpha)/(1.0f + exp(-g)) * u);
+    }
+}
+
+typedef decltype(kernel_situ<float>) kernel_situ_t;
+
+template [[host_name("kernel_situ_f32")]] kernel kernel_situ_t kernel_situ<float>;
+template [[host_name("kernel_situ_f16")]] kernel kernel_situ_t kernel_situ<half>;
+
 template [[host_name("kernel_swiglu_oai_f32")]] kernel kernel_swiglu_oai_t kernel_swiglu_oai<float>;
 template [[host_name("kernel_swiglu_oai_f16")]] kernel kernel_swiglu_oai_t kernel_swiglu_oai<half>;
 
