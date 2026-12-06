@@ -1,0 +1,32 @@
+== build
+release/2026-12-05 from pin/2026-12-04 (0570c9701), worktree /Users/ckemper/work/llama.cpp-release
+merging feat/metal-opt
+merging feat/dsv4-metal
+merging feat/inkling2
+  conflicts in feat/inkling2 were resolved by rerere
+merging feat/qwen-metal
+merging feat/disk-kv-cache
+merging feat/backend-async-events
+merging feat/dsv4-chat-template
+merging feat/force-exit
+merging feat/diagnostics
+record: /Users/ckemper/work/llama.cpp-tooling/releases/release-2026-12-05.txt
+done: release/2026-12-05 at 9a7ca257e
+build exit 0
+== check
+  ok    configure
+  ok    build
+  FAIL  ctest-main  (see /Users/ckemper/work/llama.cpp-tooling/releases/check-2026-12-05/ctest-main.log)
+  ok    backend-ops
+  ok    backend-ops-multi
+  ok    backend-ops-nvfp4
+  ok    graph-optimize
+  skip  ctest-model (LLAMACPP_TEST_MODELFILE is not set)
+logs: /Users/ckemper/work/llama.cpp-tooling/releases/check-2026-12-05; failed steps: 1
+(test-backend-ops prints e.g. '22614/22614 tests passed' in its log; a step is ok only if its exit status was 0)
+check exit 1
+head 9a7ca257e; other llama procs:        0
+bench done
+greedy default == LUT=0 (     100 bytes)
+profile done
+router restart requested

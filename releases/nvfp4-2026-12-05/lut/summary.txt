@@ -1,0 +1,16 @@
+The owner's #56 LUT NVFP4 mat-vec kernel in place (exp/nvfp4-lut f91dff5ab = release 62049dbfe + one commit)
+Inkling-2-Mini-NVFP4-MXFP8, M1 Ultra, router stopped, no other llama processes. llama-bench -p 512 -n 128 -r 3 -ngl 99,
+three rounds interleaved, same binary, only the environment differs.
+
+                                   tg128 (tok/s)            pp512
+  upstream kernel (baseline)       45.26 45.42 45.40 (45.36)   792.7 793.8 792.7
+  _alt kernel (GGML_METAL_NVFP4_MV_ALT=1)   47.85 47.82 47.74 (47.80)  +5.4 percent   793.6 794.1 793.2
+  LUT kernel (GGML_METAL_NVFP4_MV_LUT=1)    49.09 49.13 49.18 (49.13)  +8.3 percent   793.2 794.0 793.2
+  reference build C (owner's original branch): tg128 49.7 -> the LUT kernel closes the gap to 0.6 tok/s (1.2 percent).
+Prompt processing is unchanged by all three (the kernels only matter for the n=1 mat-vec).
+Greedy output (32 tokens) of the baseline and the LUT kernel is byte identical (100 bytes).
+Per op (OP_PROFILE, LUT on): MUL_MAT_ID nvfp4 58.9 us per call (was 79.1 with the baseline); gate_up 67.4 us (was 84.1), down 47.5 us (was 63.8).
+Correctness: full test-backend-ops 22812/22812 with the switch unset, with LUT=1 and with ALT=1; NVFP4 cases 0 failures in 40 runs with LUT=1;
+mutation (scale table 10 percent off in the LUT kernel): LUT=1 fails 306 of 493 NVFP4 cases, default passes 493/493, after revert 493/493.
+Earlier (same directory, one level up): skipping the whole scale pass gives +1.3 tok/s, so the kernel is the larger part of the gap.
+Not checked: other NVFP4 models, dense (non-MoE) NVFP4 mat-vec performance, long contexts, prompt batches; only Inkling-2-Mini at depth 0.
