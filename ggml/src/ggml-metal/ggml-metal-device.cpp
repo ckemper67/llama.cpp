@@ -7,6 +7,7 @@
 #include "ggml-impl.h"
 
 #include <cassert>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -1088,6 +1089,16 @@ static bool ggml_metal_nvfp4_mv_alt() {
     return alt;
 }
 
+// GGML_METAL_NVFP4_MV_LUT=1 (exactly "1") selects the experimental LUT NVFP4 mat-vec kernels from archive/nvfp4-kernel-56
+// (kernel_mul_mv_nvfp4_f32_lut and kernel_mul_mv_id_nvfp4_f32_lut). it wins over GGML_METAL_NVFP4_MV_ALT. read once
+static bool ggml_metal_nvfp4_mv_lut() {
+    static const bool lut = getenv("GGML_METAL_NVFP4_MV_LUT") && strcmp(getenv("GGML_METAL_NVFP4_MV_LUT"), "1") == 0;
+    return lut;
+}
+
+// threadgroup memory of the LUT kernels: q_lut (256 x half2) + d_lut (256 x float)
+static constexpr size_t GGML_METAL_NVFP4_LUT_SMEM = 256*2*sizeof(ggml_fp16_t) + 256*sizeof(float);
+
 // split-K mat-vec (FC_mul_mv_ksplit): simdgroups per threadgroup that share its rows and split K, or 0
 // for one simdgroup per row group. few rows leave the GPU underfed, so they get split. per type, from
 // llama-roofline replays of a dense 27B on M1 Ultra:
@@ -1201,7 +1212,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_NVFP4;
                 nr0 = N_R0_NVFP4;
-                if (ggml_metal_nvfp4_mv_alt()) {
+                if (ggml_metal_nvfp4_mv_lut()) {
+                    nsg    = N_SG_NVFP4_LUT;
+                    nr0    = N_R0_NVFP4_LUT;
+                    smem   = GGML_METAL_NVFP4_LUT_SMEM;
+                    suffix = "_lut";
+                } else if (ggml_metal_nvfp4_mv_alt()) {
                     nsg    = N_SG_NVFP4_ALT;
                     nr0    = N_R0_NVFP4_ALT;
                     suffix = "_alt";
@@ -1613,7 +1629,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_NVFP4;
                 nr0 = N_R0_NVFP4;
-                if (ggml_metal_nvfp4_mv_alt()) {
+                if (ggml_metal_nvfp4_mv_lut()) {
+                    nsg    = N_SG_NVFP4_LUT;
+                    nr0    = N_R0_NVFP4_LUT;
+                    smem   = GGML_METAL_NVFP4_LUT_SMEM;
+                    suffix = "_lut";
+                } else if (ggml_metal_nvfp4_mv_alt()) {
                     nsg    = N_SG_NVFP4_ALT;
                     nr0    = N_R0_NVFP4_ALT;
                     suffix = "_alt";
