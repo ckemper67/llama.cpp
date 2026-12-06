@@ -224,6 +224,11 @@ static inline void helper_mv_reduce_and_write(
 constant bool  FC_mul_mv_ksplit_v [[function_constant(FC_MUL_MV + 6)]];
 constant bool  FC_mul_mv_ksplit = is_function_constant_defined(FC_mul_mv_ksplit_v) && FC_mul_mv_ksplit_v;
 
+// the row count is not a multiple of the rows of a group: the kernels that support it clamp the rows they read to the tensor
+// (set by the host only for those shapes, so the other pipelines compile without the clamp)
+constant bool  FC_mul_mv_partial_v [[function_constant(FC_MUL_MV + 7)]];
+constant bool  FC_mul_mv_partial = is_function_constant_defined(FC_mul_mv_partial_v) && FC_mul_mv_partial_v;
+
 // writes the nr0 row sums of a mat-vec simdgroup. with split-K (ks) the simdgroups hold partial sums of
 // the same rows: they go through `part` (nsg*nr0 floats of threadgroup memory) and simdgroup 0 adds them
 template<short nr0>
@@ -1364,9 +1369,12 @@ void kernel_mul_mv_f8_e4m3_impl(
 
     device const T1 * y = (device const T1 *) (src1 + offset1);
 
+    // FC_mul_mv_partial: the last group may have fewer than NR0 rows. The rows past the end of the tensor re-read the last row (their
+    // results are not stored) instead of reading beyond it. Without it every group is full and this is the plain row offsets
     device const uint8_t * ax[NR0];
     FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+        const int rr = FC_mul_mv_partial ? min(r0 + row, args.ne01 - 1) : r0 + row;
+        const uint64_t offset0 = (uint64_t) rr*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
         ax[row] = (device const uint8_t *) ((device char *) src0 + offset0);
     }
 
@@ -1811,10 +1819,15 @@ void kernel_mul_mv_q4_K_f32_impl(
 
     const int first_row = ks ? r0 * nr0 : (r0 * NSG + sgitg) * nr0;
 
+    // FC_mul_mv_partial: the last group may have fewer than nr0 rows. The rows past the end of the tensor re-read the last row (their
+    // results are not stored) instead of reading beyond it. Without it every group is full and this is the plain row offsets
+    const int fr         = FC_mul_mv_partial ? min(first_row, args.ne0 - 1) : first_row;
+    const int rows_valid = FC_mul_mv_partial ? args.ne0 - fr : (int) nr0;
+
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
 
-    const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    const uint64_t offset0 = fr*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
     const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
 
     device const block_q4_K * x = (device const block_q4_K *) (src0 + offset0);
@@ -1872,9 +1885,10 @@ void kernel_mul_mv_q4_K_f32_impl(
                                   (acc2[2] + 1.f/256.f * acc2[3]) * sc8[5] * 1.f/16.f) -
                          dh[1] * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
 
-            q1 += args.nb01/2;
-            sc += args.nb01/2;
-            dh += args.nb01/2;
+            const uint64_t rstep = row + 1 < rows_valid ? args.nb01/2 : 0;
+            q1 += rstep;
+            sc += rstep;
+            dh += rstep;
         }
 
         y4 += ibstep * QK_K;
@@ -1924,10 +1938,15 @@ void kernel_mul_mv_q5_K_f32_impl(
 
     const int first_row = ks ? r0 * nr0 : (r0 * NSG + sgitg) * nr0;
 
+    // FC_mul_mv_partial: the last group may have fewer than nr0 rows. The rows past the end of the tensor re-read the last row (their
+    // results are not stored) instead of reading beyond it. Without it every group is full and this is the plain row offsets
+    const int fr         = FC_mul_mv_partial ? min(first_row, args.ne0 - 1) : first_row;
+    const int rows_valid = FC_mul_mv_partial ? args.ne0 - fr : (int) nr0;
+
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
 
-    const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    const uint64_t offset0 = fr*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
     const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
 
     device const block_q5_K * x = (device const block_q5_K *) (src0 + offset0);
@@ -2010,10 +2029,12 @@ void kernel_mul_mv_q5_K_f32_impl(
             sumf[row] += dh[0] * (sc8[0] * acc[0] + sc8[1] * acc[1] + sc8[4] * acc[2] + sc8[5] * acc[3]) -
                          dh[1] * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
 
-            q1 += args.nb01/4;
-            qh += args.nb01/4;
-            dh += args.nb01/2;
-            a  += args.nb01/2;
+            const uint64_t rstep2 = row + 1 < rows_valid ? args.nb01/2 : 0;
+            const uint64_t rstep4 = row + 1 < rows_valid ? args.nb01/4 : 0;
+            q1 += rstep4;
+            qh += rstep4;
+            dh += rstep2;
+            a  += rstep2;
         }
 
         y1 += ibstep * QK_K;
@@ -3224,10 +3245,15 @@ void kernel_mul_mv_iq4_xs_f32_impl(
 
     const int first_row = ks ? r0 * NR0 : (r0 * NSG + sgitg) * NR0;
 
+    // FC_mul_mv_partial: the last group may have fewer than NR0 rows. The rows past the end of the tensor re-read the last row (their
+    // results are not stored) instead of reading beyond it. Without it every group is full and this is the plain row offsets
+    const int fr         = FC_mul_mv_partial ? min(first_row, args.ne0 - 1) : first_row;
+    const int rows_valid = FC_mul_mv_partial ? args.ne0 - fr : (int) NR0;
+
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
 
-    const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    const uint64_t offset0 = fr*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
     const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
 
     device const block_iq4_xs * x = (device const block_iq4_xs *) (src0 + offset0);
@@ -3247,6 +3273,12 @@ void kernel_mul_mv_iq4_xs_f32_impl(
     float4 yl[4];
     float sumf[NR0]={0.f};
 
+    // element offset of each row of the group; the rows past the end of the tensor repeat the last one
+    int roff[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        roff[row] = min((int) row, rows_valid - 1)*ns01;
+    }
+
     device const float * yb = y + (ix + ib0) * QK_K + ib * 32 + il * 8;
 
     uint32_t aux32[2];
@@ -3263,7 +3295,7 @@ void kernel_mul_mv_iq4_xs_f32_impl(
         yl[3] = y4[5];
 
         for (short row = 0; row < NR0; ++row) {
-            device const block_iq4_xs & xb = x[row*ns01 + ibl];
+            device const block_iq4_xs & xb = x[roff[row] + ibl];
             device const uint32_t * q4 = (device const uint32_t *)(xb.qs + 16*ib + 8*il);
 
             float4 acc1 = {0.f}, acc2 = {0.f};
@@ -3572,10 +3604,15 @@ void kernel_mul_mv_nvfp4_alt_f32_impl(
 
     const int first_row = (r0 * NSG + sgitg) * NR0;
 
+    // FC_mul_mv_partial: the last group may have fewer than NR0 rows. The rows past the end of the tensor re-read the last row (their
+    // results are not stored) instead of reading beyond it. Without it every group is full and this is the plain row offsets
+    const int fr         = FC_mul_mv_partial ? min(first_row, args.ne0 - 1) : first_row;
+    const int rows_valid = FC_mul_mv_partial ? args.ne0 - fr : (int) NR0;
+
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
 
-    const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    const uint64_t offset0 = fr*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
     const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
 
     device const block_nvfp4 * x = (device const block_nvfp4 *) (src0 + offset0);
@@ -3591,6 +3628,12 @@ void kernel_mul_mv_nvfp4_alt_f32_impl(
     float4 yl[4];
     float sumf[NR0]={0.f};
 
+    // element offset of each row of the group; the rows past the end of the tensor repeat the last one
+    int roff[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        roff[row] = min((int) row, rows_valid - 1)*ns01;
+    }
+
     device const float * yb = y + ix*QK_NVFP4 + it*QK_NVFP4_SUB;
 
     // see [TAG_MUL_MV_WEIRD]
@@ -3604,7 +3647,7 @@ void kernel_mul_mv_nvfp4_alt_f32_impl(
         yl[3] = y4[3];
 
         FOR_UNROLL (short row = 0; row < NR0; row++) {
-            device const block_nvfp4 & xb = x[row*ns01 + ib];
+            device const block_nvfp4 & xb = x[roff[row] + ib];
 
             // blocks are 36 bytes, so the quant words are 4-byte aligned
             device const uint32_t * q4 = (device const uint32_t *) (xb.qs + 8*it);
