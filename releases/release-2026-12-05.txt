@@ -1,6 +1,6 @@
 release: release/2026-12-05
-head:    62a6ff15af9ed6de96b4404a7ab35ba696991ed8
-built:   2026-12-05 13:17:43
+head:    62049dbfe8a794f4cab004b58ba6e3a284202143
+built:   2026-12-05 15:05:24
 pin:     pin/2026-12-04 -> 0570c970176489f4e89d9168822e1b0516a349d0
 manifest: release.manifest
 
@@ -13,7 +13,7 @@ merged, in order:
   30e968407  feat/backend-async-events
   5463f6edd  feat/dsv4-chat-template
   273140ba5  feat/force-exit
-  7d2fa06f5  feat/diagnostics
+  182850003  feat/diagnostics
 
 conflicts resolved from rerere: feat/inkling2
 third-party branches: 0
