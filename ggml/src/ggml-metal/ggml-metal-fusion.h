@@ -45,7 +45,11 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
     GGML_METAL_FUSION_MUL_MAT_CONT, // MUL_MAT + CONT of a view with the mat-mul's layout: the mat-vec writes the copy
     GGML_METAL_FUSION_MUL_MAT_MULTI, // MUL_MAT x N mat-vecs sharing one f32 src1 row (one dispatch)
+    GGML_METAL_FUSION_HC_GATE,      // MUL + ADD + SIGMOID + SCALE (DeepSeek-V4 hyper-connection gates)
+    GGML_METAL_FUSION_RMS_NORM_MUL_MV, // RMS_NORM + MUL_MAT f16 for one row (DeepSeek-V4 hyper-connection mixes)
+    GGML_METAL_FUSION_DSV4_HC_PRE_NORM, // DSV4_HC_PRE + RMS_NORM + MUL (DeepSeek-V4 hyper-connection pre + layer norm)
     GGML_METAL_FUSION_TOP_K_MASK_SELECT, // TOP_K + CONT + TOP_K_MASK: the mask of the top-k columns, by radix select
+    GGML_METAL_FUSION_ADD_DSV4_HC_POST,  // ADD + DSV4_HC_POST: the hc post adds the two summands of its x
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
