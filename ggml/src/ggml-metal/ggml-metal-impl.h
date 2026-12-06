@@ -828,8 +828,6 @@ typedef struct {
     uint64_t nb1;      // dst
 } ggml_metal_kargs_loop_ctrl_apply;
 
-#define GGML_METAL_REL_POS_MASK_MAX_EXTENT 4096
-
 typedef struct {
     int32_t  n_kv;
     int32_t  n_ts;     // tokens per stream

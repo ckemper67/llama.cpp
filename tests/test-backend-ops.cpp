@@ -14230,6 +14230,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // the generic path of the kernel: r too wide to stage (70 heads x 16), another bias width (12, 20), no sinks
     test_cases.emplace_back(new test_rel_pos_mask(300, 3, 1, 70, 64, GGML_TYPE_F16, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_rel_pos_mask(300, 7, 1, 24, 64, GGML_TYPE_F16, GGML_TYPE_F16, true, 16, true));
+    // an extent beyond what a threadgroup could hold (the op has no such limit)
+    test_cases.emplace_back(new test_rel_pos_mask(200, 3, 1, 24, 5000, GGML_TYPE_F16, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_rel_pos_mask(77, 6, 2, 5, 64, GGML_TYPE_F16, GGML_TYPE_F32, true, 12));
     test_cases.emplace_back(new test_rel_pos_mask(77, 3, 1, 7, 64, GGML_TYPE_F32, GGML_TYPE_F16, false, 20));
 

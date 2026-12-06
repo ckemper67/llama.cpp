@@ -1750,8 +1750,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_L2_NORM:
             return has_simdgroup_reduction && ggml_is_contiguous_rows(op->src[0]);
         case GGML_OP_REL_POS_MASK:
-            // the bias table column in threadgroup memory; contiguous r, sinks, rel_pos rows and the mask / dst rows
-            return op->src[1]->ne[1] <= GGML_METAL_REL_POS_MASK_MAX_EXTENT && op->src[1]->nb[0] == sizeof(float) &&
+            // contiguous bias, r, sinks, rel_pos rows and the mask / dst rows (any extent: the bias is read from device memory)
+            return op->src[1]->nb[0] == sizeof(float) &&
                 op->src[2]->nb[0] == sizeof(float) && ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op) &&
                 (op->src[3] == NULL || ggml_is_contiguous(op->src[3])) && op->src[4]->nb[0] == sizeof(int32_t);
         case GGML_OP_LOOP_CTRL_GATE:
