@@ -81,6 +81,13 @@ static inline float ue4m3_to_fp32(uint8_t x) {
     return e == 0 ? m*(1.0f/512.0f) : as_type<float>((uint32_t) (((e + 120) << 23) | (m << 20)));
 }
 
+// OCP FP8 E4M3 element, same decode as ggml_f8_e4m3_to_fp32. 0x7F and 0xFF set the top fp16 exponent bit and decode
+// to NaN. the value is scaled by 2^-8 so that it can be fused with the scale of a block
+static inline half f8_e4m3_to_fp16_s8(uint32_t x) {
+    const ushort v = x & 0x7F;
+    return as_type<half>(ushort((v << 7) | (((v + 1) >> 7) << 14) | ((x & 0x80) << 8)));
+}
+
 static inline float dot(float x, float y) {
     return x*y;
 }
