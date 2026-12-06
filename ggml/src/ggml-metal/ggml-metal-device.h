@@ -58,6 +58,8 @@ struct ggml_metal_pipeline_with_params {
     bool cnt;
 
     bool ksplit; // mat-vec: the simdgroups of a threadgroup split K over the same nr0 rows
+
+bool fuse_scale; // mat-vec: the kernel applies the weight scale of the op itself (needs the scale buffer, see ggml_metal_kargs_mul_mv_scale)
 };
 
 int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_with_params pipeline);

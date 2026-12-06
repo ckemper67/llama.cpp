@@ -704,6 +704,13 @@ typedef struct {
     int32_t  nr0;
 } ggml_metal_kargs_mul_mv_id;
 
+// the weight scale (F32) of a MUL_MAT / MUL_MAT_ID that a mat-vec kernel multiplies into the rows it writes
+// (kernel_mul_mv_nvfp4_f32_lut_s and kernel_mul_mv_id_nvfp4_f32_lut_s), instead of the separate scale pass
+typedef struct {
+    uint64_t s_nb0; // byte stride of the scale over the output rows, 0: one value for all rows
+    uint64_t s_nb1; // byte stride of the scale over the experts (MUL_MAT_ID), 0: the scale is not per expert
+} ggml_metal_kargs_mul_mv_scale;
+
 // NORM
 // RMS_NORM
 typedef struct {
