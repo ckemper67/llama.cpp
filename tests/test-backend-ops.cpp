@@ -10406,17 +10406,18 @@ struct test_rel_pos_mask : public test_case {
     const ggml_type type_mask;
     const ggml_type type;
     const bool      sinks;
+    const bool      causal; // distances of a decode / prefill ending at the last key (most are out of the extent), not uniform
     const int64_t   n_rel; // the width of the bias table and of r: 16 in Inkling-2 (the kernel stages r then), others use the generic path
 
     std::string vars() override {
-        return VARS_TO_STR9(n_kv, n_tokens, n_stream, n_head, extent, type_mask, type, sinks, n_rel);
+        return VARS_TO_STR10(n_kv, n_tokens, n_stream, n_head, extent, type_mask, type, sinks, n_rel, causal);
     }
 
     test_rel_pos_mask(int64_t n_kv = 300, int64_t n_tokens = 1, int64_t n_stream = 1, int64_t n_head = 24, int64_t extent = 1024,
             ggml_type type_mask = GGML_TYPE_F16, ggml_type type = GGML_TYPE_F16, bool sinks = true,
-            int64_t n_rel = 16)
+            int64_t n_rel = 16, bool causal = false)
         : n_kv(n_kv), n_tokens(n_tokens), n_stream(n_stream), n_head(n_head), extent(extent), type_mask(type_mask), type(type), sinks(sinks),
-          n_rel(n_rel) {}
+          causal(causal), n_rel(n_rel) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * mask = ggml_new_tensor_4d(ctx, type_mask, n_kv, n_tokens/n_stream, 1, n_stream);
@@ -10448,6 +10449,13 @@ struct test_rel_pos_mask : public test_case {
                 std::vector<int32_t> data(ggml_nelements(t));
                 for (auto & v : data) {
                     v = dist(rng);
+                }
+                if (causal) {
+                    for (int64_t i1 = 0; i1 < t->ne[1]; i1++) {
+                        for (int64_t i0 = 0; i0 < t->ne[0]; i0++) {
+                            data[i1*t->ne[0] + i0] = (int32_t) ((n_kv - n_tokens + i1) - i0);
+                        }
+                    }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
             } else {
@@ -14221,6 +14229,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rel_pos_mask(1100, 3, 1, 24, 1024, GGML_TYPE_F16, GGML_TYPE_F16, false));
     // the generic path of the kernel: r too wide to stage (70 heads x 16), another bias width (12, 20), no sinks
     test_cases.emplace_back(new test_rel_pos_mask(300, 3, 1, 70, 64, GGML_TYPE_F16, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_rel_pos_mask(300, 7, 1, 24, 64, GGML_TYPE_F16, GGML_TYPE_F16, true, 16, true));
     test_cases.emplace_back(new test_rel_pos_mask(77, 6, 2, 5, 64, GGML_TYPE_F16, GGML_TYPE_F32, true, 12));
     test_cases.emplace_back(new test_rel_pos_mask(77, 3, 1, 7, 64, GGML_TYPE_F32, GGML_TYPE_F16, false, 20));
 
@@ -17324,9 +17333,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // Inkling-2-Mini relative-position mask of a global layer (24 heads, extent 1024) at prefill (512 tokens) and decode,
     // over the context depth: the op writes [n_kv, n_tokens, 24] and takes a quarter of a long prefill
     for (int64_t n_kv : {8192, 32768, 131072}) {
-        test_cases.emplace_back(new test_rel_pos_mask(n_kv, 512, 1, 24, 1024, GGML_TYPE_F16, GGML_TYPE_F16, true));
+        test_cases.emplace_back(new test_rel_pos_mask(n_kv, 512, 1, 24, 1024, GGML_TYPE_F16, GGML_TYPE_F16, true, 16, true));
     }
-    test_cases.emplace_back(new test_rel_pos_mask(32768, 1, 1, 24, 1024, GGML_TYPE_F16, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_rel_pos_mask(32768, 1, 1, 24, 1024, GGML_TYPE_F16, GGML_TYPE_F16, true, 16, true));
 
     for (int K : {3, 5}) {
         for (int IC : {256, 2560}) {
