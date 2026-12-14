@@ -43,6 +43,9 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
+    GGML_METAL_FUSION_MUL_MAT_CONT, // MUL_MAT + CONT of a view with the mat-mul's layout: the mat-vec writes the copy
+    GGML_METAL_FUSION_MUL_MAT_MULTI, // MUL_MAT x N mat-vecs sharing one f32 src1 row (one dispatch)
+    GGML_METAL_FUSION_TOP_K_MASK_SELECT, // TOP_K + CONT + TOP_K_MASK: the mask of the top-k columns, by radix select
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
