@@ -1043,6 +1043,14 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "RMS_NORM_BACK",
     "GROUP_NORM",
     "L2_NORM",
+    "L2_CLIP",
+    "DEPTH_ATTN",
+    "SHORT_CONV",
+    "CONV_STATE_STORE",
+    "MOE_REDUCE",
+    "LOOP_CTRL_GATE",
+    "LOOP_CTRL_APPLY",
+    "REL_POS_MASK",
 
     "MUL_MAT",
     "MUL_MAT_ID",
@@ -1129,7 +1137,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1161,6 +1169,14 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "rms_norm_back(x)",
     "group_norm(x)",
     "l2_norm(x)",
+    "l2_clip(x)",
+    "depth_attn(x)",
+    "short_conv(x)",
+    "conv_state_store(x)",
+    "moe_reduce(x)",
+    "loop_ctrl_gate(x)",
+    "loop_ctrl_apply(x)",
+    "rel_pos_mask(x)",
 
     "X*Y",
     "X[i]*Y",
@@ -1247,7 +1263,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -1286,9 +1302,11 @@ static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
     "GEGLU_ERF",
     "GEGLU_QUICK",
     "SWIGLU_CLAMP",
+    "SITU",
+    "SIGMOID",
 };
 
-static_assert(GGML_GLU_OP_COUNT == 7, "GGML_GLU_OP_COUNT != 7");
+static_assert(GGML_GLU_OP_COUNT == 9, "GGML_GLU_OP_COUNT != 9");
 
 static_assert(sizeof(struct ggml_object)%GGML_MEM_ALIGN == 0, "ggml_object size must be a multiple of GGML_MEM_ALIGN");
 static_assert(sizeof(struct ggml_tensor)%GGML_MEM_ALIGN == 0, "ggml_tensor size must be a multiple of GGML_MEM_ALIGN");
@@ -3161,6 +3179,35 @@ struct ggml_tensor * ggml_swiglu_oai(
     return result;
 }
 
+struct ggml_tensor * ggml_sigmoid_split(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b) {
+    return ggml_glu_impl(ctx, a, b, GGML_GLU_OP_SIGMOID, false);
+}
+
+struct ggml_tensor * ggml_situ_split(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * scale,
+        struct ggml_tensor  * ids,
+        float                 beta,
+        float                 linear_beta) {
+    GGML_ASSERT(beta > 0.0f);
+    GGML_ASSERT((ids == NULL) || (scale != NULL && ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
+                                  ids->ne[0] == a->ne[1] && ids->ne[1] == a->ne[2] && a->ne[3] == 1));
+    GGML_ASSERT(scale == NULL || (scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) &&
+                                  (ids != NULL || ggml_nelements(scale) == ggml_nrows(a))));
+    struct ggml_tensor * result = ggml_glu_impl(ctx, a, b, GGML_GLU_OP_SITU, false);
+    ggml_set_op_params_f32(result, 2, beta);
+    ggml_set_op_params_f32(result, 3, linear_beta);
+    result->src[2] = scale;
+    result->src[3] = ids;
+
+    return result;
+}
+
 struct ggml_tensor * ggml_swiglu_clamp(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
@@ -3316,6 +3363,239 @@ struct ggml_tensor * ggml_l2_norm_inplace(
         struct ggml_tensor  * a,
         float                 eps) {
     return ggml_l2_norm_impl(ctx, a, eps, true);
+}
+
+// ggml_l2_clip
+
+struct ggml_tensor * ggml_l2_clip(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * post,
+        float                 threshold,
+        float                 eps) {
+    GGML_ASSERT(b == NULL || (b->ne[0] == a->ne[0] && ggml_can_repeat(b, a)));
+    GGML_ASSERT(post == NULL || (post->type == GGML_TYPE_F32 && ggml_is_contiguous(post) &&
+                                 post->ne[0] == 1 && post->ne[1] == 1 && post->ne[2] == a->ne[2] && post->ne[3] == a->ne[3]));
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+
+    ggml_set_op_params_f32(result, 0, threshold);
+    ggml_set_op_params_f32(result, 1, eps);
+
+    result->op     = GGML_OP_L2_CLIP;
+    result->src[0] = a;
+    result->src[1] = b;
+    result->src[2] = post;
+
+    return result;
+}
+
+// ggml_short_conv
+
+struct ggml_tensor * ggml_short_conv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * weight,
+        struct ggml_tensor  * dynamic,
+        float                 scale) {
+    const int64_t n_conv     = weight->ne[0];
+    const int64_t n_channels = cur->ne[0];
+    const int64_t n_seqs     = cur->ne[2];
+    const int64_t n_tokens   = cur->ne[1]*cur->ne[2];
+
+    GGML_ASSERT(past->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32);
+    GGML_ASSERT(past->ne[0] == n_conv - 1 && past->ne[1] == n_channels && past->ne[2] == n_seqs && past->nb[0] == sizeof(float));
+    GGML_ASSERT(weight->ne[1] == n_channels && ggml_is_contiguous(weight));
+    GGML_ASSERT(cur->nb[0] == sizeof(float) && cur->ne[3] == 1);
+    GGML_ASSERT(dynamic == NULL || (dynamic->type == GGML_TYPE_F32 && dynamic->ne[0] == n_conv &&
+                                    n_channels % dynamic->ne[1] == 0 && dynamic->ne[2] == n_tokens && dynamic->nb[0] == sizeof(float)));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_channels, n_tokens);
+
+    ggml_set_op_params_f32(result, 0, scale);
+
+    result->op     = GGML_OP_SHORT_CONV;
+    result->src[0] = past;
+    result->src[1] = cur;
+    result->src[2] = weight;
+    result->src[3] = dynamic;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_conv_state_store(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * dst) {
+    const int64_t n_cols     = past->ne[0];
+    const int64_t n_channels = cur->ne[0];
+    const int64_t n_seqs     = cur->ne[2];
+
+    GGML_ASSERT(past->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(past->ne[1] == n_channels && past->ne[2] == n_seqs && past->nb[0] == sizeof(float));
+    GGML_ASSERT(cur->nb[0] == sizeof(float) && cur->ne[3] == 1);
+    GGML_ASSERT(dst->ne[0] == n_cols && dst->ne[1] == n_channels && dst->ne[2] == n_seqs && dst->ne[3] == 1);
+    GGML_ASSERT(dst->nb[0] == sizeof(float) && dst->nb[1] == (size_t) n_cols * sizeof(float));
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, dst);
+
+    result->op     = GGML_OP_CONV_STATE_STORE;
+    result->src[0] = past;
+    result->src[1] = cur;
+    result->src[2] = dst;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_moe_reduce(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * experts,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * scale,
+        struct ggml_tensor  * ids) {
+    const int64_t n_embd        = experts->ne[0];
+    const int64_t n_expert_used = experts->ne[1];
+    const int64_t n_tokens      = experts->ne[2];
+
+    GGML_ASSERT(experts->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(experts) && ggml_is_contiguous(weights) && experts->ne[3] == 1);
+    GGML_ASSERT(weights->ne[0] == 1 && weights->ne[1] == n_expert_used && weights->ne[2] == n_tokens && weights->ne[3] == 1);
+    GGML_ASSERT((scale == NULL) == (ids == NULL));
+    GGML_ASSERT(scale == NULL || (scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) &&
+                                  ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
+                                  ids->ne[0] == n_expert_used && ids->ne[1] == n_tokens));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+
+    result->op     = GGML_OP_MOE_REDUCE;
+    result->src[0] = experts;
+    result->src[1] = weights;
+    result->src[2] = scale;
+    result->src[3] = ids;
+
+    return result;
+}
+
+// ggml_loop_ctrl_gate
+
+struct ggml_tensor * ggml_loop_ctrl_gate(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * down,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * msg,
+        float                 eps) {
+    const int64_t n = cur->ne[0];
+
+    GGML_ASSERT(down->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 && msg->type == GGML_TYPE_F32);
+    GGML_ASSERT(down->ne[0] == 2*n && ggml_is_contiguous(down));
+    GGML_ASSERT(ggml_are_same_shape(cur, msg) && ggml_nrows(cur) == cur->ne[1]);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, down->ne[1], cur->ne[1]);
+
+    ggml_set_op_params_f32(result, 0, eps);
+
+    result->op     = GGML_OP_LOOP_CTRL_GATE;
+    result->src[0] = down;
+    result->src[1] = cur;
+    result->src[2] = msg;
+
+    return result;
+}
+
+// ggml_loop_ctrl_apply
+
+struct ggml_tensor * ggml_loop_ctrl_apply(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * gain,
+        struct ggml_tensor  * forget,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * msg) {
+    const int64_t n    = cur->ne[0];
+    const int64_t rank = gate->ne[0];
+
+    GGML_ASSERT(gate->type == GGML_TYPE_F32 && gain->type == GGML_TYPE_F32 && forget->type == GGML_TYPE_F32);
+    GGML_ASSERT(gain->ne[0] == rank && gain->ne[1] == n && ggml_are_same_shape(gain, forget));
+    GGML_ASSERT(ggml_is_contiguous(gain) && ggml_is_contiguous(forget));
+    GGML_ASSERT(ggml_are_same_shape(cur, msg) && ggml_nrows(cur) == cur->ne[1] && gate->ne[1] == cur->ne[1]);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, cur->ne[1]);
+
+    result->op     = GGML_OP_LOOP_CTRL_APPLY;
+    result->src[0] = gate;
+    result->src[1] = gain;
+    result->src[2] = forget;
+    result->src[3] = cur;
+    result->src[4] = msg;
+
+    return result;
+}
+
+// ggml_rel_pos_mask
+
+struct ggml_tensor * ggml_rel_pos_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * bias,
+        struct ggml_tensor  * r,
+        struct ggml_tensor  * sinks,
+        struct ggml_tensor  * rel_pos,
+        enum   ggml_type      type) {
+    const int64_t n_kv     = mask->ne[0];
+    const int64_t n_stream = mask->ne[3];
+    const int64_t n_head   = r->ne[1];
+    const int64_t n_tokens = r->ne[2];
+
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+    GGML_ASSERT(mask->ne[2] == 1 && mask->ne[1]*n_stream == n_tokens);
+    GGML_ASSERT(bias->type == GGML_TYPE_F32 && r->type == GGML_TYPE_F32 && bias->ne[0] == r->ne[0]);
+    GGML_ASSERT(rel_pos->type == GGML_TYPE_I32 && rel_pos->ne[0] == n_kv && rel_pos->ne[1] == n_tokens);
+    GGML_ASSERT(sinks == NULL || (sinks->type == GGML_TYPE_F32 && ggml_nelements(sinks) == n_head*n_tokens));
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_stream, n_head, n_stream);
+
+    result->op     = GGML_OP_REL_POS_MASK;
+    result->src[0] = mask;
+    result->src[1] = bias;
+    result->src[2] = r;
+    result->src[3] = sinks;
+    result->src[4] = rel_pos;
+
+    return result;
+}
+
+// ggml_depth_attn
+
+struct ggml_tensor * ggml_depth_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * states,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * query,
+        float                 scale,
+        float                 eps) {
+    const int64_t n        = cur->ne[0];
+    const int64_t n_tokens = ggml_nrows(cur);
+
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && query->type == GGML_TYPE_F32);
+    GGML_ASSERT(query->ne[0] == n && ggml_nrows(query) == query->ne[1]);
+    GGML_ASSERT(states == NULL || (states->type == GGML_TYPE_F32 && states->ne[0] == n &&
+                                   states->ne[2] == n_tokens && states->ne[3] == 1));
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, query->ne[1], n_tokens);
+
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_f32(result, 1, eps);
+
+    result->op     = GGML_OP_DEPTH_ATTN;
+    result->src[0] = cur;
+    result->src[1] = query;
+    result->src[2] = states;
+
+    return result;
 }
 
 // ggml_prec

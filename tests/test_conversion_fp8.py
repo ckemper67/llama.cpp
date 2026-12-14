@@ -837,6 +837,34 @@ class TestInkling2PackedConversion(unittest.TestCase):
                         reference = gguf.quantize(expected[mxfp8_name], expected_qtype)
                         self.assertEqual(self.written_bytes(mxfp8_info.tensor, path / "tensor.bin"), reference.tobytes(), mxfp8_name)
 
+    def test_auto_outtype_keeps_experts_quantized(self):
+        """With the default outtype, NVFP4 experts are repacked losslessly with a per-expert .scale and MXFP8 experts stay MXFP8."""
+        self.N_EMBD, self.N_FF = 256, 128  # rows that are whole NVFP4 (64) and MXFP8 (128) blocks
+        tensors, quant_groups, expected = self.packed_checkpoint()
+        for eager in (False, True):
+            with self.subTest(eager=eager), tempfile.TemporaryDirectory() as directory:
+                model = self.converter(Path(directory), tensors, quant_groups, gguf.LlamaFileType.GUESSED, eager)
+                with self.assertLogs("hf-to-gguf", level="WARNING"):
+                    model.prepare_tensors()
+                infos = model.gguf_writer.tensors[0]
+                for target, projection in (("gate_up", "w13"), ("down", "w2")):
+                    name = f"blk.0.ffn_{target}_exps"
+                    info = infos[name + ".weight"]
+                    self.assertEqual(info.dtype, gguf.GGMLQuantizationType.NVFP4)
+                    raw = np.frombuffer(self.written_bytes(info.tensor, Path(directory) / "tensor.bin"), dtype=np.uint8)
+                    values = gguf.dequantize(raw, info.dtype).reshape(expected[name + ".weight"].shape)
+                    prefix = f"model.llm.layers.0.mlp.experts.{projection}_weight"
+                    outer = (tensors[prefix + "_amax"] / tensors[prefix + "_outer_scale_denominator"]).numpy()
+                    np.testing.assert_array_equal(np.asarray(infos[name + ".scale"].tensor, dtype=np.float32), outer)
+                    np.testing.assert_array_equal(values * outer[:, None, None], expected[name + ".weight"])
+
+                    name = f"blk.1.ffn_{target}_exps"
+                    info = infos[name + ".weight"]
+                    self.assertEqual(info.dtype, gguf.GGMLQuantizationType.MXFP8)
+                    self.assertNotIn(name + ".scale", infos)
+                    raw = np.frombuffer(self.written_bytes(info.tensor, Path(directory) / "tensor.bin"), dtype=np.uint8)
+                    np.testing.assert_array_equal(gguf.dequantize(raw, info.dtype).reshape(expected[name + ".weight"].shape), expected[name + ".weight"])
+
     def test_auto_falls_back_when_nvfp4_cols_not_multiple_of_64(self):
         """NVFP4 projections whose row width is not a multiple of 64 fall back to dequantization on --outtype auto."""
         tensors, quant_groups, _ = self.packed_checkpoint(n_ff=160)
