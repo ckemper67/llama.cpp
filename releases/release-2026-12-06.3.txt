@@ -1,0 +1,19 @@
+release: release/2026-12-06.3
+head:    efff44bf680c6394826497c5d86058d003d88e6f
+built:   2026-12-06 14:54:35
+pin:     pin/2026-12-04 -> 0570c970176489f4e89d9168822e1b0516a349d0
+manifest: release.manifest
+
+merged, in order:
+  6a119dd05  feat/metal-opt
+  5d11216ee  feat/dsv4-metal
+  705e02813  feat/inkling2
+  05b0deabd  feat/qwen-metal
+  bd06e17a8  feat/disk-kv-cache
+  30e968407  feat/backend-async-events
+  5463f6edd  feat/dsv4-chat-template
+  273140ba5  feat/force-exit
+  182850003  feat/diagnostics
+
+conflicts resolved from rerere: feat/inkling2
+third-party branches: 0

@@ -10,7 +10,7 @@
 # Order: generic base first, the model branches on it, independent features, third-party PRs,
 # diagnostics last (it touches the same Metal files as the tuning features).
 
-pin pin/2026-12-04
+pin pin/2026-12-13
 
 merge feat/metal-opt
 merge feat/dsv4-metal
