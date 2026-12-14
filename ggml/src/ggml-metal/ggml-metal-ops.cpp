@@ -4112,6 +4112,12 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
         return type;
     }
 
+    // nvfp4 has a dequant kernel (kernel_flash_attn_ext_kv_nvfp4_f16) but no native FA
+    // kernel and no inline dequant in the vec kernel, so it always goes through the copy
+    if (type == GGML_TYPE_NVFP4) {
+        return GGML_TYPE_F16;
+    }
+
     const bool has_rows = op->src[5] != nullptr;
     const bool rows_gather = has_rows && !ggml_metal_op_flash_attn_ext_use_vec(op);
 
