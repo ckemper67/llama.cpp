@@ -23,4 +23,8 @@ merge feat/force-exit
 
 ext
 
+# after ext: the nvfp4 kv_rows kernel instantiates kernel_flash_attn_ext_rows_q, which
+# ext/pr-34042 introduces. Merging this before ext would leave the FA kernel undefined.
+merge feat/nvfp4-quant
+
 merge feat/diagnostics
