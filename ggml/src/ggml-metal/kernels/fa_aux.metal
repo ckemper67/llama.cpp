@@ -47,6 +47,7 @@ template [[host_name("kernel_flash_attn_ext_kv_q4_1_f16")]] kernel kernel_flash_
 template [[host_name("kernel_flash_attn_ext_kv_q5_0_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_q5_0, 32, dequantize_q5_0>;
 template [[host_name("kernel_flash_attn_ext_kv_q5_1_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_q5_1, 32, dequantize_q5_1>;
 template [[host_name("kernel_flash_attn_ext_kv_q8_0_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_q8_0, 32, dequantize_q8_0>;
+template [[host_name("kernel_flash_attn_ext_kv_nvfp4_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_nvfp4, QK_NVFP4, dequantize_nvfp4>;
 
 // gather the K/V cache rows referenced by the kv_rows lists into contiguous buffers
 // - one threadgroup per (row, stream); the attention is then run as a standard dense op over the
@@ -138,6 +139,9 @@ constant bool FC_flash_attn_ext_pad_has_mask [[function_constant(FC_FLASH_ATTN_E
 constant bool FC_flash_attn_ext_pad_has_rows [[function_constant(FC_FLASH_ATTN_EXT_PAD + 1)]];
 
 constant int32_t FC_flash_attn_ext_pad_ncpsg [[function_constant(FC_FLASH_ATTN_EXT_PAD + 25)]];
+
+// nvfp4 rows gather; kernel_flash_attn_ext_rows_q is defined by upstream PR 34042 (merged before this branch)
+template [[host_name("kernel_flash_attn_ext_rows_nvfp4")]] kernel kernel_flash_attn_ext_rows_q_t kernel_flash_attn_ext_rows_q<block_nvfp4, QK_NVFP4, dequantize_nvfp4>;
 
 // pad the last chunk of C elements of k and v into a an extra pad buffer
 // - with kv_rows, the rows of the last chunk are gathered through the row list (the K/V cache is shared by all streams)
