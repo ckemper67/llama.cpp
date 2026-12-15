@@ -226,6 +226,14 @@ typedef struct {
 } block_nvfp4;
 static_assert(sizeof(block_nvfp4) == sizeof(uint8_t)*(QK_NVFP4/QK_NVFP4_SUB) + QK_NVFP4/2, "wrong nvfp4 block size/padding");
 
+#define QK_MXFP8 128
+#define QK_MXFP8_SUB 32  // sub-block size for the E8M0 scales
+typedef struct {
+    uint8_t qs[QK_MXFP8/QK_MXFP8_SUB][QK_MXFP8_SUB]; // E4M3 weights
+    uint8_t e[QK_MXFP8/QK_MXFP8_SUB];                // E8M0 scales, one per 32-weight sub-block
+} block_mxfp8;
+static_assert(sizeof(block_mxfp8) == sizeof(uint8_t)*(QK_MXFP8/QK_MXFP8_SUB) + QK_MXFP8, "wrong mxfp8 block size/padding");
+
 #define QK5_0 32
 typedef struct {
     ggml_half d;           // delta
