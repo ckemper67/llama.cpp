@@ -233,6 +233,578 @@ kernel void kernel_l2_norm_impl(
 
 typedef decltype(kernel_l2_norm_impl<float, float>) kernel_l2_norm_t;
 
+// scale each row down to an L2 norm of at most threshold, after the optional scale (broadcast over the rows)
+template <typename T>
+kernel void kernel_l2_clip_impl(
+        constant ggml_metal_kargs_l2_clip & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device const float * post,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i03 = tgpig.z;
+    const int i02 = tgpig.y;
+    const int i01 = tgpig.x;
+
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    device const T * x = (device const T *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
+    device const T * s = (device const T *) (src1 + (i03 % args.ne13)*args.nb13 + (i02 % args.ne12)*args.nb12 + (i01 % args.ne11)*args.nb11);
+    device       T * y = (device       T *) (dst  + i03*args.nb3  + i02*args.nb2  + i01*args.nb1);
+
+    float sumf = 0.0f;
+
+    for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+        const T v = args.has_scale ? x[i00]*s[i00] : x[i00];
+        sumf += dot(v, v);
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float p = args.has_post ? post[i03*args.ne02 + i02] : 1.0f;
+    const float factor = clamp(args.threshold/(sqrt(sumf) + args.eps), 0.0f, 1.0f) * p;
+
+    for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+        y[i00] = (args.has_scale ? x[i00]*s[i00] : x[i00]) * factor;
+    }
+}
+
+typedef decltype(kernel_l2_clip_impl<float>) kernel_l2_clip_t;
+
+// a threadgroup per R rows of down and a token: all its threads split each row (a row per simdgroup would walk
+// 4608 elements serially), and it reduces the two norms of its token itself rather than waiting for a separate pass
+template <typename T>
+kernel void kernel_loop_ctrl_gate(
+        constant ggml_metal_kargs_loop_ctrl_gate & args,
+        device const char * src0, // down
+        device const char * src1, // cur
+        device const char * src2, // msg
+        device       char * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr int R  = 4;          // rows per threadgroup
+    constexpr int NV = 2 + 2*R;    // per simdgroup: the two sums of squares, then the dots with cur and msg of each row
+
+    const int t   = tgpig.y;
+    const int r0  = tgpig.x*R;
+    const int nsg = ntg.x/N_SIMDWIDTH;
+
+    device const T * c = (device const T *) (src1 + t*args.nb11);
+    device const T * m = (device const T *) (src2 + t*args.nb21);
+
+    float acc[NV] = {0.0f};
+    for (int i = tpitg.x; i < args.n; i += ntg.x) {
+        const T ci = c[i];
+        const T mi = m[i];
+        acc[0] += dot(ci, ci);
+        acc[1] += dot(mi, mi);
+        for (int r = 0; r < R; r++) {
+            if (r0 + r < args.rank) {
+                device const T * w = (device const T *) (src0 + (r0 + r)*args.nb01);
+                acc[2 + 2*r + 0] += dot(w[i],          ci);
+                acc[2 + 2*r + 1] += dot(w[args.n + i], mi);
+            }
+        }
+    }
+    for (int k = 0; k < NV; k++) {
+        acc[k] = simd_sum(acc[k]);
+        if (tiisg == 0) {
+            shmem_f32[sgitg*NV + k] = acc[k];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tpitg.x < R && r0 + tpitg.x < args.rank) {
+        const int r = tpitg.x;
+        float tot[NV] = {0.0f};
+        for (int g = 0; g < nsg; g++) {
+            tot[0] += shmem_f32[g*NV + 0];
+            tot[1] += shmem_f32[g*NV + 1];
+            tot[2] += shmem_f32[g*NV + 2 + 2*r + 0];
+            tot[3] += shmem_f32[g*NV + 2 + 2*r + 1];
+        }
+        const float rc = 1.0f/sqrt(tot[0]*args.rn + args.eps);
+        const float rm = 1.0f/sqrt(tot[1]*args.rn + args.eps);
+        ((device float *) (dst + t*args.nb1))[r0 + r] = rc*tot[2] + rm*tot[3];
+    }
+}
+
+typedef decltype(kernel_loop_ctrl_gate<float>) kernel_loop_ctrl_gate_t;
+
+template [[host_name("kernel_loop_ctrl_gate_f32")]]   kernel kernel_loop_ctrl_gate_t kernel_loop_ctrl_gate<float>;
+template [[host_name("kernel_loop_ctrl_gate_f32_4")]] kernel kernel_loop_ctrl_gate_t kernel_loop_ctrl_gate<float4>;
+
+// a simdgroup per R outputs, its lanes split the rank: the weight rows are read coalesced, not a 256-byte row per thread
+template <typename T>
+kernel void kernel_loop_ctrl_apply(
+        constant ggml_metal_kargs_loop_ctrl_apply & args,
+        device const char * src0, // gate
+        device const char * src1, // gain
+        device const char * src2, // forget
+        device const char * src3, // cur
+        device const char * src4, // msg
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr int R = 4;
+    const int nsg = ntg.x/N_SIMDWIDTH;
+    const int i0  = (tgpig.x*nsg + sgitg)*R;
+    const int t   = tgpig.y;
+    if (i0 >= args.n) {
+        return;
+    }
+
+    device const T * g = (device const T *) (src0 + t*args.nb01);
+
+    float sg[R] = {0.0f};
+    float sf[R] = {0.0f};
+    for (int k = tiisg; k < args.rank; k += N_SIMDWIDTH) {
+        const T gk = g[k];
+        for (int r = 0; r < R; r++) {
+            if (i0 + r < args.n) {
+                sg[r] += dot(((device const T *) (src1 + (i0 + r)*args.nb11))[k], gk);
+                sf[r] += dot(((device const T *) (src2 + (i0 + r)*args.nb21))[k], gk);
+            }
+        }
+    }
+    for (int r = 0; r < R; r++) {
+        sg[r] = simd_sum(sg[r]);
+        sf[r] = simd_sum(sf[r]);
+    }
+
+    if (tiisg < R && i0 + tiisg < args.n) {
+        const int   i  = i0 + tiisg;
+        const float vg = tiisg == 0 ? sg[0] : tiisg == 1 ? sg[1] : tiisg == 2 ? sg[2] : sg[3];
+        const float vf = tiisg == 0 ? sf[0] : tiisg == 1 ? sf[1] : tiisg == 2 ? sf[2] : sf[3];
+        const float c  = ((device const float *) (src3 + t*args.nb31))[i];
+        const float m  = ((device const float *) (src4 + t*args.nb41))[i];
+
+        // precise: the fast tanh is (e^2x - 1)/(e^2x + 1), NaN once e^2x overflows
+        ((device float *) (dst + t*args.nb1))[i] = c - precise::tanh(vf)*c + precise::tanh(vg)*m;
+    }
+}
+
+typedef decltype(kernel_loop_ctrl_apply<float>) kernel_loop_ctrl_apply_t;
+
+template [[host_name("kernel_loop_ctrl_apply_f32")]]   kernel kernel_loop_ctrl_apply_t kernel_loop_ctrl_apply<float>;
+template [[host_name("kernel_loop_ctrl_apply_f32_4")]] kernel kernel_loop_ctrl_apply_t kernel_loop_ctrl_apply<float4>;
+
+// one thread per (kv position, token), looping over the heads: the bias row of its distance is read once and
+// projected on r of every head directly (n_rel multiply-adds per output, no table of distances), the mask element
+// is read once and the heads' outputs are written to consecutive positions of consecutive threads. The r rows of the
+// token are staged in threadgroup memory (the same for every thread of the group) while they fit.
+#define REL_POS_MASK_STAGE 1024 // floats of r staged per token: n_head*n_rel at most
+
+template <typename TM, typename TD>
+kernel void kernel_rel_pos_mask(
+        constant ggml_metal_kargs_rel_pos_mask & args,
+        device const char * src0, // mask
+        device const char * src1, // bias
+        device const char * src2, // r
+        device const char * src3, // sinks (unused without has_sinks)
+        device const char * src4, // rel_pos
+        device       char * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    threadgroup float rs[REL_POS_MASK_STAGE];
+
+    const int j  = tgpig.x*ntg.x + tpitg.x;
+    const int t  = tgpig.y;   // token over the streams
+
+    // staged r of this token, [n_head][n_rel]; the condition is the same for the whole group
+    const bool staged = args.n_rel == 16 && args.n_head*args.n_rel <= REL_POS_MASK_STAGE;
+    if (staged) {
+        const int n = args.n_head*args.n_rel;
+        for (int i = tpitg.x; i < n; i += ntg.x) {
+            const int h = i/args.n_rel;
+            const int k = i - h*args.n_rel;
+            rs[i] = ((device const float *) (src2 + h*args.nb21 + t*args.nb22))[k];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (j >= args.n_kv) {
+        return;
+    }
+    const int s  = t / args.n_ts;
+    const int ts = t % args.n_ts;
+
+    const int d = ((device const int32_t *) (src4 + t*args.nb41))[j];
+    const bool in_range = d >= 0 && d < args.extent;
+
+    device const float * bias = (device const float *) (src1 + (in_range ? d : 0)*args.nb11);
+
+    float bv[16];
+    if (staged && in_range) {
+        for (int k = 0; k < 16; k++) {
+            bv[k] = bias[k];
+        }
+    }
+
+    const float m = ((device const TM *) (src0 + ts*args.nb01 + s*args.nb03))[j];
+
+    device TD * out = (device TD *) (dst + ts*args.nb1 + s*args.nb3) + j;
+
+    for (int h = 0; h < args.n_head; h++) {
+        float b = 0.0f;
+        if (!in_range) {
+            // b stays zero
+        } else if (staged) {
+            threadgroup const float * rv = rs + h*16;
+            for (int k = 0; k < 16; k++) {
+                b += bv[k]*rv[k];
+            }
+        } else {
+            device const float * rv = (device const float *) (src2 + h*args.nb21 + t*args.nb22);
+            for (int k = 0; k < args.n_rel; k++) {
+                b += bias[k]*rv[k];
+            }
+        }
+
+        const float sink = args.has_sinks ? ((device const float *) src3)[t*args.n_head + h] : 0.0f;
+
+        *((device TD *) ((device char *) out + h*args.nb2)) = (TD) (m + b - sink);
+    }
+}
+
+typedef decltype(kernel_rel_pos_mask<half, half>) kernel_rel_pos_mask_t;
+
+template [[host_name("kernel_rel_pos_mask_f16_f16")]] kernel kernel_rel_pos_mask_t kernel_rel_pos_mask<half,  half>;
+template [[host_name("kernel_rel_pos_mask_f16_f32")]] kernel kernel_rel_pos_mask_t kernel_rel_pos_mask<half,  float>;
+template [[host_name("kernel_rel_pos_mask_f32_f16")]] kernel kernel_rel_pos_mask_t kernel_rel_pos_mask<float, half>;
+template [[host_name("kernel_rel_pos_mask_f32_f32")]] kernel kernel_rel_pos_mask_t kernel_rel_pos_mask<float, float>;
+
+// one thread per (channel, token)
+kernel void kernel_short_conv_f32(
+        constant ggml_metal_kargs_short_conv & args,
+        device const char * src0, // past
+        device const char * src1, // cur
+        device const char * src2, // weight
+        device const char * src3, // dynamic (unused without has_dynamic)
+        device       char * dst,
+        device       char * state_dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int c  = tgpig.x*ntg.x + tpitg.x;
+    const int tt = tgpig.y;               // token over all sequences
+    if (c >= args.n_channels) {
+        return;
+    }
+    const int s = tt / args.n_st;
+    const int t = tt % args.n_st;
+    const int K = args.n_conv;
+
+    device const float * w = (device const float *) (src2 + c*args.nb21);
+
+    // u[m]: the past for m < K - 1, then the tokens
+    auto u = [&](int m) -> float {
+        return m < K - 1 ? ((device const float *) (src0 + c*args.nb01 + s*args.nb02))[m]
+                         : *((device const float *) (src1 + (m - (K - 1))*args.nb11 + s*args.nb12) + c);
+    };
+
+    float sum = u(t + K - 1);
+    for (int k = 0; k < K; k++) {
+        sum += w[k]*u(t + k);
+    }
+    if (args.has_dynamic) {
+        device const float * tap = (device const float *) (src3 + (c/args.ch_head)*args.nb31 + tt*args.nb32);
+        for (int lag = 0; lag < K; lag++) {
+            sum += tap[lag]*u(t + K - 1 - lag);
+        }
+    }
+    *((device float *) (dst + tt*args.nb1) + c) = args.scale*sum;
+
+    if (args.has_state && t == args.n_st - 1) {
+        device float * sd = (device float *) (state_dst + c*args.nb_s1 + s*args.nb_s2);
+        for (int k = 0; k < K - 1; k++) {
+            sd[k] = u(args.n_st + k);
+        }
+    }
+}
+
+kernel void kernel_conv_state_store_f32(
+        constant ggml_metal_kargs_conv_state_store & args,
+        device const char * src0, // past
+        device const char * src1, // cur
+        device       char * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int c = tgpig.x*ntg.x + tpitg.x;
+    const int s = tgpig.y;
+    if (c >= args.n_channels) {
+        return;
+    }
+
+    device float * sd = (device float *) (dst + c*args.nb1 + s*args.nb2);
+    for (int k = 0; k < args.n_cols; k++) {
+        const int m = args.n_st + k;
+        sd[k] = m < args.n_cols
+            ? ((device const float *) (src0 + c*args.nb01 + s*args.nb02))[m]
+            : *((device const float *) (src1 + (m - args.n_cols)*args.nb11 + s*args.nb12) + c);
+    }
+}
+
+// two dispatches over many threadgroups (a single threadgroup per token ran the whole reduction on one core):
+// scores: a threadgroup per (state, token) reduces the state's sum of squares and its dots with the queries
+template <typename T>
+kernel void kernel_depth_attn_scores(
+        constant ggml_metal_kargs_depth_attn & args,
+        device const char * src0, // cur
+        device const char * src1, // query
+        device const char * src2, // states (unused when n_states == 1)
+        device       char * tmp,  // [n_tokens][MS][1 + MQ]
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr int MS = GGML_METAL_DEPTH_ATTN_MAX_STATES;
+    constexpr int MQ = GGML_METAL_DEPTH_ATTN_MAX_QUERY;
+    constexpr int NK = 1 + MQ;
+
+    const int s   = tgpig.x;
+    const int t   = tgpig.y;
+    const int S   = args.n_states;
+    const int Q   = args.n_query;
+    const int nsg = ntg.x/N_SIMDWIDTH;
+
+    device const T * x = s < S - 1 ? (device const T *) (src2 + t*args.nb22 + s*args.nb21)
+                                   : (device const T *) (src0 + (t % args.n_cur1)*args.nb01 + (t / args.n_cur1)*args.nb02);
+
+    float acc[NK] = {0.0f};
+    for (int i = tpitg.x; i < args.n; i += ntg.x) {
+        const T v = x[i];
+        acc[0] += dot(v, v);
+        for (int q = 0; q < Q; q++) {
+            acc[1 + q] += dot(v, ((device const T *) (src1 + q*args.nb11))[i]);
+        }
+    }
+    for (int k = 0; k < 1 + Q; k++) {
+        acc[k] = simd_sum(acc[k]);
+        if (tiisg == 0) {
+            shmem_f32[sgitg*NK + k] = acc[k];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tpitg.x < 1 + Q) {
+        float tot = 0.0f;
+        for (int g = 0; g < nsg; g++) {
+            tot += shmem_f32[g*NK + tpitg.x];
+        }
+        ((device float *) tmp)[(t*MS + s)*NK + tpitg.x] = tot;
+    }
+}
+
+typedef decltype(kernel_depth_attn_scores<float>) kernel_depth_attn_scores_t;
+
+template [[host_name("kernel_depth_attn_scores_f32")]]   kernel kernel_depth_attn_scores_t kernel_depth_attn_scores<float>;
+template [[host_name("kernel_depth_attn_scores_f32_4")]] kernel kernel_depth_attn_scores_t kernel_depth_attn_scores<float4>;
+
+// apply: a threadgroup per (chunk of elements, token) turns the scores into the softmax weights (each folded with
+// its state's 1/rms) and writes its chunk of the weighted sums
+template <typename T>
+kernel void kernel_depth_attn_apply(
+        constant ggml_metal_kargs_depth_attn & args,
+        device const char * src0, // cur
+        device const char * src2, // states (unused when n_states == 1)
+        device const char * tmp,  // the scores
+        device       char * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr int MS = GGML_METAL_DEPTH_ATTN_MAX_STATES;
+    constexpr int MQ = GGML_METAL_DEPTH_ATTN_MAX_QUERY;
+    constexpr int NK = 1 + MQ;
+
+    const int t = tgpig.y;
+    const int S = args.n_states;
+    const int Q = args.n_query;
+
+    threadgroup float * wts = shmem_f32; // [S][MQ]
+
+    if (tpitg.x < Q) {
+        const int q = tpitg.x;
+        device const float * sc = (device const float *) tmp + t*MS*NK;
+
+        float rinv[MS];
+        float m = -INFINITY;
+        for (int s = 0; s < S; s++) {
+            rinv[s] = 1.0f/sqrt(sc[s*NK]*args.rn + args.eps);
+            const float l = args.scale*rinv[s]*sc[s*NK + 1 + q];
+            wts[s*MQ + q] = l;
+            m = max(m, l);
+        }
+        float sum = 0.0f;
+        for (int s = 0; s < S; s++) {
+            const float e = exp(wts[s*MQ + q] - m);
+            wts[s*MQ + q] = e;
+            sum += e;
+        }
+        for (int s = 0; s < S; s++) {
+            wts[s*MQ + q] *= rinv[s]/sum;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int i = tgpig.x*ntg.x + tpitg.x;
+    if (i >= args.n) {
+        return;
+    }
+
+    T o[MQ];
+    for (int q = 0; q < Q; q++) {
+        o[q] = T(0.0f);
+    }
+    for (int s = 0; s < S; s++) {
+        device const T * x = s < S - 1 ? (device const T *) (src2 + t*args.nb22 + s*args.nb21)
+                                       : (device const T *) (src0 + (t % args.n_cur1)*args.nb01 + (t / args.n_cur1)*args.nb02);
+        const T v = x[i];
+        for (int q = 0; q < Q; q++) {
+            o[q] += wts[s*MQ + q]*v;
+        }
+    }
+    for (int q = 0; q < Q; q++) {
+        ((device T *) (dst + t*args.nb2 + q*args.nb1))[i] = o[q];
+    }
+}
+
+typedef decltype(kernel_depth_attn_apply<float>) kernel_depth_attn_apply_t;
+
+template [[host_name("kernel_depth_attn_apply_f32")]]   kernel kernel_depth_attn_apply_t kernel_depth_attn_apply<float>;
+template [[host_name("kernel_depth_attn_apply_f32_4")]] kernel kernel_depth_attn_apply_t kernel_depth_attn_apply<float4>;
+
+template <typename T>
+kernel void kernel_depth_attn_fused(
+        constant ggml_metal_kargs_depth_attn & args,
+        device const char * src0, // cur
+        device const char * src1, // query
+        device const char * src2, // states (unused when n_states == 1)
+        device       char * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr int MS = GGML_METAL_DEPTH_ATTN_MAX_STATES;
+    constexpr int MQ = GGML_METAL_DEPTH_ATTN_MAX_QUERY;
+    constexpr int NK = 1 + MQ;
+
+    const int t   = tgpig.x;
+    const int S   = args.n_states;
+    const int Q   = args.n_query;
+    const int nsg = ntg.x/N_SIMDWIDTH;
+
+    device const T * cur_t = (device const T *) (src0 + (t % args.n_cur1)*args.nb01 + (t / args.n_cur1)*args.nb02);
+
+    threadgroup float * partials = shmem_f32;
+    threadgroup float * wts      = shmem_f32 + S*nsg*NK;
+
+    for (int s = 0; s < S; s++) {
+        device const T * x = s < S - 1 ? (device const T *) (src2 + t*args.nb22 + s*args.nb21) : cur_t;
+        float acc[NK] = {0.0f};
+        for (int i = tpitg.x; i < args.n; i += ntg.x) {
+            const T v = x[i];
+            acc[0] += dot(v, v);
+            for (int q = 0; q < Q; q++) {
+                acc[1 + q] += dot(v, ((device const T *) (src1 + q*args.nb11))[i]);
+            }
+        }
+        for (int k = 0; k < 1 + Q; k++) {
+            const float sk = simd_sum(acc[k]);
+            if (tiisg == 0) {
+                partials[(s*nsg + sgitg)*NK + k] = sk;
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tpitg.x < Q) {
+        const int q = tpitg.x;
+        float rinv[MS];
+        float m = -INFINITY;
+        for (int s = 0; s < S; s++) {
+            float ss = 0.0f;
+            float sq = 0.0f;
+            for (int g = 0; g < nsg; g++) {
+                ss += partials[(s*nsg + g)*NK + 0];
+                sq += partials[(s*nsg + g)*NK + 1 + q];
+            }
+            rinv[s] = 1.0f/sqrt(ss*args.rn + args.eps);
+            const float l = args.scale*rinv[s]*sq;
+            wts[s*MQ + q] = l;
+            m = max(m, l);
+        }
+        float sum = 0.0f;
+        for (int s = 0; s < S; s++) {
+            const float e = exp(wts[s*MQ + q] - m);
+            wts[s*MQ + q] = e;
+            sum += e;
+        }
+        for (int s = 0; s < S; s++) {
+            wts[s*MQ + q] *= rinv[s]/sum;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int i = tpitg.x; i < args.n; i += ntg.x) {
+        T o[MQ];
+        for (int q = 0; q < Q; q++) {
+            o[q] = T(0.0f);
+        }
+        for (int s = 0; s < S; s++) {
+            device const T * x = s < S - 1 ? (device const T *) (src2 + t*args.nb22 + s*args.nb21) : cur_t;
+            const T v = x[i];
+            for (int q = 0; q < Q; q++) {
+                o[q] += wts[s*MQ + q]*v;
+            }
+        }
+        for (int q = 0; q < Q; q++) {
+            ((device T *) (dst + t*args.nb2 + q*args.nb1))[i] = o[q];
+        }
+    }
+}
+
+typedef decltype(kernel_depth_attn_fused<float>) kernel_depth_attn_fused_t;
+
+template [[host_name("kernel_depth_attn_fused_f32")]]   kernel kernel_depth_attn_fused_t kernel_depth_attn_fused<float>;
+template [[host_name("kernel_depth_attn_fused_f32_4")]] kernel kernel_depth_attn_fused_t kernel_depth_attn_fused<float4>;
+
+template [[host_name("kernel_l2_clip_f32")]]   kernel kernel_l2_clip_t kernel_l2_clip_impl<float>;
+template [[host_name("kernel_l2_clip_f32_4")]] kernel kernel_l2_clip_t kernel_l2_clip_impl<float4>;
+
 template [[host_name("kernel_l2_norm_f32_f32")]]   kernel kernel_l2_norm_t kernel_l2_norm_impl<float,  float>;
 template [[host_name("kernel_l2_norm_f32_f32_4")]] kernel kernel_l2_norm_t kernel_l2_norm_impl<float4, float4>;
 
