@@ -121,6 +121,9 @@ int ggml_metal_op_opt_step_adamw    (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_opt_step_sgd      (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_count_equal       (ggml_metal_op_t ctx, int idx);
 
+size_t ggml_metal_op_top_k_rows_extra_tmp(const struct ggml_tensor * op);
+int ggml_metal_op_top_k_rows             (ggml_metal_op_t ctx, int idx);
+
 #ifdef __cplusplus
 }
 #endif

@@ -324,6 +324,10 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             {
                 res += ggml_metal_op_argmax_extra(tensor);
             } break;
+        case GGML_OP_CUSTOM:
+            {
+                res += ggml_metal_op_top_k_rows_extra_tmp(tensor);
+            } break;
         default:
             break;
     }

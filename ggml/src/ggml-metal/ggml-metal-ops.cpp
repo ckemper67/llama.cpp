@@ -366,6 +366,15 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_top_k_mask(ctx, idx);
             } break;
+        case GGML_OP_CUSTOM:
+            {
+                const char * id = ggml_internal_op_id(node);
+                if (id != nullptr && strcmp(id, "ggml_internal_top_k_rows") == 0) {
+                    n_fuse = ggml_metal_op_top_k_rows(ctx, idx);
+                } else {
+                    GGML_ABORT("unknown custom op");
+                }
+            } break;
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
@@ -1614,6 +1623,125 @@ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer(enc, bid, 6);
 
         ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2], op->ne[3], nth, 1, 1);
+    }
+
+    return 1;
+}
+
+size_t ggml_metal_op_top_k_rows_extra_tmp(const ggml_tensor * op) {
+    if (op->op != GGML_OP_CUSTOM) {
+        return 0;
+    }
+    const char * id = ggml_internal_op_id(op);
+    if (id == nullptr || strcmp(id, "ggml_internal_top_k_rows") != 0) {
+        return 0;
+    }
+
+    const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+    if (n_group <= 1) {
+        return 0;
+    }
+
+    const ggml_tensor * top_k  = op->src[0];
+    const ggml_tensor * score  = op->src[1];
+    const ggml_tensor * blocks = op->src[2];
+    const int32_t n_kv = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+
+    const int64_t n_pick   = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+    const int64_t n_grp1   = (top_k->ne[1] + n_group - 1)/n_group;
+    const int64_t n_groups = n_grp1*top_k->ne[2]*top_k->ne[3];
+    const size_t  pad      = GGML_PAD(ggml_nbytes(op), 16) - ggml_nbytes(op);
+
+    return pad + (size_t) n_groups*(size_t) n_pick*sizeof(uint32_t);
+}
+
+int ggml_metal_op_top_k_rows(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * top_k  = op->src[0];
+    const ggml_tensor * score  = op->src[1];
+    const ggml_tensor * blocks = op->src[2];
+    const ggml_tensor * extra  = op->src[3];
+
+    GGML_ASSERT(op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
+    GGML_ASSERT(top_k && top_k->type == GGML_TYPE_I32);
+    GGML_ASSERT(!score  || score->type  == GGML_TYPE_F32);
+    GGML_ASSERT(!blocks || blocks->type == GGML_TYPE_I32);
+    GGML_ASSERT(!extra  || extra->type  == GGML_TYPE_I32);
+
+    const int32_t n_kv    = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+    const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+    const int64_t n_grp1  = (top_k->ne[1] + n_group - 1)/n_group;
+    const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+
+    const bool grouped    = n_group > 1;
+    const bool has_score  = score  != NULL;
+    const bool has_blocks = blocks != NULL;
+    const bool has_extra  = extra  != NULL;
+
+    ggml_metal_kargs_top_k_rows args = {
+        /*.n_res   =*/ (int32_t) op->ne[0],
+        /*.ne1     =*/ (int32_t) top_k->ne[1],
+        /*.n_grp1  =*/ (int32_t) n_grp1,
+        /*.ne2     =*/ (int32_t) top_k->ne[2],
+        /*.n_kv    =*/ n_kv,
+        /*.n_group =*/ n_group,
+        /*.n_top   =*/ (int32_t) top_k->ne[0],
+        /*.n_pick  =*/ (int32_t) n_pick,
+        /*.n_blk   =*/ (int32_t) (blocks ? blocks->ne[0] : 1),
+        /*.n_extra =*/ (int32_t) (extra  ? extra->ne[0]  : 0),
+        /*.nb1     =*/ op->nb[1],
+        /*.nb2     =*/ op->nb[2],
+        /*.nb3     =*/ op->nb[3],
+        /*.nbk0    =*/ top_k->nb[0],
+        /*.nbk1    =*/ top_k->nb[1],
+        /*.nbk2    =*/ top_k->nb[2],
+        /*.nbk3    =*/ top_k->nb[3],
+        /*.nbs0    =*/ score  ? score->nb[0]  : 0,
+        /*.nbs1    =*/ score  ? score->nb[1]  : 0,
+        /*.nbs2    =*/ score  ? score->nb[2]  : 0,
+        /*.nbs3    =*/ score  ? score->nb[3]  : 0,
+        /*.nbb0    =*/ blocks ? blocks->nb[0] : 0,
+        /*.nbb1    =*/ blocks ? blocks->nb[1] : 0,
+        /*.nbe0    =*/ extra  ? extra->nb[0]  : 0,
+        /*.nbe1    =*/ extra  ? extra->nb[1]  : 0,
+        /*.nbe2    =*/ extra  ? extra->nb[2]  : 0,
+        /*.nbe3    =*/ extra  ? extra->nb[3]  : 0,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_top_k_rows(lib, op, grouped, has_score, has_blocks, has_extra);
+
+    const ggml_metal_buffer_id bid_top_k = ggml_metal_get_buffer_id(top_k);
+    const ggml_metal_buffer_id bid_dst   = ggml_metal_get_buffer_id(op);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer(enc, bid_top_k, 1);
+    ggml_metal_encoder_set_buffer(enc, score  ? ggml_metal_get_buffer_id(score)  : bid_top_k, 2);
+    ggml_metal_encoder_set_buffer(enc, blocks ? ggml_metal_get_buffer_id(blocks) : bid_top_k, 3);
+    ggml_metal_encoder_set_buffer(enc, extra  ? ggml_metal_get_buffer_id(extra)  : bid_top_k, 4);
+    ggml_metal_encoder_set_buffer(enc, bid_dst, 5);
+
+    const int32_t nth_max = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
+
+    if (!grouped) {
+        const int32_t nth  = std::min(256, nth_max);
+        const size_t  smem = std::max<size_t>(16, GGML_PAD((size_t) args.n_top*sizeof(int32_t), 16));
+
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, ggml_nrows(op), (args.n_res + nth - 1)/nth, 1, nth, 1, 1);
+    } else {
+        const int32_t nth = std::max(32, (std::min(256, nth_max)/32)*32);
+        const int64_t n_groups = n_grp1*top_k->ne[2]*top_k->ne[3];
+
+        ggml_metal_buffer_id bid_tmp = bid_dst;
+        bid_tmp.offs += GGML_PAD(ggml_nbytes(op), 16);
+
+        ggml_metal_encoder_set_buffer(enc, bid_tmp, 6);
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_groups, 1, 1, nth, 1, 1);
     }
 
     return 1;
