@@ -126,6 +126,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_Q8_0,         fa_q8_0)        \
     X(FA_TENSOR,       fa_tensor)      \
     X(FA_VEC_F8_E4M3,  fa_vec_f8_e4m3) \
+    X(FA_VEC_NVFP4,    fa_vec_nvfp4)   \
     X(FA_VEC_F16,      fa_vec_f16)     \
     X(FA_VEC_F32,      fa_vec_f32)     \
     X(FA_VEC_Q4_0,     fa_vec_q4_0)    \
@@ -2234,6 +2235,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_TYPE_Q5_1:
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_F8_E4M3:
+                case GGML_TYPE_NVFP4:
                     return true;
                 case GGML_TYPE_BF16:
                     return has_bfloat;

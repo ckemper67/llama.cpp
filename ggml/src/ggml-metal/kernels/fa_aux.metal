@@ -689,6 +689,7 @@ template [[host_name("kernel_lightning_indexer_q5_0")]] kernel kernel_lightning_
 template [[host_name("kernel_lightning_indexer_q5_1")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q5_1, 2, dequantize_q5_1>;
 template [[host_name("kernel_lightning_indexer_q8_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q8_0, 2, dequantize_q8_0>;
 template [[host_name("kernel_lightning_indexer_f8_e4m3")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_f8_e4m3, 2, dequantize_f8_e4m3>;
+template [[host_name("kernel_lightning_indexer_nvfp4")]]   kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_nvfp4,   4, dequantize_nvfp4>;
 
 // lightning indexer for a few query tokens (decode and speculative verify, up to 8 tokens). One threadgroup per
 // query token and range of args.nkptg keys, one simdgroup per 8 query heads. Each simdgroup keeps the 8 x DK slice
@@ -846,6 +847,7 @@ template [[host_name("kernel_lightning_indexer_dec_q5_0")]] kernel kernel_lightn
 template [[host_name("kernel_lightning_indexer_dec_q5_1")]] kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<block_q5_1, 2, dequantize_q5_1>;
 template [[host_name("kernel_lightning_indexer_dec_q8_0")]] kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<block_q8_0, 2, dequantize_q8_0>;
 template [[host_name("kernel_lightning_indexer_dec_f8_e4m3")]] kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<block_f8_e4m3, 2, dequantize_f8_e4m3>;
+template [[host_name("kernel_lightning_indexer_dec_nvfp4")]]   kernel kernel_lightning_indexer_dec_t kernel_lightning_indexer_dec<block_nvfp4,   4, dequantize_nvfp4>;
 
 // decode attention for one query token with many query heads per K/V head (DeepSeek-V4: 64 heads on
 // one KV head, head size 512, K == V). the vec kernel walks the keys once per query head; here a
