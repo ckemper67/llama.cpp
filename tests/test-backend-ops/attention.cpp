@@ -1774,6 +1774,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024,  1, 1, GGML_TYPE_NVFP4));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024,  1, 4, GGML_TYPE_NVFP4));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257,   1, 2, GGML_TYPE_NVFP4, true, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 3000, 2304,  8, 16, GGML_TYPE_NVFP4));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 2, 1000, 257,  13,  3, GGML_TYPE_NVFP4));
     // 8-row lists shorter than the cache but long enough for the mask opt
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 4608, 8, 4));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 8192, 4608, 8, 4, GGML_TYPE_Q8_0));

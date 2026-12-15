@@ -3843,11 +3843,6 @@ static bool ggml_metal_op_flash_attn_ext_can_rows_inline(const ggml_tensor * op)
     const int64_t   dv   = op->src[2]->ne[0];
     const int64_t   al   = (type == GGML_TYPE_NVFP4) ? 64 : (ggml_is_quantized(type) || type == GGML_TYPE_F8_E4M3) ? 32 : 16;
 
-    // nvfp4 has no native fa kernel yet to read the rows inline
-    if (type == GGML_TYPE_NVFP4) {
-        return false;
-    }
-
     // staged sk/sv path needs aligned 16-bit K/V tiles and 4 KB extra shmem; keep ne01 < 32 so large single-stream kv_rows batches stay on gather / tensor API
     return type != GGML_TYPE_F32 &&
         op->src[0]->ne[1] < 32 &&
@@ -4019,11 +4014,6 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
         return type;
     }
 
-    // nvfp4 has inline dequant in fa_vec_nvfp4 (vec and sparse paths) and upfront dequant/gather kernels for the non-vec path
-    if (type == GGML_TYPE_NVFP4) {
-        return (ggml_metal_op_flash_attn_ext_use_vec(op) || ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) != 0) ? GGML_TYPE_NVFP4 : GGML_TYPE_F16;
-    }
-
     const bool has_rows    = op->src[5] != nullptr;
     const bool rows_inline = ggml_metal_op_flash_attn_ext_use_rows_inline(op);
     const bool rows_gather = has_rows && !ggml_metal_op_flash_attn_ext_use_vec(op) && !rows_inline;
@@ -4051,6 +4041,7 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
     }
 
     switch (type) {
+        case GGML_TYPE_NVFP4:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
