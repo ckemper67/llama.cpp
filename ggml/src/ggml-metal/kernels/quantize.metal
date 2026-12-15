@@ -276,6 +276,7 @@ template [[host_name("kernel_cpy_f32_q4_1")]]   kernel cpy_f_q_t kernel_cpy_f32_
 template [[host_name("kernel_cpy_f32_q5_0")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK5_0,  block_q5_0,   quantize_q5_0>;
 template [[host_name("kernel_cpy_f32_q5_1")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK5_1,  block_q5_1,   quantize_q5_1>;
 template [[host_name("kernel_cpy_f32_iq4_nl")]] kernel cpy_f_q_t kernel_cpy_f32_q<QK4_NL, block_iq4_nl, quantize_iq4_nl>;
+template [[host_name("kernel_cpy_f32_nvfp4")]]  kernel cpy_f_q_t kernel_cpy_f32_q<QK_NVFP4, block_nvfp4, quantize_nvfp4>;
 template [[host_name("kernel_cpy_f32_tq2_0")]]  kernel cpy_f_q_t kernel_cpy_f32_q<QK_K,   block_tq2_0,  quantize_tq2_0>;
 
 template<typename T4x4, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread T4x4 &)>
@@ -795,6 +796,12 @@ template [[host_name("kernel_set_rows_f32_i64_q5_1")]]   kernel set_rows_q32_t k
 template [[host_name("kernel_set_rows_f32_i32_q5_1")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int32_t, block_q5_1,   quantize_q5_1>;
 template [[host_name("kernel_set_rows_f32_i64_iq4_nl")]] kernel set_rows_q32_t kernel_set_rows_q32<float, int64_t, block_iq4_nl, quantize_iq4_nl>;
 template [[host_name("kernel_set_rows_f32_i32_iq4_nl")]] kernel set_rows_q32_t kernel_set_rows_q32<float, int32_t, block_iq4_nl, quantize_iq4_nl>;
+
+// nvfp4 blocks are 64 values, so it uses the QK-parameterized variant rather than q32
+typedef decltype(kernel_set_rows_q<float, int64_t, QK_NVFP4, block_nvfp4, quantize_nvfp4>) set_rows_q_nvfp4_t;
+
+template [[host_name("kernel_set_rows_f32_i64_nvfp4")]] kernel set_rows_q_nvfp4_t kernel_set_rows_q<float, int64_t, QK_NVFP4, block_nvfp4, quantize_nvfp4>;
+template [[host_name("kernel_set_rows_f32_i32_nvfp4")]] kernel set_rows_q_nvfp4_t kernel_set_rows_q<float, int32_t, QK_NVFP4, block_nvfp4, quantize_nvfp4>;
 
 typedef decltype(kernel_set_rows_q<float, int64_t, QK_K, block_tq2_0, quantize_tq2_0>) set_rows_qK_t;
 
