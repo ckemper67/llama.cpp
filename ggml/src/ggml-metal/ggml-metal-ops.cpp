@@ -4118,11 +4118,6 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
         return type;
     }
 
-    // nvfp4 has inline dequant in fa_vec_nvfp4 (vec and sparse paths) and upfront dequant/gather kernels for the non-vec path
-    if (type == GGML_TYPE_NVFP4) {
-        return (ggml_metal_op_flash_attn_ext_use_vec(op) || ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) != 0) ? GGML_TYPE_NVFP4 : GGML_TYPE_F16;
-    }
-
     const bool has_rows = op->src[5] != nullptr;
     const bool rows_gather = has_rows && !ggml_metal_op_flash_attn_ext_use_vec(op);
 
@@ -4145,6 +4140,7 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
     }
 
     switch (type) {
+        case GGML_TYPE_NVFP4:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:

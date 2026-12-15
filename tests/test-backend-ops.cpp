@@ -17501,6 +17501,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024,  1, 1, GGML_TYPE_NVFP4));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024,  1, 4, GGML_TYPE_NVFP4));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257,   1, 2, GGML_TYPE_NVFP4, true, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 3000, 2304,  8, 16, GGML_TYPE_NVFP4));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 2, 1000, 257,  13,  3, GGML_TYPE_NVFP4));
     for (int64_t nb : {1, 3, 8, 64, 512}) {
         for (int64_t n_slices : {1, 4}) {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, n_slices));

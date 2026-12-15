@@ -119,6 +119,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_F8_E4M3,      fa_f8_e4m3)     \
     X(FA_F16,          fa_f16)         \
     X(FA_F32,          fa_f32)         \
+    X(FA_NVFP4,        fa_nvfp4)       \
     X(FA_Q4_0,         fa_q4_0)        \
     X(FA_Q4_1,         fa_q4_1)        \
     X(FA_Q5_0,         fa_q5_0)        \

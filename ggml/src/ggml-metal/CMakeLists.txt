@@ -41,6 +41,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/fa_f8_e4m3.metal
     kernels/fa_f16.metal
     kernels/fa_f32.metal
+    kernels/fa_nvfp4.metal
     kernels/fa_q4_0.metal
     kernels/fa_q4_1.metal
     kernels/fa_q5_0.metal
