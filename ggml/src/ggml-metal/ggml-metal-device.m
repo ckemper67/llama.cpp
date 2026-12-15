@@ -2061,6 +2061,26 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 (op->src[2] == NULL || op->src[2]->type == GGML_TYPE_F32) &&
                 (op->src[3] == NULL || op->src[3]->type == GGML_TYPE_I32) &&
                 (op->src[4] == NULL || op->src[4]->type == GGML_TYPE_I32);
+        case GGML_OP_CUSTOM:
+            {
+                const char * id = ggml_internal_op_id(op);
+                if (id == NULL || strcmp(id, "ggml_internal_top_k_rows") != 0) {
+                    return false;
+                }
+                if ((op->type != GGML_TYPE_I32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) ||
+                    op->nb[0] != ggml_type_size(op->type) ||
+                    op->src[0] == NULL || op->src[0]->type != GGML_TYPE_I32 ||
+                    (op->src[1] != NULL && op->src[1]->type != GGML_TYPE_F32) ||
+                    (op->src[2] != NULL && op->src[2]->type != GGML_TYPE_I32) ||
+                    (op->src[3] != NULL && op->src[3]->type != GGML_TYPE_I32)) {
+                    return false;
+                }
+                const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+                if (n_group > 1) {
+                    return has_simdgroup_reduction;
+                }
+                return (size_t) op->src[0]->ne[0] * sizeof(int32_t) <= dev->props.max_theadgroup_memory_size;
+            }
         case GGML_OP_SSM_SCAN:
             return has_simdgroup_reduction;
         case GGML_OP_SSM_CONV:
