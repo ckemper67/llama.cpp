@@ -325,8 +325,14 @@ kernel void kernel_top_k_f32_i32(
         prefix  |= *sh_bucket << uint(shift);
         desired -= *sh_above;
 
-        // ensure every thread has consumed sh_bucket/sh_above before the next pass
+        const uint n_bucket = atomic_load_explicit(&histo[*sh_bucket], memory_order_relaxed);
+
+        // ensure every thread has consumed sh_bucket/sh_above/histo before the next pass
         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (n_bucket == desired) {
+            break;
+        }
     }
 
     // deterministic compaction: rank the kept elements by column order, so the
@@ -677,7 +683,13 @@ kernel void kernel_top_k_mask_select(
             prefix  |= *sh_bucket << uint(shift);
             desired -= sh_above[0];
 
+            const uint n_bucket = sh_above[1];
+
             threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (n_bucket == desired) {
+                break;
+            }
         }
         threshold = prefix;
         n_eq_all  = sh_above[1];
