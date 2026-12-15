@@ -1283,6 +1283,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                     ksplit = true;
                     nsg    = ks;
                 }
+                if (!ksplit && ne00 <= 2*256) {
+                    split = true;
+                }
                 smem = nsg*nr0*sizeof(float);
             } break;
         case GGML_TYPE_Q5_K:
@@ -1293,6 +1296,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 if (const int ks = ggml_metal_mul_mv_ksplit(tsrc0, ne00, ne01)) {
                     ksplit = true;
                     nsg    = ks;
+                }
+                if (!ksplit && ne00 <= 2*256) {
+                    split = true;
                 }
                 smem = nsg*nr0*sizeof(float);
             } break;
@@ -1717,11 +1723,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q4_K;
                 nr0 = N_R0_Q4_K;
+                if (ne00 <= 2*256) {
+                    split = true;
+                }
             } break;
         case GGML_TYPE_Q5_K:
             {
                 nsg = N_SG_Q5_K;
                 nr0 = N_R0_Q5_K;
+                if (ne00 <= 2*256) {
+                    split = true;
+                }
             } break;
         case GGML_TYPE_Q6_K:
             {
