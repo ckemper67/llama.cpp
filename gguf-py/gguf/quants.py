@@ -834,6 +834,74 @@ class F8_E4M3(__Quant, qtype=GGMLQuantizationType.F8_E4M3):
         values = np.where(magnitude == 0x7F, np.nan, sign * values)
         return values.astype(np.float32, copy=False)
 
+    @staticmethod
+    # see ggml_fp32_to_f8_e4m3 in ggml-impl.h: round to nearest even, saturate to +/-448, NaN to 0x7F
+    def quantize_values(x: np.ndarray) -> np.ndarray:
+        x = x.astype(np.float32, copy=False)
+        sign = np.where(np.signbit(x), np.uint8(0x80), np.uint8(0))
+        a = np.nan_to_num(np.abs(x), nan=0.0, posinf=448.0)
+
+        # subnormal magnitude = M / 512, rounding up to 8 gives the smallest normal (0x08)
+        sub = np.rint(np.minimum(a, np.float32(0.015625)) * np.float32(512.0)).astype(np.int32)
+
+        m, e = np.frexp(np.maximum(a, np.float32(0.015625)))
+        enc_exp = e.astype(np.int32) + 6
+        enc_man = np.rint((m * np.float32(2.0) - np.float32(1.0)) * np.float32(8.0)).astype(np.int32)
+        carry = enc_man == 8
+        enc_man = np.where(carry, 0, enc_man)
+        enc_exp = np.where(carry, enc_exp + 1, enc_exp)
+        normal = np.where((enc_exp > 15) | ((enc_exp == 15) & (enc_man > 6)), 0x7E, (enc_exp << 3) | enc_man)
+
+        q = np.where(a < np.float32(0.015625), sub, normal)
+        q = np.where(a >= np.float32(448.0), 0x7E, q).astype(np.uint8) | sign
+        return np.where(np.isnan(x), np.uint8(0x7F), q)
+
+
+class MXFP8(__Quant, qtype=GGMLQuantizationType.MXFP8):
+    # 8 sub-blocks of 32 E4M3 weights, followed by their 8 E8M0 scales
+    sub_size = 32
+
+    @staticmethod
+    # see ggml_e8m0_to_fp32 in ggml-impl.h
+    def e8m0_to_fp32(x: np.ndarray) -> np.ndarray:
+        x = x.astype(np.uint32)
+        bits = np.where(x == 0, np.uint32(0x00400000), x << np.uint32(23))
+        return bits.view(np.float32)
+
+    @classmethod
+    # see quantize_row_mxfp8_ref in ggml-quants.c: the smallest power-of-two scale that keeps |x| <= 448
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        n_sub = cls.block_size // cls.sub_size
+
+        sub = blocks.reshape((n_blocks, n_sub, cls.sub_size)).astype(np.float32, copy=False)
+        amax = np.abs(sub).max(axis=-1)
+
+        # amax/448 = m*2^ex with m in [0.5, 1), so ceil(log2(amax/448)) = ex, or ex - 1 when m == 0.5
+        m, ex = np.frexp(amax / np.float32(448.0))
+        e = np.where(m == 0.5, ex - 1, ex)
+        e = np.where(amax > 0, np.clip(e, -127, 127), -127)
+        e = (e + 127).astype(np.uint8)
+
+        inv_d = np.float32(1.0) / cls.e8m0_to_fp32(e)
+        qs = F8_E4M3.quantize_values(sub * inv_d[..., None])
+
+        return np.concatenate([qs.reshape((n_blocks, cls.block_size)), e], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        n_sub = cls.block_size // cls.sub_size
+
+        qs, e = np.hsplit(blocks, [cls.block_size])
+
+        d = cls.e8m0_to_fp32(e).reshape((n_blocks, n_sub, 1))
+        values = F8_E4M3.dequantize_blocks(qs).reshape((n_blocks, n_sub, cls.sub_size))
+
+        # E8M0 255 times a large weight overflows to inf like on the C side
+        with np.errstate(over="ignore", invalid="ignore"):
+            return (d * values).reshape((n_blocks, cls.block_size))
+
 
 class IQ2_XXS(__Quant, qtype=GGMLQuantizationType.IQ2_XXS):
     ksigns: bytes = (
