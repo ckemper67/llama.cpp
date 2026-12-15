@@ -4932,7 +4932,8 @@ llama_context * llama_init_from_model(
         return nullptr;
     }
 
-    const bool fp8_cache = ggml_needs_scale(params.type_k) || ggml_needs_scale(params.type_v);
+    // only F8_E4M3 uses per-tensor checkpoint scales; NVFP4 is self-scaled per 16-element sub-block
+    const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3;
     // Direct cache consumers do not use the shared attention scaling helpers.
     if (fp8_cache && (model->hparams.is_mla() ||
             model->arch == LLM_ARCH_DEEPSEEK32 ||
@@ -4958,11 +4959,11 @@ llama_context * llama_init_from_model(
                 continue;
             }
 
-            if (ggml_needs_scale(params.type_k) && !model->layers[il].k_cache_s) {
+            if (params.type_k == GGML_TYPE_F8_E4M3 && !model->layers[il].k_cache_s) {
                 n_missing_k++;
             }
 
-            if (ggml_needs_scale(params.type_v) && !model->layers[il].v_cache_s) {
+            if (params.type_v == GGML_TYPE_F8_E4M3 && !model->layers[il].v_cache_s) {
                 n_missing_v++;
             }
 
