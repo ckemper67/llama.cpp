@@ -90,15 +90,30 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
-    // first check if the current state is contained fully in the cache
+bool server_prompt_cache::contains(const server_prompt & prompt) const {
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
-            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
-            return nullptr;
+            return true;
         }
+    }
+    return false;
+}
+
+void server_prompt_cache::evict_oldest() {
+    auto evicted = std::move(states.front());
+    states.pop_front();
+    if (on_evict) {
+        on_evict(std::move(evicted));
+    }
+}
+
+server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+    // first check if the current state is contained fully in the cache
+    if (contains(prompt)) {
+        SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+        return nullptr;
     }
 
     // calculate checkpoints size to see if it will fit with the prompt
@@ -135,7 +150,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            evict_oldest();
         }
     }
 
@@ -305,7 +320,7 @@ void server_prompt_cache::update() {
         while (!states.empty() && size() > limit_size) {
             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            evict_oldest();
         }
     }
 
@@ -320,7 +335,7 @@ void server_prompt_cache::update() {
             SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
                     limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            evict_oldest();
         }
     }
 
@@ -837,13 +852,15 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     }
 
     // cache prompts only for the tasks that reuse them
-    if (prompt_cache == nullptr || task.is_stateless()) {
+    if (task.is_stateless()) {
         return { ret->id, false };
     }
 
     // the checks above only tell if the outgoing state is worth saving
     // the cache can still hold a better start for this task, so ask it
-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora);
+    if (prompt_cache != nullptr) {
+        update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora);
+    }
 
     return { ret->id, update_cache };
 }

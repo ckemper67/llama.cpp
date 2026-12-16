@@ -1493,6 +1493,53 @@ static void test_server_kv_disk_find_better(testing & t) {
     t.assert_true("other lora config", kv.find_better(empty, server_tokens(kv_seq(500, 40), false), no_lora, n) == nullptr);
 }
 
+static void test_server_prompt_cache_evict(testing & t) {
+    server_prompt_cache cache(1, 100); // 1 MiB, 100 tokens
+    std::vector<llama_token> evicted_first_tokens;
+    cache.on_evict = [&](server_prompt_cache_state && state) {
+        evicted_first_tokens.push_back(state.prompt.tokens[0]);
+    };
+
+    const size_t half_mib = 512 * 1024 + 64 * 1024;
+    server_prompt p1;
+    p1.tokens = server_tokens(kv_seq(1, 10), false);
+    t.assert_true("alloc p1", cache.alloc(p1, half_mib, 0) != nullptr);
+    t.assert_true("contains p1", cache.contains(p1));
+
+    // a longer prompt with p1 as prefix is not contained, and replacing p1 must not trigger on_evict
+    server_prompt p1_ext;
+    p1_ext.tokens = server_tokens(kv_seq(1, 20), false);
+    t.assert_true("does not contain p1_ext", !cache.contains(p1_ext));
+    t.assert_true("alloc p1_ext", cache.alloc(p1_ext, half_mib, 0) != nullptr);
+    t.assert_equal("obsolete prefix replacement does not evict", (size_t) 0, evicted_first_tokens.size());
+
+    // another LoRA config is not contained
+    server_prompt p1_lora;
+    p1_lora.tokens = server_tokens(kv_seq(1, 20), false);
+    common_adapter_lora_info lora_a = {};
+    lora_a.path  = "a.gguf";
+    lora_a.scale = 1.0f;
+    p1_lora.lora.push_back(lora_a);
+    t.assert_true("different lora not contained", !cache.contains(p1_lora));
+
+    // adding p2 exceeds 1 MiB limit -> evicts p1_ext via on_evict
+    server_prompt p2;
+    p2.tokens = server_tokens(kv_seq(100, 10), false);
+    t.assert_true("alloc p2 evicts p1_ext", cache.alloc(p2, half_mib, 0) != nullptr);
+    t.assert_equal("size eviction count", (size_t) 1, evicted_first_tokens.size());
+    t.assert_equal("evicted p1_ext", (llama_token) 1, evicted_first_tokens[0]);
+
+    // token-limit eviction inside update() triggers on_evict
+    cache.limit_size   = 0;
+    cache.limit_tokens = 15;
+    server_prompt p3;
+    p3.tokens = server_tokens(kv_seq(200, 10), false);
+    t.assert_true("alloc p3", cache.alloc(p3, 128, 0) != nullptr);
+    cache.update();
+    t.assert_equal("token eviction count", (size_t) 2, evicted_first_tokens.size());
+    t.assert_equal("evicted p2", (llama_token) 100, evicted_first_tokens[1]);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1536,6 +1583,7 @@ int main(int argc, char ** argv) {
     t.test("server_kv_disk_budget",    test_server_kv_disk_budget);
     t.test("server_kv_disk_listing",   test_server_kv_disk_listing);
     t.test("server_kv_disk_find_better", test_server_kv_disk_find_better);
+    t.test("server_prompt_cache_evict",  test_server_prompt_cache_evict);
 
     return t.summary();
 }

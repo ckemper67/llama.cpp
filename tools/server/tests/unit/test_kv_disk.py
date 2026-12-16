@@ -96,12 +96,13 @@ def files(tmp_path, ext: str):
 
 
 def store_one(tmp_path, name: str = "alpha", **kw) -> int:
-    """ runs a server that stores one prompt, returns the size of its state in bytes """
+    """ runs a server that stores one prompt on clean exit, returns the size of its state in bytes """
     s = configure(tmp_path, **kw)
     s.start()
     complete(s, make_prompt(s, name))
-    wait_for(s, SAVE)
+    assert SAVE not in read_log(s)
     s.stop()
+    assert SAVE in read_log(s)
     return max(p.stat().st_size for p in files(tmp_path, ".kv"))
 
 
@@ -111,8 +112,9 @@ def test_state_survives_a_restart(tmp_path):
     prompt = make_prompt(s, "alpha")
     first = complete(s, prompt)
     assert first.body["timings"]["cache_n"] == 0
-    wait_for(s, SAVE)
+    assert SAVE not in read_log(s)
     s.stop()
+    assert SAVE in read_log(s)
     assert len(files(tmp_path, ".kv")) == 1 and len(files(tmp_path, ".tok")) == 1
 
     s = configure(tmp_path)
@@ -163,8 +165,9 @@ def test_oversized_state_is_skipped_without_evicting(tmp_path):
     s.start()
     complete(s, make_prompt(s, "beta"))
     # the state is over the budget on its own, it is not written and nothing else is touched
-    wait_for(s, SKIP)
+    assert SKIP not in read_log(s)
     s.stop()
+    assert SKIP in read_log(s)
     assert SAVE not in read_log(s)
     assert files(tmp_path, ".kv") == []
     assert keep.exists()
@@ -206,10 +209,43 @@ def test_entries_of_other_configurations_age_out_first(tmp_path):
     assert old_kv.exists() and old_tok.exists()
     assert not stray_kv.exists()
     complete(s, make_prompt(s, "beta"))
-    wait_for(s, SAVE)
     s.stop()
+    assert SAVE in read_log(s)
 
     # the old one made room, the new one is there
     assert not old_kv.exists() and not old_tok.exists()
     assert len(files(tmp_path, ".kv")) >= 1
     assert keep.exists()
+
+
+def test_ram_cache_spillover_and_exit_flush(tmp_path):
+    size = store_one(tmp_path / "calib", "alpha")
+    mib = 1024 * 1024
+    if size < mib:
+        pytest.skip("the state of the test model is too small to size --cache-ram in MiB")
+
+    # fit one state in RAM, but not two
+    cache_ram_mb = -(-size // mib)
+    if 2 * size <= cache_ram_mb * mib:
+        pytest.skip("cannot bound --cache-ram to a single state")
+
+    s = configure(tmp_path, cache_ram=cache_ram_mb)
+    s.start()
+    alpha = make_prompt(s, "alpha")
+    complete(s, alpha)
+    complete(s, make_prompt(s, "beta"))
+    assert SAVE not in read_log(s)
+
+    # third distinct prompt evicts alpha from RAM cache to disk while running
+    complete(s, make_prompt(s, "gamma"))
+    wait_for(s, SAVE)
+    s.stop()
+    assert len(files(tmp_path, ".kv")) == 1
+
+    # alpha was spilled to disk and survives restart
+    s = configure(tmp_path, cache_ram=cache_ram_mb)
+    s.start()
+    again = complete(s, alpha + " and some more words to say")
+    s.stop()
+    assert RESTORE in read_log(s)
+    assert again.body["timings"]["cache_n"] > 0

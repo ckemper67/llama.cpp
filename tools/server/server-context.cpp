@@ -403,6 +403,8 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+
+        disk_pending = false;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -1180,6 +1182,8 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        kv_disk_flush_all();
+
         spec.reset();
         spec_init.reset();
 
@@ -1725,6 +1729,12 @@ private:
                 char tag[32];
                 snprintf(tag, sizeof(tag), "kv%08x", (unsigned) (h ^ (h >> 32)));
                 kv_disk.init(params_base.kv_disk_dir, tag, 1024ull*1024ull*(size_t) params_base.kv_disk_mib);
+
+                if (prompt_cache && kv_disk.enabled()) {
+                    prompt_cache->on_evict = [this](server_prompt_cache_state && state) {
+                        kv_disk_save_state(state);
+                    };
+                }
             }
         }
 
@@ -1928,12 +1938,17 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                if (slot.prompt_save(*prompt_cache)) {
+                const bool saved = slot.prompt_save(*prompt_cache);
+                if (saved) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
                 }
 
                 if (params_base.kv_unified) {
+                    if (!saved && kv_disk.enabled() && !prompt_cache->contains(slot.prompt)) {
+                        kv_disk_flush(slot);
+                    }
+
                     // [TAG_IDLE_SLOT_CLEAR]
                     slot.prompt_clear();
                 }
@@ -1947,7 +1962,9 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
+        if (!slot.prompt_save(*prompt_cache) && kv_disk.enabled() && !prompt_cache->contains(slot.prompt)) {
+            kv_disk_flush(slot);
+        }
 
         const auto lora = get_task_lora(task);
 
@@ -1991,6 +2008,10 @@ private:
 
             if (slot.prompt.n_tokens() > 0) {
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
+
+                if (kv_disk.enabled()) {
+                    kv_disk_flush(slot);
+                }
 
                 slot.prompt_clear();
 
@@ -2910,23 +2931,23 @@ private:
     }
 
     // returns false if the appendix could not be written completely
-    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+    bool save_checkpoints(const std::string & filepath, const std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints, size_t & n_written) const {
         n_written = 0;
-        if (slot.prompt.checkpoints.empty()) {
+        if (checkpoints.empty()) {
             return true;
         }
         std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
         if (!ofs) {
-            SLT_WRN(slot, "failed to append context checkpoints to '%s'\n", filepath.c_str());
+            SRV_WRN("failed to append context checkpoints to '%s'\n", filepath.c_str());
             return false;
         }
         const uint32_t magic   = SLOT_CKPT_MAGIC;
         const uint32_t version = SLOT_CKPT_VERSION;
-        const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
+        const uint32_t count   = (uint32_t) checkpoints.size();
         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
         ckpt_write(ofs, &version, sizeof(version), n_written);
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
-        for (const auto & ckpt : slot.prompt.checkpoints) {
+        for (const auto & ckpt : checkpoints) {
             const auto & cur = *ckpt;
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
@@ -2937,12 +2958,16 @@ private:
         }
         ofs.flush();
         if (!ofs) {
-            SLT_WRN(slot, "failed to append context checkpoints to '%s' - the appendix is incomplete\n", filepath.c_str());
+            SRV_WRN("failed to append context checkpoints to '%s' - the appendix is incomplete\n", filepath.c_str());
             return false;
         }
-        SLT_INF(slot, "appended %u context checkpoint(s) (%.3f MiB) to '%s'\n",
+        SRV_INF("appended %u context checkpoint(s) (%.3f MiB) to '%s'\n",
                 count, (float) n_written / 1024 / 1024, filepath.c_str());
         return true;
+    }
+
+    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+        return save_checkpoints(filepath, slot.prompt.checkpoints, n_written);
     }
 
     // returns the number of bytes consumed, 0 if there is no usable appendix
@@ -3011,21 +3036,15 @@ private:
     static constexpr uint32_t SLOT_DRAFT_VERSION = 1;
 
     // returns false if the draft state could not be written completely
-    bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+    template <typename BufDft>
+    bool save_draft_data(const std::string & filepath, const BufDft & data_dft, const std::vector<uint8_t> & data_spec, size_t & n_written) const {
         n_written = 0;
-        std::vector<uint8_t> data_dft;
-        std::vector<uint8_t> data_spec;
-        if (ctx_dft != nullptr) {
-            data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
-            llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        }
-        common_speculative_get_state(spec.get(), slot.id, data_spec);
         if (data_dft.empty() && data_spec.empty()) {
             return true;
         }
         std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
         if (!ofs) {
-            SLT_WRN(slot, "failed to append the draft state to '%s'\n", filepath.c_str());
+            SRV_WRN("failed to append the draft state to '%s'\n", filepath.c_str());
             return false;
         }
         const uint32_t magic   = SLOT_DRAFT_MAGIC;
@@ -3036,11 +3055,22 @@ private:
         ckpt_write_buf(ofs, data_spec, n_written);
         ofs.flush();
         if (!ofs) {
-            SLT_WRN(slot, "failed to append the draft state to '%s' - the draft state is incomplete\n", filepath.c_str());
+            SRV_WRN("failed to append the draft state to '%s' - the draft state is incomplete\n", filepath.c_str());
             return false;
         }
-        SLT_INF(slot, "appended the draft state (%.3f MiB) to '%s'\n", (float) n_written / 1024 / 1024, filepath.c_str());
+        SRV_INF("appended the draft state (%.3f MiB) to '%s'\n", (float) n_written / 1024 / 1024, filepath.c_str());
         return true;
+    }
+
+    bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+        std::vector<uint8_t> data_dft;
+        std::vector<uint8_t> data_spec;
+        if (ctx_dft != nullptr) {
+            data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
+            llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        }
+        common_speculative_get_state(spec.get(), slot.id, data_spec);
+        return save_draft_data(filepath, data_dft, data_spec, n_written);
     }
 
     // returns the number of bytes consumed, 0 if there is no usable draft state
@@ -3146,6 +3176,96 @@ private:
                 kv_disk.entries.size(), kv_disk.size() / (1024.0 * 1024.0));
     }
 
+    // write an evicted or shutdown-flushed RAM prompt cache entry to disk
+    void kv_disk_save_state(const server_prompt_cache_state & state) {
+        const uint32_t lora = server_kv_disk::lora_key(state.prompt.lora);
+
+        if (!kv_disk.enabled() || !kv_disk.wants(state.prompt.tokens, lora)) {
+            return;
+        }
+
+        const int64_t t_start = ggml_time_us();
+
+        const std::string base = kv_disk.make_base(state.prompt.tokens, lora);
+        const std::string path = base + ".kv";
+
+        std::vector<char> packed;
+        try {
+            packed = state.prompt.tokens.serialize();
+        } catch (const std::exception & err) {
+            SRV_WRN("kv disk cache: cannot pack the tokens: %s\n", err.what());
+            return;
+        }
+
+        // llama_state_seq_get_data_ext prepends io_magic and seq_id; llama_state_seq_load_file expects only the payload
+        constexpr size_t state_hdr = sizeof(uint32_t) + sizeof(llama_seq_id);
+        if (state.data.main.size() <= state_hdr) {
+            return;
+        }
+        const size_t main_size = state.data.main.size() - state_hdr;
+
+        GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+        const uint32_t n_tok = (uint32_t) (packed.size() / sizeof(llama_token));
+
+        size_t n_est = sizeof(uint32_t) * 3 + packed.size() + main_size + state.data.drft.size();
+        for (const auto & ckpt : state.prompt.checkpoints) {
+            n_est += ckpt->size();
+        }
+        if (!kv_disk.reserve(n_est, state.prompt.tokens, lora)) {
+            return;
+        }
+
+        size_t n_state = 0;
+        bool ok = false;
+        {
+            std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+            if (ofs) {
+                const uint32_t magic   = LLAMA_STATE_SEQ_MAGIC;
+                const uint32_t version = LLAMA_STATE_SEQ_VERSION;
+                ofs.write(reinterpret_cast<const char *>(&magic),   sizeof(magic));
+                ofs.write(reinterpret_cast<const char *>(&version), sizeof(version));
+                ofs.write(reinterpret_cast<const char *>(&n_tok),   sizeof(n_tok));
+                ofs.write(packed.data(), packed.size());
+                ofs.write(reinterpret_cast<const char *>(state.data.main.data() + state_hdr), main_size);
+                ofs.flush();
+                ok = static_cast<bool>(ofs);
+                n_state = sizeof(uint32_t) * 3 + packed.size() + main_size;
+            }
+        }
+
+        size_t n_ckpt = 0;
+        size_t n_dft  = 0;
+        if (!ok || !save_checkpoints(path, state.prompt.checkpoints, n_ckpt) ||
+            !save_draft_data(path, state.data.drft, {}, n_dft) ||
+            !kv_disk.add(base, state.prompt.tokens, lora)) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            SRV_WRN("%s", "kv disk cache: failed to save the prompt state\n");
+            return;
+        }
+
+        SRV_DBG("%s", "__TEST_TAG_KV_DISK_SAVE__\n");
+
+        SRV_INF("kv disk cache: saved %zu tokens, %.1f MiB in %.0f ms (cache: %zu entries, %.1f MiB)\n",
+                state.prompt.tokens.size(), (n_state + n_ckpt + n_dft) / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
+                kv_disk.entries.size(), kv_disk.size() / (1024.0 * 1024.0));
+    }
+
+    // flush live slots first so RAM cache entries that are prefixes of a live slot are skipped
+    void kv_disk_flush_all() {
+        if (!kv_disk.enabled() || ctx_tgt == nullptr) {
+            return;
+        }
+        for (auto & slot : slots) {
+            kv_disk_flush(slot);
+        }
+        if (prompt_cache) {
+            for (const auto & state : prompt_cache->states) {
+                kv_disk_save_state(state);
+            }
+        }
+    }
+
     // replace the slot state with a stored one if that shares clearly more of the new prompt
     void kv_disk_restore(server_slot & slot, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) {
         if (!kv_disk.enabled() || kv_disk.entries.empty()) {
@@ -3162,8 +3282,14 @@ private:
         const int64_t t_start = ggml_time_us();
 
         // the live state is about to go, keep it where it can be found again
-        if (prompt_cache && slot.prompt_save(*prompt_cache)) {
-            prompt_cache->update();
+        if (prompt_cache) {
+            if (slot.prompt_save(*prompt_cache)) {
+                prompt_cache->update();
+            } else if (!prompt_cache->contains(slot.prompt)) {
+                kv_disk_flush(slot);
+            }
+        } else {
+            kv_disk_flush(slot);
         }
 
         const std::string base = e->base;
@@ -3284,12 +3410,15 @@ private:
                     }
 
                     // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
-                        update_prompt_cache(*slot, task);
+                    if (plan.update_cache) {
+                        if (prompt_cache) {
+                            update_prompt_cache(*slot, task);
+                        } else if (kv_disk.enabled() && !task.is_parent()) {
+                            kv_disk_flush(*slot);
+                        }
                     }
 
                     if (kv_disk.enabled() && !task.is_parent()) {
-                        kv_disk_flush(*slot);
                         kv_disk_restore(*slot, task.tokens, get_task_lora(task));
                     }
 
@@ -3778,10 +3907,6 @@ private:
             SRV_INF("avg t_sampl       = %f ms\n", (double) t_sampl / n_sampl / 1000.0);
         }
 #endif
-
-        for (auto & slot : slots) {
-            kv_disk_flush(slot);
-        }
 
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop

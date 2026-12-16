@@ -30,7 +30,13 @@ The `.kv` file is written first, then the `.tok` file under the name `.tok.tmp` 
 
 ## When it is written and read
 
-A slot that finishes a request is marked, and the marked slots are offered to the disk cache at the next iteration of the slot loop (`update_slots`), or when a new task is about to be launched, whichever comes first. A state is written when all of this holds:
+A slot's prompt state is written to disk only when it leaves active memory, rather than after every turn:
+
+- **RAM cache spillover**: when `--cache-ram` evicts its oldest entry (by size or token limit), the evicted state is offered to the disk cache (`kv_disk_save_state`).
+- **Slot displacement**: when a slot is about to be cleared or overwritten by another task and cannot be kept in `--cache-ram` (for example with `--cache-ram 0`, or when the state is too large for the RAM budget), the slot state is offered to the disk cache (`kv_disk_flush`).
+- **Clean exit or sleep**: on graceful shutdown or when entering sleep (`destroy`), all pending live slots and remaining `--cache-ram` entries are flushed to disk (`kv_disk_flush_all`).
+
+In all three cases, a state is written when all of this holds:
 
 - it has at least 512 tokens (`min_tokens`),
 - no entry of the same configuration already holds all but the last 2048 tokens of it (`min_step`), or no entry shares anything with it,
@@ -72,7 +78,7 @@ The RAM cache (`server_prompt_cache`, `--cache-ram`) is the first tier, the disk
 | Eviction | the oldest first, until the size and token limits fit | the least recently used first, until the budget fits, all configurations together |
 | An entry that is read | leaves the cache (the slot's state goes back in later) | stays, marked as used |
 | Too large for the limit | skipped, the others are not touched | skipped, the others are not touched |
-| What is stored | every state the slot gives up | a state of 512+ tokens that adds 2048 tokens to the disk |
+| What is stored | every state the slot gives up | evicted RAM entries, displaced slot states, and remaining states on clean exit/sleep (512+ tokens, adding 2048 tokens to the disk) |
 
 The rule that both use, `server_cache_pick_better`, prefers a stored prompt that keeps more of itself (`f_keep`) and covers more of the new prompt (`f_sim`) than the slot's own prompt does, and never one that would throw away most of itself (`f_keep` below 0.25). A slot whose whole prompt is shared with the new prompt cannot be beaten, so a stored state never replaces it. Both tiers call the same function, so a hit in RAM and a hit on disk are judged the same way.
 

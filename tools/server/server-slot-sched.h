@@ -3,6 +3,7 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <functional>
 #include <list>
 #include <memory>
 #include <vector>
@@ -105,9 +106,15 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    std::function<void(server_prompt_cache_state &&)> on_evict;
+
     size_t size() const;
 
     size_t n_tokens() const;
+
+    bool contains(const server_prompt & prompt) const;
+
+    void evict_oldest();
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
