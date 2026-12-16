@@ -1,14 +1,17 @@
 // checks the MUL_MAT+ADD packs of the Metal graph reorder (devices, pack readers, src1 rows), and that the encoder fuses
-// no MUL_MAT+ADD the reorder leaves unpacked
+// no MUL_MAT+ADD the reorder leaves unpacked; and that the fusion pass keeps the extra outputs of a fused group allocated;
+// and the slots of the device's counter buffer
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #include "ggml-metal-common.h"
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
 
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 static constexpr int     n_tensors = 64;
@@ -273,13 +276,88 @@ static bool check_chained_pack_reader() {
     return report_reader("reader of a chained MUL_MAT+ADD sum", packed, after);
 }
 
+// the allocation dependencies the fusion pass adds: (kept tensor, node it is kept until)
+static void record_alloc_dep(void * user_data, ggml_tensor * tensor, ggml_tensor * until) {
+    ((std::vector<std::pair<ggml_tensor *, ggml_tensor *>> *) user_data)->emplace_back(tensor, until);
+}
+
+enum topk_gating {
+    TOPK_SOFTMAX,       // SOFT_MAX + RESHAPE + ARGSORT + VIEW + GET_ROWS, extra output: ops[1]
+    TOPK_SIGMOID,       // UNARY + RESHAPE + ADD + ARGSORT + VIEW + GET_ROWS, extra output: ops[2]
+    TOPK_SQRT_SOFTPLUS, // UNARY + SQRT + RESHAPE + ADD + ARGSORT + VIEW + GET_ROWS, extra output: ops[3]
+};
+
+// MoE routing as llama-graph builds it: the TOPK_MOE kernel writes the expert ids (the ARGSORT, its extra output)
+// together with the weights (the last node), so the ids must be kept allocated until the weights. The extra output
+// is given among the non-empty ops, which here differ from the raw nodes by a RESHAPE (and the VIEW after it)
+static bool check_topk_moe_keeps_ids(topk_gating gating, const char * name) {
+    const int64_t n_expert = 16;
+    const int64_t n_used   = 4;
+    const int64_t n_tokens = 3;
+
+    ggml_context * ctx = graph_ctx();
+    ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, n_tokens);
+    ggml_tensor * probs  =
+        gating == TOPK_SOFTMAX ? ggml_soft_max(ctx, logits) :
+        gating == TOPK_SIGMOID ? ggml_sigmoid(ctx, logits) : ggml_sqrt(ctx, ggml_softplus(ctx, logits));
+    ggml_tensor * sel = gating == TOPK_SOFTMAX ? probs : ggml_add(ctx, probs, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_expert));
+    ggml_tensor * ids     = ggml_argsort_top_k(ctx, sel, n_used);
+    ggml_tensor * weights = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_expert, n_tokens), ids);
+    ggml_tensor * argsort = ids->view_src;
+
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, weights);
+
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> deps;
+    ggml_metal_fusion_add_alloc_deps(&deps, record_alloc_dep, graph);
+
+    bool kept = false;
+    for (const auto & dep : deps) {
+        kept = kept || (dep.first == argsort && dep.second == weights);
+    }
+    const bool ok = argsort != nullptr && argsort->op == GGML_OP_ARGSORT && kept;
+    std::printf("TOPK_MOE (%s) keeps the expert ids allocated until the weights %d (expected 1): %s\n", name, kept, ok ? "OK" : "FAIL");
+    ggml_free(ctx);
+
+    return ok;
+}
+
+static int run_topk_moe_alloc_dep_cases() {
+    int failures = 0;
+    failures += check_topk_moe_keeps_ids(TOPK_SOFTMAX,       "softmax")       ? 0 : 1;
+    failures += check_topk_moe_keeps_ids(TOPK_SIGMOID,       "sigmoid")       ? 0 : 1;
+    failures += check_topk_moe_keeps_ids(TOPK_SQRT_SOFTPLUS, "sqrt softplus") ? 0 : 1;
+    return failures;
+}
+
+// the device's counters: one uint32 slot per graph node index modulo GGML_METAL_N_COUNTERS, all in one buffer
+static bool check_counter_slots() {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    ggml_metal_device_t mdev = (ggml_metal_device_t) dev->context;
+
+    const ggml_metal_buffer_id first = ggml_metal_device_get_counter(mdev, 0);
+    bool ok = first.metal != nullptr;
+    for (int slot : { 0, 1, 4097, GGML_METAL_N_COUNTERS - 1, GGML_METAL_N_COUNTERS, GGML_METAL_N_COUNTERS + 3, 3*GGML_METAL_N_COUNTERS + 7 }) {
+        const ggml_metal_buffer_id id = ggml_metal_device_get_counter(mdev, slot);
+        const size_t expected = (size_t) (slot % GGML_METAL_N_COUNTERS)*sizeof(uint32_t);
+        if (id.metal != first.metal || id.offs != expected) {
+            std::printf("counter slot %d: buffer %p offset %zu (expected %p, %zu)\n", slot, id.metal, id.offs, first.metal, expected);
+            ok = false;
+        }
+    }
+    std::printf("counter slots in one device buffer, node index modulo %d: %s\n", GGML_METAL_N_COUNTERS, ok ? "OK" : "FAIL");
+
+    return ok;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1);
+        (check_encoder_skips_weight_residual() ? 0 : 1) + run_topk_moe_alloc_dep_cases() +
+        (check_counter_slots() ? 0 : 1);
 
     return failures == 0 ? 0 : 1;
 }
