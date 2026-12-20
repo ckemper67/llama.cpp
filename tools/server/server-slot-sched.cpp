@@ -5,6 +5,7 @@
 #include "hash/hash.h"
 #include "llama.h"
 #include "log.h"
+#include "../../src/llama-ext.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -316,13 +317,47 @@ static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_check
     return res;
 }
 
-bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
-    const auto & tokens = state.prompt.tokens;
+static size_t checkpoints_file_size(const std::vector<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints) {
+    size_t res = 0;
+    for (const auto & ckpt : checkpoints) {
+        res += sizeof(server_cache_disk_checkpoint) + ckpt->data_tgt.size() + ckpt->data_dft.size() + ckpt->data_spec.size();
+    }
+    return res;
+}
 
-    if (tokens.empty() || state.data.main.empty()) {
+bool server_prompt_cache_disk_fits_memory(uint64_t size_needed, size_t size_available) {
+    if (size_needed > (uint64_t) PTRDIFF_MAX) {
         return false;
     }
-    if (!are_lora_equal(state.prompt.lora, lora)) {
+    if (size_available == 0) {
+        return true;
+    }
+    // a fifth of the available memory is kept as a margin: the value is an estimate, and other processes keep allocating
+    return size_needed <= size_available - size_available / 5;
+}
+
+bool server_prompt_cache_disk::fits_memory(size_t size) const {
+    return server_prompt_cache_disk_fits_memory(size, get_memory_available ? get_memory_available() : llama_get_memory_available());
+}
+
+bool server_prompt_cache_disk::check_memory(size_t size) {
+    if (fits_memory(size)) {
+        return true;
+    }
+
+    stats.n_skips_memory++;
+    SRV_WRN(" - prompt state size %.3f MiB does not fit in the available memory, skipping\n", size / (1024.0 * 1024.0));
+
+    return false;
+}
+
+bool server_prompt_cache_disk::check_save(const server_prompt & prompt, size_t size_main, size_t size_drft, std::vector<char> & tokens_data) {
+    const auto & tokens = prompt.tokens;
+
+    if (tokens.empty() || size_main == 0) {
+        return false;
+    }
+    if (!are_lora_equal(prompt.lora, lora)) {
         stats.n_skips_lora++;
         return false;
     }
@@ -331,10 +366,6 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         return false;
     }
 
-    const auto checkpoints = select_checkpoints(state.prompt);
-    const std::string name = make_name(compat, tokens.get_hash());
-
-    std::vector<char> tokens_data;
     try {
         tokens_data = tokens.serialize();
     } catch (const std::exception & e) {
@@ -342,25 +373,68 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         return false;
     }
 
-    server_cache_disk_header header;
-    header.n_tokens      = tokens.size();
-    header.n_checkpoints = checkpoints.size();
-    header.size_tokens   = tokens_data.size();
-    header.size_main     = state.data.main.size();
-    header.size_drft     = state.data.drft.size();
+    const size_t size_file = sizeof(server_cache_disk_header) + tokens_data.size() + size_main + size_drft + checkpoints_file_size(select_checkpoints(prompt));
 
-    for (const auto & ckpt : checkpoints) {
-        header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->data_tgt.size() + ckpt->data_dft.size() + ckpt->data_spec.size();
+    if (size_file < min_size) {
+        stats.n_skips_min_size++;
+        SRV_TRC(" - prompt size %.3f MiB is below the disk cache minimum %.3f MiB, skipping\n",
+                size_file / (1024.0 * 1024.0), min_size / (1024.0 * 1024.0));
+        return false;
     }
-
-    const size_t size_file = sizeof(header) + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
-
     if (limit_size > 0 && size_file > limit_size) {
         stats.n_skips_quota++;
         SRV_WRN(" - prompt size %.3f MiB exceeds disk cache size limit %.3f MiB, skipping\n",
                 size_file / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
         return false;
     }
+
+    return true;
+}
+
+bool server_prompt_cache_disk::can_save(const server_prompt & prompt, size_t size_main, size_t size_drft) {
+    std::vector<char> tokens_data;
+    if (!check_save(prompt, size_main, size_drft, tokens_data)) {
+        return false;
+    }
+
+    common_file_lock lock(lock_path);
+    if (!lock.acquire()) {
+        return false;
+    }
+    refresh();
+
+    const std::string name = make_name(compat, prompt.tokens.get_hash());
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->name == name) {
+            SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
+            touch(it);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+    const auto & tokens = state.prompt.tokens;
+
+    std::vector<char> tokens_data;
+    if (!check_save(state.prompt, state.data.main.size(), state.data.drft.size(), tokens_data)) {
+        return false;
+    }
+
+    const auto checkpoints = select_checkpoints(state.prompt);
+    const std::string name = make_name(compat, tokens.get_hash());
+
+    server_cache_disk_header header;
+    header.n_tokens         = tokens.size();
+    header.n_checkpoints    = checkpoints.size();
+    header.size_tokens      = tokens_data.size();
+    header.size_main        = state.data.main.size();
+    header.size_drft        = state.data.drft.size();
+    header.size_checkpoints = checkpoints_file_size(checkpoints);
+
+    const size_t size_file = sizeof(header) + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
 
     common_file_lock lock(lock_path);
     if (!lock.acquire()) {
@@ -516,6 +590,12 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
 }
 
 bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache_state & state) {
+    // the file is kept, it can be loaded when more memory is free
+    if (!fits_memory(it->size)) {
+        SRV_WRN("not loading '%s': %.3f MiB do not fit in the available memory\n", it->name.c_str(), it->size / (1024.0 * 1024.0));
+        return false;
+    }
+
     server_prompt_cache_state res;
 
     const int64_t t_start = ggml_time_us();
@@ -661,6 +741,54 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
+static size_t state_size(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+    size_t res = state_size_tgt + state_size_dft;
+    for (const auto & ckpt : prompt.checkpoints) {
+        res += ckpt->size();
+    }
+    return res;
+}
+
+bool server_prompt_cache::over_limit(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) const {
+    return limit_size > 0 && state_size(prompt, state_size_tgt, state_size_dft) > limit_size;
+}
+
+bool server_prompt_cache::save_to_disk_direct(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, const std::function<bool(server_prompt_data &)> & get_data) {
+    if (!disk || !disk->can_save(prompt, state_size_tgt, state_size_dft)) {
+        return false;
+    }
+
+    // the checkpoints are shared, only the state is copied
+    if (!disk->check_memory(state_size_tgt + state_size_dft)) {
+        return false;
+    }
+
+    server_prompt_cache_state state;
+    state.prompt = prompt.clone();
+
+    try {
+        state.data.main.resize(state_size_tgt);
+        state.data.drft.resize(state_size_dft);
+    } catch (const std::bad_alloc & e) {
+        SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
+        return false;
+    }
+
+    if (!get_data(state.data)) {
+        SRV_ERR("%s", "failed to get the prompt state\n");
+        return false;
+    }
+
+    if (!disk->save(state)) {
+        return false;
+    }
+
+    SRV_INF("prompt state size %.3f MiB exceeds the RAM cache limit %.3f MiB, saved it to disk directly\n",
+            state.size() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+
+    return true;
+}
+
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
@@ -672,16 +800,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
-    // calculate checkpoints size to see if it will fit with the prompt
-    size_t checkpoints_size = 0;
-    for (const auto & ckpt : prompt.checkpoints) {
-        checkpoints_size += ckpt->size();
-    }
-
-    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+    const size_t state_size_new = state_size(prompt, state_size_tgt, state_size_dft);
 
     // skip over-limit entries to avoid disturbing the cache
-    if (limit_size > 0 && state_size_new > limit_size) {
+    if (over_limit(prompt, state_size_tgt, state_size_dft)) {
         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
                 state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
         return nullptr;

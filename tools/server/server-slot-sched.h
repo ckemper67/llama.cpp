@@ -4,6 +4,7 @@
 #include "server-task.h"
 
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <memory>
 #include <optional>
@@ -120,11 +121,23 @@ struct server_prompt_cache_disk {
     // shorter prompts are not saved, and a file is not read to gain fewer tokens than this
     int32_t min_tokens = 0;
 
+    // in bytes, smaller files are not saved
+    size_t min_size = 0;
+
     // the lora config at startup, the disk only holds the states made with it
     std::vector<common_adapter_lora_info> lora;
 
+    // bytes that the system can allocate without swapping, 0 if not known; empty = llama_get_memory_available()
+    std::function<size_t()> get_memory_available;
+
     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
     bool save(const server_prompt_cache_state & state);
+
+    // the checks of save() before the state is extracted: false if it would skip the prompt, or if its file is already there (the file is then marked as used)
+    bool can_save(const server_prompt & prompt, size_t size_main, size_t size_drft);
+
+    // false if a buffer of `size` bytes does not fit in the available memory, the skip is counted
+    bool check_memory(size_t size);
 
     // loads the saved prompt that shares the longest prefix with the tokens
     // n_prefix_min: the saved prompt must share over min_tokens more tokens than this
@@ -137,6 +150,12 @@ struct server_prompt_cache_disk {
 
 private:
     using entry_list = std::list<server_prompt_cache_disk_entry>;
+
+    // the checks of save() that read no file, the skips are counted
+    // tokens_data: the tokens in the form of the file
+    bool check_save(const server_prompt & prompt, size_t size_main, size_t size_drft, std::vector<char> & tokens_data);
+
+    bool fits_memory(size_t size) const;
 
     // reads the directory again, the lock must be held
     void refresh();
@@ -168,6 +187,9 @@ private:
 // id of everything that makes a saved state unusable when it changes
 std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft);
 
+// true if size_needed bytes can be allocated, size_available: 0 if not known
+bool server_prompt_cache_disk_fits_memory(uint64_t size_needed, size_t size_available);
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
@@ -190,6 +212,13 @@ struct server_prompt_cache {
     size_t n_tokens() const;
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+
+    // the state is larger than the size limit of the RAM cache
+    bool over_limit(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft) const;
+
+    // writes a state that is too large for the RAM cache to the disk without passing through the RAM cache
+    // get_data: fills the buffers with the state, false on failure
+    bool save_to_disk_direct(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, const std::function<bool(server_prompt_data &)> & get_data);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
