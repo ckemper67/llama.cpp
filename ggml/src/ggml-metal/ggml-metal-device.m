@@ -117,6 +117,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_F8_E4M3,      fa_f8_e4m3)     \
     X(FA_F16,          fa_f16)         \
     X(FA_F32,          fa_f32)         \
+    X(FA_NVFP4,        fa_nvfp4)       \
     X(FA_Q4_0,         fa_q4_0)        \
     X(FA_Q4_1,         fa_q4_1)        \
     X(FA_Q5_0,         fa_q5_0)        \
@@ -124,6 +125,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_Q8_0,         fa_q8_0)        \
     X(FA_TENSOR,       fa_tensor)      \
     X(FA_VEC_F8_E4M3,  fa_vec_f8_e4m3) \
+    X(FA_VEC_NVFP4,    fa_vec_nvfp4)   \
     X(FA_VEC_F16,      fa_vec_f16)     \
     X(FA_VEC_F32,      fa_vec_f32)     \
     X(FA_VEC_Q4_0,     fa_vec_q4_0)    \
@@ -1653,6 +1655,7 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
                 case GGML_TYPE_Q5_1:
                 case GGML_TYPE_IQ4_NL:
                 case GGML_TYPE_TQ2_0:
+                case GGML_TYPE_NVFP4:
                 case GGML_TYPE_I32:
                     return true;
                 default:
@@ -1981,6 +1984,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 switch (op->src[1]->type) {
                     case GGML_TYPE_F16:
                     case GGML_TYPE_F8_E4M3:
+                    case GGML_TYPE_NVFP4:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:
@@ -2044,6 +2048,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                         return false;
                     }
                     break;
+                case GGML_TYPE_NVFP4:
+                    // 64-value blocks: the head dim has to hold whole blocks
+                    if (op->src[1]->ne[0] % 64 != 0 || op->src[2]->ne[0] % 64 != 0) {
+                        return false;
+                    }
+                    break;
                 case GGML_TYPE_BF16:
                     if (!has_bfloat) {
                         return false;
@@ -2077,6 +2087,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_TYPE_Q5_1:
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_F8_E4M3:
+                case GGML_TYPE_NVFP4:
                     return true;
                 case GGML_TYPE_BF16:
                     return has_bfloat;
@@ -2244,6 +2255,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_TQ2_0:
+                    case GGML_TYPE_NVFP4:
                         return true;
                     default:
                         return false;
