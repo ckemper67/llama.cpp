@@ -1382,7 +1382,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         const int64_t n_kv_pad = sel->ne[0] - Kcur->ne[2];
         Kcur = ggml_pad(ctx0, Kcur, 0, 0, n_kv_pad, 0);
         Vcur = ggml_pad(ctx0, Vcur, 0, 0, n_kv_pad, 0);
-        cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+        cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, nullptr, nullptr, il);
     } else if (sel) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
     } else {
