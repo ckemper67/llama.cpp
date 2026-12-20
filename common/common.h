@@ -689,6 +689,7 @@ struct common_params {
     int32_t cache_disk_max_size_mib = 32768;    // -1 = no limit
     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
     int32_t cache_disk_min_size_mib = 100;      // smaller states are not saved to disk, 0 = no floor
+    int32_t cache_disk_min_step = 2048;         // a prompt that extends a saved one by fewer tokens is not saved, 0 = always
 
     // llama-connect params
     bool        server_connect      = false;

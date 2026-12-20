@@ -95,6 +95,7 @@ struct server_prompt_cache_state {
 // prompt cache on disk, one file per prompt in a flat directory: {compat}-{prompt hash}.cache
 // file: header | tokens | state | draft state | checkpoints
 // the directory can be shared by many servers, every operation holds a lock on it
+// a state made with another lora config than the one at startup gets its own compat id, see compat_of()
 
 struct server_prompt_cache_disk_entry {
     std::string name;
@@ -124,11 +125,23 @@ struct server_prompt_cache_disk {
     // in bytes, smaller files are not saved
     size_t min_size = 0;
 
-    // the lora config at startup, the disk only holds the states made with it
+    // a prompt that extends a saved prompt by fewer tokens than this is not saved, the saved one is kept; 0 = always save
+    int32_t min_step = 0;
+
+    // per-request lora configs whose files are read, the least recently used one is dropped from the index when there
+    // are more (its files stay on disk and are read again when the config comes back); the configs are chosen by clients
+    size_t n_lora_configs_max = 16;
+
+    // the lora config at startup, its states use `compat`
     std::vector<common_adapter_lora_info> lora;
 
     // bytes that the system can allocate without swapping, 0 if not known; empty = llama_get_memory_available()
     std::function<size_t()> get_memory_available;
+
+    // the compat id of the states made with this lora config, empty if they cannot be saved
+    // a per-request config has the adapters of the startup config with other scales: the files of the adapters are
+    // already in `compat`, so the id of another config is derived from `compat` and the scales
+    std::string compat_of(const std::vector<common_adapter_lora_info> & lora_cfg) const;
 
     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
     bool save(const server_prompt_cache_state & state);
@@ -143,17 +156,35 @@ struct server_prompt_cache_disk {
     // n_prefix_min: the saved prompt must share over min_tokens more tokens than this
     // n_tokens_max: longer saved prompts are skipped
     // f_keep_min: fraction of the slot or RAM prompt kept by the best match so far
-    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min = -1.0f);
+    // lora_new: the lora config of the new prompt, nullptr = the one at startup; state.prompt.lora is set to the
+    //           config that the loaded state was made with
+    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min = -1.0f,
+            const std::vector<common_adapter_lora_info> * lora_new = nullptr);
 
-    // same match as load(), but only among the files that are already known: the directory is not accessed
-    bool has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
+    // same match as load(), but only among the files that are already known: the directory is not accessed, except
+    // to read the files of a lora config that is seen for the first time
+    bool has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min,
+            const std::vector<common_adapter_lora_info> * lora_new = nullptr);
 
 private:
     using entry_list = std::list<server_prompt_cache_disk_entry>;
 
     // the checks of save() that read no file, the skips are counted
     // tokens_data: the tokens in the form of the file
-    bool check_save(const server_prompt & prompt, size_t size_main, size_t size_drft, std::vector<char> & tokens_data);
+    // compat_cur: the compat id of the lora config of the prompt
+    bool check_save(const server_prompt & prompt, size_t size_main, size_t size_drft, std::vector<char> & tokens_data, std::string & compat_cur);
+
+    // under the lock, after refresh(): false if the file of the prompt is already there (it is then marked as used),
+    // or if it extends a saved prompt by fewer than min_step tokens (the skip is counted)
+    // already_saved: the file of the prompt is there
+    bool check_saved(const server_prompt & prompt, const std::string & compat_cur, bool & already_saved);
+
+    // the compat ids whose files can be loaded by a prompt with this lora config
+    std::vector<std::string> compats_for(const std::vector<common_adapter_lora_info> * lora_new);
+
+    // adds a compat id whose files are read by refresh(), the directory is read again when it is new
+    // marks it as the most recently used one, and drops the least recently used one over n_lora_configs_max
+    void use_compat(const std::string & compat_cur);
 
     bool fits_memory(size_t size) const;
 
@@ -161,7 +192,8 @@ private:
     void refresh();
 
     // the prompts are compared by their tokens in RAM, no file is read
-    entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
+    // compats: only the files of these compat ids are considered
+    entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min, const std::vector<std::string> & compats);
 
     bool read(entry_list::iterator it, server_prompt_cache_state & state);
 
@@ -174,6 +206,9 @@ private:
     std::string compat;
     size_t limit_size;
     bool has_mtmd;
+
+    // the compat ids whose files are read: `compat` first, then the ones of the recent lora configs, oldest first
+    std::vector<std::string> compats_used;
 
     // oldest first
     entry_list entries;

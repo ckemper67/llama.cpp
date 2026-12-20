@@ -1829,6 +1829,7 @@ private:
                         params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
                 prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
                 prompt_cache->disk->min_size   = 1024ull*1024ull*(size_t) params_base.cache_disk_min_size_mib;
+                prompt_cache->disk->min_step   = params_base.cache_disk_min_step;
                 prompt_cache->disk->lora       = params_base.lora_adapters;
             }
         } else {
