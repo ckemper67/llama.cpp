@@ -1239,13 +1239,15 @@ struct llm_graph_context {
 
     // do mat_mul_id, while optionally apply lora and the weight scale
     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache of layer il if cached (see llama_moe_cache::build_lookup)
+    // apply_scale false: the caller folds the per-expert weight scale elsewhere (build_moe_ffn); the input scale still applies
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
               ggml_tensor * ids,
-              ggml_tensor * slots  = nullptr,
-                     bool   cached = true,
-                      int   il     = -1) const;
+              ggml_tensor * slots       = nullptr,
+                     bool   cached      = true,
+                      int   il          = -1,
+                     bool   apply_scale = true) const;
 
     // set the precisions of a MUL_MAT_ID with the experts w
     void set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w) const;
@@ -1590,6 +1592,19 @@ struct llm_graph_context {
     llm_graph_input_mem_hybrid_iswa_rel * build_inp_mem_hybrid_iswa_rel(
             uint32_t extent,
             uint32_t extent_swa) const;
+
+    // kq_mask: the KQ mask per head, already combined with the bias (ggml_rel_pos_mask), F16 for flash attention
+    ggml_tensor * build_attn_rel_mask(
+            llm_graph_input_mem_hybrid_iswa_rel * inp,
+            ggml_tensor * wo,
+            ggml_tensor * wo_b,
+            ggml_tensor * q_cur,   // [n_embd_head_q, n_head_q, n_tokens]
+            ggml_tensor * k_cur,   // [n_embd_head_k, n_head_k, n_tokens]
+            ggml_tensor * v_cur,   // [n_embd_head_v, n_head_v, n_tokens]
+            ggml_tensor * kq_mask, // [n_kv, n_tokens/n_stream, n_head_q, n_stream]
+            ggml_tensor * sinks,   // [n_head_q]
+                  float   kq_scale,
+                    int   il) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_mem_hybrid_iswa_rel * inp,

@@ -518,6 +518,99 @@ struct test_rwkv_wkv7 : public test_case {
     }
 };
 
+// GGML_OP_SHORT_CONV
+struct test_short_conv_op : public test_case {
+    const int64_t n_conv;
+    const int64_t n_channels;
+    const int64_t n_st;    // tokens per sequence
+    const int64_t n_seqs;
+    const int64_t n_heads; // of the dynamic taps (0: none)
+
+    std::string vars() override {
+        return VARS_TO_STR5(n_conv, n_channels, n_st, n_seqs, n_heads);
+    }
+
+    test_short_conv_op(int64_t n_conv = 4, int64_t n_channels = 1024, int64_t n_st = 1, int64_t n_seqs = 1, int64_t n_heads = 0)
+        : n_conv(n_conv), n_channels(n_channels), n_st(n_st), n_seqs(n_seqs), n_heads(n_heads) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // the past as a channel slice of a larger state, as the model reads it from the recurrent state
+        ggml_tensor * state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_conv - 1, n_channels + 16, n_seqs);
+        ggml_set_name(state, "state");
+        ggml_tensor * past = ggml_view_3d(ctx, state, n_conv - 1, n_channels, n_seqs, state->nb[1], state->nb[2], 8*state->nb[1]);
+        ggml_set_name(past, "past");
+
+        ggml_tensor * cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_channels, n_st, n_seqs);
+        ggml_set_name(cur, "cur");
+        ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv, n_channels);
+        ggml_set_name(weight, "weight");
+
+        ggml_tensor * dynamic = nullptr;
+        if (n_heads > 0) {
+            dynamic = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_conv, n_heads, n_st*n_seqs);
+            ggml_set_name(dynamic, "dynamic");
+        }
+
+        ggml_tensor * out = ggml_short_conv(ctx, past, cur, weight, dynamic, 1.0f/3.0f);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
+// GGML_OP_CONV_STATE_STORE (and fused GGML_OP_SHORT_CONV + GGML_OP_CONV_STATE_STORE)
+struct test_conv_state_store : public test_case {
+    const int64_t n_conv;
+    const int64_t n_channels;
+    const int64_t n_st;
+    const int64_t n_seqs;
+    const bool    fused;
+
+    ggml_tensor * store_node = nullptr;
+
+    std::string vars() override {
+        return VARS_TO_STR5(n_conv, n_channels, n_st, n_seqs, fused);
+    }
+
+    test_conv_state_store(int64_t n_conv = 4, int64_t n_channels = 1024, int64_t n_st = 1, int64_t n_seqs = 1, bool fused = false)
+        : n_conv(n_conv), n_channels(n_channels), n_st(n_st), n_seqs(n_seqs), fused(fused) {}
+
+    bool run_whole_graph() override { return fused; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return fused ? std::vector<ggml_tensor *>{ store_node } : std::vector<ggml_tensor *>{}; }
+    // lives in recurrent.cpp, its fused cases too
+    test_group group(ggml_tensor *) override { return TEST_GROUP_RECURRENT; }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONV_STATE_STORE";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * hist = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_conv - 1, n_channels + 16, n_seqs);
+        ggml_set_name(hist, "hist");
+        ggml_tensor * past = ggml_view_3d(ctx, hist, n_conv - 1, n_channels, n_seqs, hist->nb[1], hist->nb[2], 8*hist->nb[1]);
+
+        ggml_tensor * cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_channels, n_st, n_seqs);
+        ggml_set_name(cur, "cur");
+
+        ggml_tensor * state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_conv - 1, n_channels + 16, n_seqs);
+        ggml_set_name(state, "state");
+        ggml_tensor * cell = ggml_view_3d(ctx, state, n_conv - 1, n_channels, n_seqs, state->nb[1], state->nb[2], 4*state->nb[1]);
+
+        if (!fused) {
+            return ggml_conv_state_store(ctx, past, cur, cell);
+        }
+
+        ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv, n_channels);
+        ggml_set_name(weight, "weight");
+        ggml_tensor * out = ggml_short_conv(ctx, past, cur, weight, nullptr, 1.0f/3.0f);
+        store_node = ggml_conv_state_store(ctx, past, cur, cell);
+
+        return ggml_concat(ctx, ggml_reshape_1d(ctx, out, ggml_nelements(out)),
+                                ggml_reshape_1d(ctx, ggml_cont(ctx, store_node), ggml_nelements(store_node)), 0);
+    }
+};
+
 #ifdef _MSC_VER
 // Workaround long compile time with msvc
 #pragma optimize("", off)
@@ -705,6 +798,22 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, h, s, 37, 1, 1, false, false, false, false, false, false, /*g_min=*/-0.05f));
             test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, h, s, 37, 1, 1, false, true,  false, false, false, false, /*g_min=*/-0.05f));
         }
+    }
+
+    // Inkling-2's short convolutions: K / V (1024 channels, 8 dynamic heads), attention / FFN outputs (2304)
+    for (int64_t n_heads : {0, 8}) {
+        for (auto [n_st, n_seqs] : std::vector<std::pair<int64_t, int64_t>>{{1, 1}, {5, 1}, {3, 2}}) {
+            test_cases.emplace_back(new test_short_conv_op(4, 1024, n_st, n_seqs, n_heads));
+        }
+    }
+    test_cases.emplace_back(new test_short_conv_op(4, 2304, 1, 1, 0));
+    test_cases.emplace_back(new test_short_conv_op(3, 300, 7, 3, 0));
+
+    for (bool fused : {false, true}) {
+        for (auto [n_st, n_seqs] : std::vector<std::pair<int64_t, int64_t>>{{1, 1}, {2, 2}, {5, 2}}) {
+            test_cases.emplace_back(new test_conv_state_store(4, 1024, n_st, n_seqs, fused));
+        }
+        test_cases.emplace_back(new test_conv_state_store(4, 300, 1, 1, fused));
     }
 }
 #ifdef _MSC_VER
