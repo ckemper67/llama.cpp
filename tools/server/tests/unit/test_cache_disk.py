@@ -58,6 +58,7 @@ def create_server_preset(preset):
     server.cache_disk = cache_dir
     server.cache_disk_min_tokens = 0
     server.cache_disk_min_size = 0
+    server.cache_disk_min_step = 0
     server.share_console = True
     fd, server.log_path = tempfile.mkstemp(suffix=".log")
     os.close(fd)
@@ -211,6 +212,33 @@ def test_cache_disk_larger_than_ram_cache():
     assert get_metric("loads_total") == 1
 
 
+def test_cache_disk_min_step():
+    # the states are too large for the RAM cache, they go to the disk directly
+    server.cache_ram = 1
+    server.n_ctx = 2048
+    server.cache_disk_min_step = 100
+    server.start()
+    process_prompt(PROMPT_A * 9)
+    process_prompt(PROMPT_B)
+    files = cache_files()
+    assert len(files) == 1
+
+    # 50 more tokens: the prompt on disk is kept
+    timings = process_prompt(PROMPT_A * 9 + PROMPT_B[:50])
+    assert timings["cache_n"] == len(PROMPT_A) * 9
+    process_prompt(PROMPT_B)
+    assert get_metric('skips_total{reason="min_step"}') == 1
+    assert cache_files() == files
+
+    # 150 more tokens: the longer prompt replaces it
+    timings = process_prompt(PROMPT_A * 9 + PROMPT_B[:150])
+    assert timings["cache_n"] == len(PROMPT_A) * 9
+    process_prompt(PROMPT_B)
+    assert get_metric('skips_total{reason="min_step"}') == 1
+    assert len(cache_files()) == 1
+    assert cache_files() != files
+
+
 def test_cache_disk_skip_metrics():
     server.cache_ram = 2
     server.n_ctx = 2048
@@ -250,6 +278,7 @@ def test_cache_disk_shared_dir():
     other.cache_disk = cache_dir
     other.cache_disk_min_tokens = 0
     other.cache_disk_min_size = 0
+    other.cache_disk_min_step = 0
     other.share_console = True
 
     server.start()
@@ -276,12 +305,19 @@ def test_cache_disk_lora():
     server.lora_files = [download_file("https://huggingface.co/ggml-org-dev/stories15M_MOE/resolve/main/moe_shakespeare15M.gguf")]
     server.start()
 
-    # a state made with another lora config is not saved
+    # a state made with another lora config is saved under the compat id of that config
     process_prompt(PROMPT_A, lora=[{"id": 0, "scale": 0.5}])
     server.stop()
-    assert len(cache_files()) == 0
-
-    server.start()
-    process_prompt(PROMPT_A)
-    server.stop()
     assert len(cache_files()) == 1
+
+    # only a prompt with the same config uses it
+    server.start()
+    prompt = PROMPT_A + [7, 8, 9]
+    assert process_prompt(prompt)["cache_n"] == 0
+    assert process_prompt(prompt, lora=[{"id": 0, "scale": 0.25}])["cache_n"] == 0
+    assert process_prompt(prompt, lora=[{"id": 0, "scale": 0.5}])["cache_n"] == len(PROMPT_A)
+    server.stop()
+    assert TAG_DISK_LOAD in read_log()
+
+    # one file per config
+    assert len(cache_files()) == 3

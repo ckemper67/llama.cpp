@@ -172,6 +172,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--cache-disk-max-size N` | set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: 32768, -1 - no limit)<br/>(env: LLAMA_ARG_CACHE_DISK_MAX_SIZE) |
 | `--cache-disk-min-tokens N` | minimum number of tokens for a prompt to be saved to the disk prompt cache, and to gain when one is loaded, fewer tokens are faster to process again than to load (default: 1024)<br/>(env: LLAMA_ARG_CACHE_DISK_MIN_TOKENS) |
 | `--cache-disk-min-size N` | minimum size in MiB of a prompt state to be saved to the disk prompt cache, smaller states are faster to process again than to load (default: 100, 0 - no minimum)<br/>(env: LLAMA_ARG_CACHE_DISK_MIN_SIZE) |
+| `--cache-disk-min-step N` | minimum number of tokens that a prompt must add to a prompt in the disk prompt cache to replace it, a shorter extension is not saved (default: 2048, 0 - always save)<br/>(env: LLAMA_ARG_CACHE_DISK_MIN_STEP) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
 | `--kv-unified-preempt, --no-kv-unified-preempt` | when the unified KV cache is full, pause the newest request and recompute it later instead of failing (default: enabled, requires unified KV)<br/>(env: LLAMA_ARG_KV_UNIFIED_PREEMPT) |
@@ -365,12 +366,13 @@ With `--cache-disk PATH`, the prompts that no longer fit in the RAM cache (`--ca
 llama-server -m model.gguf --cache-disk /path/to/cache --cache-disk-max-size 32768
 ```
 
-- **Saving:** a prompt is saved when the RAM cache drops it, and when the server shuts down or goes to sleep (idle slots included). A server that is killed loses the prompts that were only in RAM. A prompt whose state is larger than `--cache-ram` goes to the disk directly, if a copy of the state fits in the available memory.
+- **Saving:** a prompt is saved when the RAM cache drops it, and when the server shuts down or goes to sleep (idle slots included). A server that is killed loses the prompts that were only in RAM. A prompt whose state is larger than `--cache-ram` goes to the disk directly, if a copy of the state fits in the available memory. A prompt that extends a saved prompt by fewer than `--cache-disk-min-step` tokens (default: 2048, 0 to always save) is not saved, the saved one is kept; otherwise the longer prompt replaces it.
 - **Loading:** a disk entry must match more tokens and retain a larger fraction of its prompt than the best match in the slot or RAM cache. At least 25% of the saved prompt must match, and the match must be over `--cache-disk-min-tokens` tokens longer than the best one in the slot or RAM cache. Of the qualifying files, the server loads the one with the longest matching prefix.
 - **Context checkpoints:** with a hybrid or SWA model, a prompt that differs before the end can only be reused from a checkpoint. A file keeps the checkpoints of the last request and the nearest checkpoint at or before the start of the first and last user messages, if available. This lets other conversations reuse the system prompt and lets you edit the last user message after tool calls.
 - **Size:** a file is about as large as the same prompt in the RAM cache. With `--cache-disk-max-size N`, the least recently used files are removed to stay under `N` MiB (default: 32768 MiB, -1 for no limit).
 - **Compatibility:** a file is only used with the same model, mmproj, draft model, LoRA adapters, control vectors, KV cache types, `--swa-full` and RoPE/YaRN options. Other files are ignored, but they count in the size limit.
-- **Not saved:** prompts shorter than `--cache-disk-min-tokens` tokens, states smaller than `--cache-disk-min-size` MiB (default: 100), and prompts processed with a LoRA configuration other than the one given at startup.
+- **LoRA:** a prompt processed with per-request LoRA scales is saved with that configuration and only loaded by requests with the same scales. As in the RAM cache, an aLoRA request can also load the prompts of the startup configuration when that configuration has no adapter enabled, or only aLoRAs.
+- **Not saved:** prompts shorter than `--cache-disk-min-tokens` tokens and states smaller than `--cache-disk-min-size` MiB (default: 100).
 - **Memory:** a file is not loaded if it does not fit in the available memory, it stays on disk.
 
 Notes:
@@ -1311,7 +1313,7 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 | `llamacpp:prompt_cache_disk_load_bytes_total` | Counter | Number of bytes read from the disk prompt cache. |
 | `llamacpp:prompt_cache_disk_load_seconds_total` | Counter | Time spent loading prompts from the disk prompt cache in seconds. |
 | `llamacpp:prompt_cache_disk_evictions_total` | Counter | Number of files removed from the disk prompt cache to stay under `--cache-disk-max-size`. |
-| `llamacpp:prompt_cache_disk_skips_total` | Counter | Number of disk saves skipped by `reason`: `lora` (different adapters or scales), `min_tokens` (prompt too short), `quota` (file larger than the disk cache limit), `min_size` (state smaller than `--cache-disk-min-size`), or `memory` (a state larger than the RAM cache does not fit in the available memory). |
+| `llamacpp:prompt_cache_disk_skips_total` | Counter | Number of disk saves skipped by `reason`: `lora` (a LoRA configuration that is not made of the adapters given at startup), `min_tokens` (prompt too short), `quota` (file larger than the disk cache limit), `min_size` (state smaller than `--cache-disk-min-size`), `memory` (a state larger than the RAM cache does not fit in the available memory), or `min_step` (the prompt extends a saved prompt by fewer than `--cache-disk-min-step` tokens). |
 | `llamacpp:prompt_cache_disk_files` | Gauge | Number of files in the disk prompt cache directory, the files of other models included. |
 | `llamacpp:prompt_cache_disk_bytes` | Gauge | Size of the disk prompt cache directory in bytes, the files of other models included. |
 | `llamacpp:spec_decode_num_accepted_tokens_per_pos_total` | Counter | Accepted tokens per draft position (labeled `position="N"`; absent when spec-decode is off or before the first completed speculative request). |
