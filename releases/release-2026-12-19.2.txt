@@ -1,0 +1,38 @@
+release: release/2026-12-19.2
+head:    08be7620406facfa4d76cbace739127cc05e8b2f
+built:   2026-12-19 22:37:05
+pin:     pin/2026-12-19 -> f81a5a79b057ddc4f09ca02718eaa037b16dc07b
+manifest: release.manifest
+
+merged, in order:
+  a49f664f0  feat/metal-opt
+  bb5938974  feat/dsv4-metal
+  c8e8fb68a  feat/inkling2
+  10e7a9270  feat/qwen-metal
+  f379f973c  feat/backend-async-events
+  2a73d81d7  feat/dsv4-chat-template
+  dceee949c  feat/force-exit
+  211c3f726  ext/pr-30196-sampling-single-sync
+          upstream PR #30196, head 70e48bf87, fetched 2026-12-15
+  d2c9053f9  ext/pr-30728-metal-gqa-vec-decode
+          upstream PR #30728, ported onto pin/2026-12-13
+  47ef98a5c  ext/pr-33912-qwen4exp-fp8-kv-cache
+          upstream PR #33912, head 85db721fb, fetched 2026-12-14
+  c07898c27  ext/pr-34042-metal-kv-rows-dequant
+          upstream PR #34042, head da10d982c, fetched 2026-12-19
+  e0623c042  ext/pr-34045-metal-im2col-coalesce
+  29c79b7ca  ext/pr-34110-metal-grouped-mul-mat-id
+  90fa31e07  ext/pr-34211-metal-diag-gdn-fix
+  8cd567e81  ext/pr-34279-metal-coalesce-async-readback
+          upstream PR #34279, head 99fa2d6ba, fetched 2026-12-14
+  f29561d31  ext/pr-34347-metal-q4k-precision
+  90ec160d4  ext/pr-34409-disk-cache-extras
+  cd2f962dd  ext/pr-34410-chat-tool-reference-text
+          upstream PR #34410, head b94435aa5, fetched 2026-12-19
+  a5b1cf94a  ext/pr-34426-metal-cpy-transpose-tiles
+          upstream PR #34426, head 30794a166, fetched 2026-12-14
+  f57104564  feat/disk-cache-lora
+  041482ae9  feat/diagnostics
+
+conflicts resolved from rerere: feat/inkling2 ext/pr-34042-metal-kv-rows-dequant feat/diagnostics
+third-party branches: 12

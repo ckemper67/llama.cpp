@@ -1,0 +1,24 @@
+release: release/2026-12-13.4
+head:    d76af8fba1b4ad675c32317ece289f7e3f9cd36b
+built:   2026-12-13 23:48:52
+pin:     pin/2026-12-13 -> 4a32c88fe947583bd873da67a441138944e690a8
+manifest: release.manifest
+
+merged, in order:
+  0002cb350  feat/metal-opt
+  40159fa74  feat/dsv4-metal
+  f450ca8e6  feat/inkling2
+  43b470c38  feat/qwen-metal
+  9b90411eb  feat/disk-kv-cache
+  a7ecc9ece  feat/backend-async-events
+  bb987c337  feat/dsv4-chat-template
+  e38340fc0  feat/force-exit
+  e698647c3  ext/pr-34042-metal-kv-rows-dequant
+          upstream PR #34042, head 638e2cd22, fetched 2026-12-13
+  7bd5cf960  ext/pr-34410-chat-tool-reference-text
+          upstream PR #34410, head b94435aa5, fetched 2026-12-13
+  038c42fa5  feat/nvfp4-quant
+  a719c45be  feat/diagnostics
+
+conflicts resolved from rerere: feat/inkling2
+third-party branches: 2

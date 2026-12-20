@@ -10,18 +10,18 @@
 # Order: generic base first, the model branches on it, independent features, third-party PRs,
 # diagnostics last (it touches the same Metal files as the tuning features).
 
-pin pin/2026-12-13
+pin pin/2026-12-19
 
 merge feat/metal-opt
 merge feat/dsv4-metal
 merge feat/inkling2
 merge feat/qwen-metal
-merge feat/disk-kv-cache
 merge feat/backend-async-events
 merge feat/dsv4-chat-template
 merge feat/force-exit
 
 ext
+merge feat/disk-cache-lora
 
 # after ext: the nvfp4 kv_rows kernel instantiates kernel_flash_attn_ext_rows_q, which
 # ext/pr-34042 introduces. Merging this before ext would leave the FA kernel undefined.
