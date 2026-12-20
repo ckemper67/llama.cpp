@@ -564,6 +564,139 @@ static void test_server_prompt_cache_disk(testing & t) {
     fs::remove_all(dir);
 }
 
+// the parts of the disk cache that upstream PR 34409 added: size floor, memory checks, states too large for the RAM cache
+static void test_server_prompt_cache_disk_extras(testing & t) {
+    namespace fs = std::filesystem;
+
+    const size_t n_tok = 138;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-server-cache-disk-extras-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    const std::string compat = "0123456789abcdef";
+    const auto        state  = make_cache_state(n_tok, 1, 1000);
+    const auto &      tokens = state.prompt.tokens;
+
+    {
+        common_params params;
+        t.assert_equal("default max size", 32768, params.cache_disk_max_size_mib);
+        t.assert_equal("default min size", 100, params.cache_disk_min_size_mib);
+    }
+
+    {
+        t.assert_true("fits, unknown memory", server_prompt_cache_disk_fits_memory(1000, 0));
+        t.assert_true("fits, margin", server_prompt_cache_disk_fits_memory(100, 125));
+        t.assert_true("fits, over the margin", !server_prompt_cache_disk_fits_memory(101, 125));
+        t.assert_true("fits, not addressable", !server_prompt_cache_disk_fits_memory((uint64_t) PTRDIFF_MAX + 1, 0));
+    }
+
+    {
+        // the file of this state is a bit larger than the state
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        disk.min_size = 2000;
+        t.assert_true("min size, not saved", !disk.save(state));
+        t.assert_equal("min size, skips", (uint64_t) 1, disk.get_stats().n_skips_min_size);
+        t.assert_equal("min size, no file", (size_t) 0, disk.get_entries().size());
+        t.assert_true("min size, can_save", !disk.can_save(state.prompt, state.data.main.size(), state.data.drft.size()));
+        t.assert_equal("min size, skips of can_save", (uint64_t) 2, disk.get_stats().n_skips_min_size);
+        t.assert_true("min size, larger state saved", disk.save(make_cache_state(n_tok, 2, 2000)));
+        disk.min_size = 0;
+        t.assert_true("min size 0, saved", disk.save(state));
+        t.assert_equal("min size 0, files", (size_t) 2, disk.get_entries().size());
+        t.assert_equal("min size, other skips", (uint64_t) 0, disk.get_stats().n_skips_quota + disk.get_stats().n_skips_min_tokens);
+    }
+
+    {
+        // the file is not loaded when it does not fit in the available memory, and it is kept for later
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        const size_t size_file = disk.get_entries().back().size;
+        const fs::path path = dir / disk.get_entries().back().name;
+
+        server_prompt_cache_state loaded;
+        disk.get_memory_available = [&]() { return size_file; };
+        t.assert_true("memory, not loaded", !disk.load(tokens, 0, 100000, loaded));
+        t.assert_equal("memory, no loads", (uint64_t) 0, disk.get_stats().n_loads);
+        t.assert_true("memory, file kept", fs::exists(path));
+        t.assert_equal("memory, entry kept", (size_t) 2, disk.get_entries().size());
+
+        disk.get_memory_available = [&]() { return 2 * size_file; };
+        t.assert_true("memory, loaded", disk.load(tokens, 0, 100000, loaded));
+        t.assert_true("memory, state", loaded.data.main == state.data.main);
+    }
+
+    {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        server_prompt_cache cache(1, 0);
+        cache.limit_size = 2000;
+        cache.disk = std::make_unique<server_prompt_cache_disk>(dir.string(), compat, 0, false);
+        cache.disk->get_memory_available = []() { return (size_t) 0; };
+
+        auto large = make_cache_state(n_tok, 3, 3000);
+        const size_t size_main = large.data.main.size();
+        const size_t size_drft = large.data.drft.size();
+
+        int n_get = 0;
+        auto get_data = [&](server_prompt_data & data) {
+            n_get++;
+            t.assert_equal("direct, buffer size", size_main, data.main.size());
+            std::fill(data.main.begin(), data.main.end(), (uint8_t) 42);
+            std::fill(data.drft.begin(), data.drft.end(), (uint8_t) 43);
+            return true;
+        };
+
+        t.assert_true("direct, small state is not over the limit", !cache.over_limit(state.prompt, state.data.main.size(), state.data.drft.size()));
+        t.assert_true("direct, large state is over the limit", cache.over_limit(large.prompt, size_main, size_drft));
+        t.assert_true("direct, RAM cache skips it", cache.alloc(large.prompt, size_main, size_drft) == nullptr);
+
+        t.assert_true("direct, saved", cache.save_to_disk_direct(large.prompt, size_main, size_drft, get_data));
+        t.assert_equal("direct, state extracted once", 1, n_get);
+        t.assert_true("direct, not in the RAM cache", cache.states.empty());
+        t.assert_equal("direct, one file", (size_t) 1, cache.disk->get_entries().size());
+
+        server_prompt_cache_state loaded;
+        t.assert_true("direct, load", cache.disk->load(large.prompt.tokens, 0, 100000, loaded));
+        t.assert_true("direct, state on disk", loaded.data.main == common_state_data(size_main, 42));
+        t.assert_true("direct, draft state on disk", loaded.data.drft == common_state_data(size_drft, 43));
+        t.assert_equal("direct, checkpoints on disk", (size_t) 1, loaded.prompt.checkpoints.size());
+
+        // nothing is extracted for a prompt that is not written
+        t.assert_true("direct, already on disk", !cache.save_to_disk_direct(large.prompt, size_main, size_drft, get_data));
+        t.assert_equal("direct, already on disk, not extracted", 1, n_get);
+
+        auto other = make_cache_state(n_tok, 4, 3000);
+        cache.disk->get_memory_available = [&]() { return size_main; };
+        t.assert_true("direct, no memory", !cache.save_to_disk_direct(other.prompt, size_main, size_drft, get_data));
+        t.assert_equal("direct, memory skips", (uint64_t) 1, cache.disk->get_stats().n_skips_memory);
+        t.assert_equal("direct, no memory, not extracted", 1, n_get);
+
+        cache.disk->get_memory_available = []() { return (size_t) 0; };
+        cache.disk->lora.emplace_back();
+        t.assert_true("direct, other lora", !cache.save_to_disk_direct(other.prompt, size_main, size_drft, get_data));
+        t.assert_equal("direct, lora skips", (uint64_t) 1, cache.disk->get_stats().n_skips_lora);
+        t.assert_equal("direct, other lora, not extracted", 1, n_get);
+        cache.disk->lora.clear();
+
+        t.assert_true("direct, extraction fails", !cache.save_to_disk_direct(other.prompt, size_main, size_drft, [](server_prompt_data &) { return false; }));
+        t.assert_equal("direct, extraction fails, no file", (size_t) 1, cache.disk->get_entries().size());
+
+        cache.disk.reset();
+        t.assert_true("direct, no disk", !cache.save_to_disk_direct(other.prompt, size_main, size_drft, get_data));
+    }
+
+    {
+        server_task_result_metrics res;
+        res.cache_disk.n_skips_min_size = 3;
+        res.cache_disk.n_skips_memory   = 5;
+        const std::string text = res.to_metrics();
+        t.assert_true("metrics, min_size", text.find("llamacpp:prompt_cache_disk_skips_total{reason=\"min_size\"} 3\n") != std::string::npos);
+        t.assert_true("metrics, memory", text.find("llamacpp:prompt_cache_disk_skips_total{reason=\"memory\"} 5\n") != std::string::npos);
+    }
+
+    fs::remove_all(dir);
+}
+
 static void test_server_tokens(testing & t) {
     t.test("basic",         test_server_tokens_basic);
     t.test("pos",           test_server_tokens_pos);
@@ -1894,6 +2027,7 @@ int main(int argc, char ** argv) {
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_slot_sched",               test_server_slot_sched);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
+    t.test("server_prompt_cache_disk_extras", test_server_prompt_cache_disk_extras);
     t.test("utf8",                            test_utf8);
     t.test("sse",                             test_sse);
     t.test("json_helpers",                    test_json_helpers);

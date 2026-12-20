@@ -394,6 +394,18 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
+        if (prompt_cache.disk && prompt_cache.over_limit(prompt, cur_size_tgt, cur_size_dft)) {
+            const bool res = prompt_cache.save_to_disk_direct(prompt, cur_size_tgt, cur_size_dft, [&](server_prompt_data & data) {
+                const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+                return n_tgt == cur_size_tgt && n_dft == cur_size_dft;
+            });
+
+            SLT_TRC(*this, "prompt cache save to disk took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+
+            return res;
+        }
+
         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
         if (cur == nullptr) {
             return false;
@@ -1238,19 +1250,40 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    // the state of the slot is too large for the RAM cache
+    bool slot_over_cache_limit(const server_slot & slot) const {
+        const size_t size_tgt =                llama_state_seq_get_size_ext(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t size_dft = slot.ctx_dft ? llama_state_seq_get_size_ext(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+
+        return prompt_cache->over_limit(slot.prompt, size_tgt, size_dft);
+    }
+
     // keeps the prompts for the next start, the idle slots included
     void flush_prompt_cache() {
         if (!prompt_cache || !prompt_cache->disk) {
             return;
         }
 
+        std::vector<server_slot *> slots_large;
         for (auto & slot : slots) {
-            if (!slot.is_processing()) {
+            if (slot.is_processing() || slot.prompt.tokens.empty()) {
+                continue;
+            }
+            if (slot_over_cache_limit(slot)) {
+                slots_large.push_back(&slot);
+            } else {
                 slot.prompt_save(*prompt_cache);
             }
         }
 
         prompt_cache->flush_to_disk();
+
+        // nothing reads the RAM cache after this (waking up from sleep makes a new one), its memory is free for the states that go to the disk directly
+        prompt_cache->states.clear();
+
+        for (auto * slot : slots_large) {
+            slot->prompt_save(*prompt_cache);
+        }
     }
 
     void destroy() {
@@ -1795,6 +1828,7 @@ private:
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
                 prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
+                prompt_cache->disk->min_size   = 1024ull*1024ull*(size_t) params_base.cache_disk_min_size_mib;
                 prompt_cache->disk->lora       = params_base.lora_adapters;
             }
         } else {
