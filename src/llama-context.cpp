@@ -1,6 +1,7 @@
 #include "llama-context.h"
 
 #include "ggml.h"
+#include "ggml-trace.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -1200,6 +1201,8 @@ void llama_context::synchronize() {
         return;
     }
 
+    ggml_trace_tag_scope trace_tag(cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "mtp" : "main");
+
     ggml_backend_sched_synchronize(sched.get());
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
@@ -2147,6 +2150,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         try {
+            ggml_trace_scope trace("graph.build");
             gf = model.build_graph(gparams);
         } catch (const std::exception & err) {
             LLAMA_LOG_ERROR("%s: failed to build graph: %s\n", __func__, err.what());
@@ -2161,7 +2165,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        const int64_t t_alloc_us = ggml_trace_enabled() ? ggml_time_us() : 0;
+        const bool    alloc_ok   = ggml_backend_sched_alloc_graph(sched.get(), gf);
+        if (ggml_trace_enabled()) {
+            ggml_trace_span("cpu", "graph.alloc", ggml_trace_get_tag(), t_alloc_us, ggml_time_us(), ggml_graph_n_nodes(gf));
+        }
+        if (!alloc_ok) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
             if (moe_cache) {
@@ -2177,6 +2186,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
+        ggml_trace_scope trace("graph.inputs");
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
@@ -2469,6 +2479,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
     }
+
+    ggml_trace_tag_scope trace_tag(cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "mtp" : "main");
+    ggml_trace_scope     trace    ("decode", batch_inp.tokens.size());
 
     if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
         LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",

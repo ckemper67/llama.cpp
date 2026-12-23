@@ -16,6 +16,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
+#include "ggml-trace.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
@@ -3877,7 +3878,10 @@ private:
             }
         }
 
+        ggml_trace_scope trace_step("server.step");
+
         try {
+            ggml_trace_scope trace("server.pre");
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
         } catch (const std::exception & e) {
@@ -3956,6 +3960,7 @@ private:
             }
 
             try {
+                ggml_trace_scope trace("server.post");
                 scoped_timer t(t_post_decode, n_post_decode);
                 post_decode(n_tokens, off);
             } catch (const std::exception & e) {
@@ -5290,6 +5295,7 @@ private:
 
             llama_token id;
             {
+                ggml_trace_scope trace("server.sample");
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
@@ -5302,6 +5308,7 @@ private:
             const int64_t t_now = ggml_time_us();
 
             slot.stats.n_gen += 1;
+            ggml_trace_count("tokens", 1);
 
             if (slot.stats.n_gen == 1) {
                 slot.stats.update_prompt_last();
@@ -5349,6 +5356,7 @@ private:
 
             // verify and try to accept the draft
             {
+                ggml_trace_scope trace_sample("server.sample", n_draft + 1);
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
@@ -5447,6 +5455,7 @@ private:
             slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
 
             slot.sampled = ids.back(); // last accepted token
+            ggml_trace_count("tokens.verify", ids.size());
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);

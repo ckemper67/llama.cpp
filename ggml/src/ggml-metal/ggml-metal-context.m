@@ -2,6 +2,7 @@
 
 #import "ggml-impl.h"
 #import "ggml-backend-impl.h"
+#import "ggml-trace.h"
 
 #import "ggml-metal-impl.h"
 #import "ggml-metal-common.h"
@@ -23,6 +24,22 @@
 struct ggml_metal_command_buffer {
     id<MTLCommandBuffer> obj;
 };
+
+// record the time the command buffer spends on the GPU. must be called before the commit
+static void ggml_metal_trace_cmd_buf(id<MTLCommandBuffer> cmd_buf, const char * name, int64_t n) {
+    if (!ggml_trace_enabled()) {
+        return;
+    }
+
+    const char * tag = ggml_trace_get_tag();
+
+    [cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        // the GPU timestamps do not advance while the system sleeps, the clock of ggml_time_us() does
+        const int64_t offs = ggml_time_us() - (int64_t) (clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000);
+
+        ggml_trace_span("gpu", name, tag, offs + (int64_t) (cb.GPUStartTime*1e6), offs + (int64_t) (cb.GPUEndTime*1e6), n);
+    }];
+}
 
 struct ggml_metal {
     char name[128];
@@ -353,6 +370,7 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
                            size:size];
 
         [encoder endEncoding];
+        ggml_metal_trace_cmd_buf(cmd_buf, "copy.set", size);
         [cmd_buf commit];
 
         [ctx->buf_refs addObject:buf_src];
@@ -595,6 +613,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 ggml_metal_op_free(ctx_op);
 
+                ggml_metal_trace_cmd_buf(cmd_buf, "graph", i1 - i0);
                 [cmd_buf commit];
 
                 // checked and released by ggml_metal_synchronize
@@ -826,6 +845,8 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
         }
 
         ggml_metal_op_free(ctx_op);
+
+        ggml_metal_trace_cmd_buf(cmd_buf, "graph", idx_end - idx_start);
 
         if (cb_idx < 2 || ctx->abort_callback == NULL) {
             [cmd_buf commit];

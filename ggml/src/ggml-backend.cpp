@@ -12,6 +12,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
+#include "ggml-trace.h"
 
 #include <assert.h>
 #include <limits.h>
@@ -2384,6 +2385,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
 
+        const int64_t t_trace_copy_us = ggml_trace_enabled() ? ggml_time_us() : 0;
+
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
@@ -2416,6 +2419,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_sched_copy_input(sched, split, input_id);
             }
         }
+
+        const int64_t t_trace_split_us = ggml_trace_enabled() ? ggml_time_us() : 0;
 
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
@@ -2454,6 +2459,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                 j0 = j1;
             }
+        }
+
+        // for an asynchronous backend this is the time to submit the split, not to run it
+        if (ggml_trace_enabled()) {
+            char name[64];
+            snprintf(name, sizeof(name), "split.%s", ggml_backend_name(split_backend));
+            ggml_trace_span("cpu", "sched.copy", ggml_trace_get_tag(), t_trace_copy_us, t_trace_split_us, split->n_inputs);
+            ggml_trace_span("cpu", name, ggml_trace_get_tag(), t_trace_split_us, ggml_time_us(), split->graph.n_nodes);
         }
 
         // record the event of this split
@@ -2739,6 +2752,7 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    ggml_trace_scope trace("sched.sync");
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
     }

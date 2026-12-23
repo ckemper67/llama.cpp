@@ -3,6 +3,7 @@
 #include "common.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-trace.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
 #include "log.h"
@@ -3612,6 +3613,8 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
         return result;
     }
 
+    ggml_trace_scope trace("spec.process");
+
     for (auto & impl : spec->impls) {
         result = result && impl->process(batch);
     }
@@ -3641,6 +3644,8 @@ void common_speculative_draft(common_speculative * spec) {
             return;
         }
     }
+
+    ggml_trace_scope trace("spec.draft");
 
     for (auto & impl : spec->impls) {
         {
@@ -3716,6 +3721,8 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
         GGML_ASSERT(n_accepted == 0);
         return;
     }
+
+    ggml_trace_scope trace("spec.accept");
 
     {
         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
