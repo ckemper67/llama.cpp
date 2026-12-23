@@ -1152,6 +1152,18 @@ static bool ggml_metal_nvfp4_mv_lut() {
     return lut;
 }
 
+// MXFP4 mat-vec: the LUT kernels are the default, GGML_METAL_MXFP4_MV_LUT=0 turns them off. read once
+static bool ggml_metal_mxfp4_mv_lut() {
+    static const bool lut = [] {
+        const char * e = getenv("GGML_METAL_MXFP4_MV_LUT");
+        return !(e && strcmp(e, "0") == 0);
+    }();
+    return lut;
+}
+
+// threadgroup memory of the MXFP4 LUT kernels: q_lut (256 x half2)
+static constexpr size_t GGML_METAL_MXFP4_LUT_SMEM = 256*2*sizeof(ggml_fp16_t);
+
 // threadgroup memory of the LUT kernels: q_lut (256 x half2) + d_lut (256 x float)
 static constexpr size_t GGML_METAL_NVFP4_LUT_SMEM = 256*2*sizeof(ggml_fp16_t) + 256*sizeof(float);
 
@@ -1264,6 +1276,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_MXFP4;
                 nr0 = N_R0_MXFP4;
+                // the LUT kernel takes 32 rows per threadgroup instead of 16: a small matrix leaves too few threadgroups for the
+                // cores (M1 Ultra, k = 2048: 1024 rows 14 -> 21 us, 4096 rows equal, 8192 rows 30 -> 25 us, 32768 rows 76 -> 68 us)
+                if (ggml_metal_mxfp4_mv_lut() && ne01 >= 8192) {
+                    nsg    = N_SG_MXFP4_LUT;
+                    nr0    = N_R0_MXFP4_LUT;
+                    smem   = GGML_METAL_MXFP4_LUT_SMEM;
+                    suffix = "_lut";
+                }
             } break;
         case GGML_TYPE_NVFP4:
             {
@@ -1708,6 +1728,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_MXFP4;
                 nr0 = N_R0_MXFP4;
+                if (ggml_metal_mxfp4_mv_lut()) {
+                    nsg    = N_SG_MXFP4_LUT;
+                    nr0    = N_R0_MXFP4_LUT;
+                    smem   = GGML_METAL_MXFP4_LUT_SMEM;
+                    suffix = "_lut";
+                }
             } break;
         case GGML_TYPE_NVFP4:
             {

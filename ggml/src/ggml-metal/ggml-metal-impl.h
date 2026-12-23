@@ -51,6 +51,10 @@
 #define N_R0_MXFP4 4
 #define N_SG_MXFP4 4
 
+// LUT MXFP4 mat-vec kernel, the default (GGML_METAL_MXFP4_MV_LUT=0 turns it off), see kernels/mul_mv.metal
+#define N_R0_MXFP4_LUT 8
+#define N_SG_MXFP4_LUT 4
+
 #define N_R0_NVFP4 2
 #define N_SG_NVFP4 2
 
