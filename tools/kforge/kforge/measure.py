@@ -51,6 +51,16 @@ def busy_processes(limit=50.0):
     return sorted(res, reverse=True)
 
 
+def wait_idle(tolerate=(), timeout=90, probe=busy_processes, sleep=time.sleep):
+    """Wait until no process but the tolerated ones is busy. Returns those still busy after the timeout."""
+    for _ in range(int(timeout / 3)):
+        busy = [b for b in probe() if b[2] not in tolerate]
+        if not busy:
+            break
+        sleep(3)
+    return busy
+
+
 class Server:
     def __init__(self, binary, args, port, log_path, trace_path=None, env=None):
         self.url = f"http://127.0.0.1:{port}"

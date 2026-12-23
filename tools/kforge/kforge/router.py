@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import time
 import urllib.request
@@ -53,15 +54,32 @@ class Router:
                     out.append(name)
         return out
 
-    def stop(self, timeout=60):
+    def _processes(self):
+        """pid -> parent pid of every process."""
+        out = self._run(["ps", "-Ao", "pid=,ppid="], capture_output=True, text=True).stdout
+        return {int(pid): int(ppid) for pid, ppid in (line.split() for line in out.splitlines())}
+
+    def _service_pids(self):
+        """The router and its model servers."""
+        out = self._run(["launchctl", "print", f"{self.domain}/{self.service}"], capture_output=True, text=True).stdout
+        m = re.search(r"^\s*pid = (\d+)", out, re.M)
+        if not m:
+            raise RouterError("cannot find the process of the router")
+        pid = int(m.group(1))
+        return {pid} | {p for p, parent in self._processes().items() if parent == pid}
+
+    def stop(self, timeout=180):
+        """Returns when the model servers are gone too: launchd kills the router after a few seconds, while
+        a model server can still be writing its prompt cache to disk. It must not be killed."""
         busy = self.busy()
         if busy:
             raise RouterError("requests are running on: " + ", ".join(busy))
+        pids = self._service_pids()
         r = self._run(["launchctl", "bootout", f"{self.domain}/{self.service}"], capture_output=True, text=True)
         if r.returncode != 0:
             raise RouterError(f"launchctl bootout failed: {r.stderr.strip()}")
         end = time.monotonic() + timeout
-        while self._loaded():
+        while self._loaded() or pids & self._processes().keys():
             if time.monotonic() > end:
                 raise RouterError("the router did not stop in time")
             time.sleep(0.5)

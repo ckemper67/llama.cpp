@@ -47,7 +47,7 @@ def cmd_measure(a):
 
     os.makedirs(out_dir)
     with open(os.path.join(out_dir, "setup.json"), "w") as f:
-        json.dump({"experiment": exp, "binary": a.binary, "base_args": base}, f, indent=1)
+        json.dump({"experiment": exp, "binary": a.binary, "base_args": base, "tolerate": a.tolerate, "force": a.force}, f, indent=1)
 
     def run(left):
         longest = 0.0
@@ -71,9 +71,8 @@ def cmd_measure(a):
         run(lambda: float("inf"))
     else:
         with router.Window(router.Router(a.router), a.window) as w:
-            time.sleep(3)
-            busy = measure.busy_processes()
-            if busy and not a.force:
+            busy = [] if a.force else measure.wait_idle(a.tolerate)
+            if busy:
                 sys.exit("the machine is not idle: " + ", ".join(f"{c} ({p}) {x:.0f}%" for x, p, c in busy[:5]))
             run(w.left)
     print("results:", out_dir)
@@ -102,6 +101,7 @@ def main():
     m.add_argument("--port", type=int, default=8099)
     m.add_argument("--out", default=os.path.expanduser("~/work/kforge-results"))
     m.add_argument("--force", action="store_true", help="measure although other processes are busy")
+    m.add_argument("--tolerate", nargs="+", default=[], metavar="NAME", help="processes that may be busy, recorded with the results")
     m.set_defaults(func=cmd_measure)
 
     a = p.parse_args()

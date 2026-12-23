@@ -2,6 +2,7 @@ import os
 import sys
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from kforge import measure, router
@@ -15,11 +16,18 @@ class FakeLaunchd:
         self.processing = processing
         self.bootstrap_ok = bootstrap_ok
         self.calls = []
+        self.exiting = 0  # number of ps calls that still show the model server after the bootout
 
     def run(self, cmd, **_):
         self.calls.append(cmd[1])
         rc = 0
-        if cmd[1] == "bootout":
+        out = ""
+        if cmd[0] == "ps":
+            alive = self.loaded or self.exiting > 0
+            if not self.loaded:
+                self.exiting -= 1
+            out = "    1     0\n" + ("   70     1\n" if self.loaded else "") + ("   71    70\n" if alive else "") + "   99     1\n"
+        elif cmd[1] == "bootout":
             rc = 0 if self.loaded else 3
             self.loaded = False
         elif cmd[1] == "bootstrap":
@@ -27,7 +35,8 @@ class FakeLaunchd:
             self.loaded = self.loaded or self.bootstrap_ok
         elif cmd[1] == "print":
             rc = 0 if self.loaded else 113
-        return SimpleNamespace(returncode=rc, stderr="", stdout="")
+            out = "\tstate = running\n\tpid = 70\n" if self.loaded else ""
+        return SimpleNamespace(returncode=rc, stderr="", stdout=out)
 
     def get(self, url, **_):
         if not self.loaded:
@@ -70,11 +79,30 @@ class TestWindow(unittest.TestCase):
             pass
         self.assertFalse(d.loaded)
 
+    def test_the_stop_waits_for_the_model_server(self):
+        d = FakeLaunchd()
+        d.exiting = 2
+        with mock.patch.object(router.time, "sleep"):
+            with router.Window(d.router(), 1):
+                self.assertLess(d.exiting, 1)
+
     def test_a_failed_restart_is_reported(self):
         d = FakeLaunchd(bootstrap_ok=False)
         with self.assertRaises(router.RouterError):
             with router.Window(d.router(), 1):
                 pass
+
+
+class TestIdle(unittest.TestCase):
+    def test_waits_until_the_machine_settles(self):
+        seen = [[(99.0, 5, "x")], [(80.0, 5, "x")], []]
+        self.assertEqual(measure.wait_idle(probe=lambda: seen.pop(0), sleep=lambda s: None), [])
+        self.assertEqual(seen, [])
+
+    def test_only_the_tolerated_process_may_stay_busy(self):
+        a, b = (99.0, 5, "Activity Monitor"), (60.0, 6, "y")
+        self.assertEqual(measure.wait_idle(["Activity Monitor"], probe=lambda: [a], sleep=lambda s: None), [])
+        self.assertEqual(measure.wait_idle(["Activity Monitor"], probe=lambda: [a, b], sleep=lambda s: None), [b])
 
 
 class TestArgs(unittest.TestCase):
