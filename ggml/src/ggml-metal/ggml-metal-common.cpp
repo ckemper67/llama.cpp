@@ -184,11 +184,31 @@ static bool ggml_metal_op_mul_mat_mma_type_ok(const struct ggml_tensor * op) {
     return step > 0 && src0->ne[0] % step == 0 && src0->nb[0] == ggml_type_size(src0->type);
 }
 
+// GGML_METAL_F32_FEW_ROWS_DISABLE=1 restores the kernel choice for a f32 src0 at 2 to 5 rows (for A/B comparisons)
+static bool ggml_metal_f32_few_rows() {
+    static const bool disabled = getenv("GGML_METAL_F32_FEW_ROWS_DISABLE") != nullptr;
+
+    return !disabled;
+}
+
+// a small f32 src0 (MoE routers and gates) with a few src1 rows: one mat-vec per row. it splits K over up to 128 threads,
+// kernel_mul_mv_ext over 8, whose long chain of loads is all the time there is at this size
+// M1 Ultra, K = 2048, 4 rows: 1 output 19 -> 4 us, 60 outputs 20 -> 6 us
+bool ggml_metal_op_mul_mat_use_f32_mv(const struct ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    return ggml_metal_f32_few_rows() && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+        src0->ne[0] >= 128 && src1->ne[1] >= 2 && src1->ne[1] <= 8 && src0->ne[1]*src1->ne[1] <= 512 &&
+        src0->nb[0] == sizeof(float) && src1->nb[0] == sizeof(float);
+}
+
 // the fewest src1 rows at which the few-row MMA kernels beat the mat-vec kernels (measured on an M3 Ultra)
 static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
-            return 6;
+            // M1 Ultra, 4 rows: 2048 x 1024 19.3 -> 11.7 us, 4096 x 4096 73 -> 59 us (6 on an M3 Ultra)
+            return ggml_metal_f32_few_rows() ? 2 : 6;
         case GGML_TYPE_TQ2_0:
             return 5;
         case GGML_TYPE_BF16:
@@ -237,11 +257,24 @@ bool ggml_metal_op_mul_mat_use_sb(const struct ggml_tensor * op) {
     }
 }
 
+bool ggml_metal_op_mul_mat_can_mma(const struct ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    // the batch shape goes into int16 function constants
+    const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
+
+    return ggml_metal_op_mul_mat_may_use_mma(op) && ggml_metal_op_mul_mat_mma_type_ok(op) && batch_ok &&
+        ((uintptr_t) src0->data) % 2 == 0 && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
+        !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
+        src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
+}
+
 bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
 
-    if (ggml_metal_op_mul_mat_use_sb(op)) {
+    if (ggml_metal_op_mul_mat_use_sb(op) || ggml_metal_op_mul_mat_use_f32_mv(op)) {
         return false;
     }
 
@@ -251,14 +284,7 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
         return false;
     }
 
-    // the batch shape goes into int16 function constants
-    const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
-
-    return ggml_metal_op_mul_mat_may_use_mma(op) && ggml_metal_op_mul_mat_mma_type_ok(op) && batch_ok &&
-        ((uintptr_t) src0->data) % 2 == 0 &&
-        src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
-        !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
-        src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
+    return src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && ggml_metal_op_mul_mat_can_mma(op);
 }
 
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op) {

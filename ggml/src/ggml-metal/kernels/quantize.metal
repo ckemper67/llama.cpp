@@ -394,6 +394,51 @@ kernel void kernel_concat(
     }
 }
 
+// concat(state, transpose(concat(concat(a, b), c))): the input of a causal convolution with its carried state, one thread per
+// channel. The three parts are read where they are, without the two copies in between
+kernel void kernel_concat_conv_f32(
+        constant ggml_metal_kargs_concat_conv & args,
+        device  const char * state,
+        device  const char * srca,
+        device  const char * srcb,
+        device  const char * srcc,
+        device        char * dst,
+        uint2 tpig[[thread_position_in_grid]]) {
+    const int ch = tpig.x;
+    const int is = tpig.y;
+
+    if (ch >= args.n_ch) {
+        return;
+    }
+
+    device const char * src = srca;
+    uint64_t nb1 = args.nba1;
+    int      i0  = ch;
+
+    if (ch >= args.ch2) {
+        src = srcc;
+        nb1 = args.nbc1;
+        i0  = ch - args.ch2;
+    } else if (ch >= args.ch1) {
+        src = srcb;
+        nb1 = args.nbb1;
+        i0  = ch - args.ch1;
+    }
+
+    device const float * s = (device const float *) (state + is*args.nbs2 + ch*args.nbs1);
+    device       float * d = (device       float *) (dst   + is*args.nb2  + ch*args.nb1);
+
+    for (int i = 0; i < args.nc; ++i) {
+        d[i] = s[i];
+    }
+
+    d += args.nc;
+
+    for (int t = 0; t < args.nt; ++t) {
+        d[t] = ((device const float *) (src + ((int64_t) is*args.nt + t)*nb1))[i0];
+    }
+}
+
 typedef decltype(kernel_concat<float>) kernel_concat_t;
 
 template [[host_name("kernel_concat_f32")]]  kernel kernel_concat_t kernel_concat<float>;

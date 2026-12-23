@@ -2,6 +2,110 @@
 
 constant bool FC_norm_use_scale [[function_constant(FC_NORM + 0)]];
 
+// hyper-connections with N streams per element and constant weights, one threadgroup per token:
+//   W: s' = mix*s + write*u          (the update u of a block goes into the streams)
+//      y  = rms_norm(read*s')*norm   (the normalized input of the next block)
+// without W only y, from the streams as they are
+template <short N, bool W>
+kernel void kernel_hc_streams_impl(
+        constant ggml_metal_kargs_hc_streams & args,
+        device const float * mix,
+        device const float * write,
+        device const float * read,
+        device const float * norm,
+        device const float * src_s,
+        device const float * src_u,
+        device       float * dst_s,
+        device       float * dst_y,
+        threadgroup  float * shmem_f32 [[threadgroup(0)]],
+        uint    tgpig[[threadgroup_position_in_grid]],
+        ushort  tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort    ntg[[threads_per_threadgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const int64_t i1 = (int64_t) tgpig*args.n_embd;
+
+    device const float * s = src_s + i1*N;
+    device const float * u = src_u + i1;
+    device       float * d = dst_s + i1*N;
+    device       float * y = dst_y + i1;
+
+    float m[N*N];
+    float w[N];
+    float r[N];
+
+    for (short o = 0; o < N; ++o) {
+        r[o] = read[o];
+        if (W) {
+            w[o] = write[o];
+            for (short j = 0; j < N; ++j) {
+                m[o*N + j] = mix[o*N + j];
+            }
+        }
+    }
+
+    float sumf = 0.0f;
+
+    for (int i = tpitg; i < args.n_embd; i += ntg) {
+        float v = 0.0f;
+
+        if (W) {
+            float si[N];
+            for (short j = 0; j < N; ++j) {
+                si[j] = s[i*N + j];
+            }
+            const float ui = u[i];
+
+            for (short o = 0; o < N; ++o) {
+                float t = w[o]*ui;
+                for (short j = 0; j < N; ++j) {
+                    t += m[o*N + j]*si[j];
+                }
+                d[i*N + o] = t;
+                v += r[o]*t;
+            }
+        } else {
+            for (short j = 0; j < N; ++j) {
+                v += r[j]*s[i*N + j];
+            }
+        }
+
+        y[i] = v;
+        sumf += v*v;
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = simd_sum(shmem_f32[tiisg]);
+
+    const float scale = 1.0f/sqrt(sumf/args.n_embd + args.eps);
+
+    // every thread reads back only what it wrote
+    for (int i = tpitg; i < args.n_embd; i += ntg) {
+        y[i] = (y[i]*scale)*norm[i];
+    }
+}
+
+typedef decltype(kernel_hc_streams_impl<3, true>) kernel_hc_streams_t;
+
+template [[host_name("kernel_hc_streams_write_read_n2_f32")]] kernel kernel_hc_streams_t kernel_hc_streams_impl<2, true>;
+template [[host_name("kernel_hc_streams_write_read_n3_f32")]] kernel kernel_hc_streams_t kernel_hc_streams_impl<3, true>;
+template [[host_name("kernel_hc_streams_write_read_n4_f32")]] kernel kernel_hc_streams_t kernel_hc_streams_impl<4, true>;
+template [[host_name("kernel_hc_streams_read_n2_f32")]]       kernel kernel_hc_streams_t kernel_hc_streams_impl<2, false>;
+template [[host_name("kernel_hc_streams_read_n3_f32")]]       kernel kernel_hc_streams_t kernel_hc_streams_impl<3, false>;
+template [[host_name("kernel_hc_streams_read_n4_f32")]]       kernel kernel_hc_streams_t kernel_hc_streams_impl<4, false>;
+
 // F == 1 : norm (no fuse)
 // F == 2 : norm + mul
 // F == 3 : norm + mul + add
