@@ -257,6 +257,19 @@ bool ggml_metal_op_mul_mat_use_sb(const struct ggml_tensor * op) {
     }
 }
 
+bool ggml_metal_op_mul_mat_can_mma(const struct ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    // the batch shape goes into int16 function constants
+    const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
+
+    return ggml_metal_op_mul_mat_may_use_mma(op) && ggml_metal_op_mul_mat_mma_type_ok(op) && batch_ok &&
+        ((uintptr_t) src0->data) % 2 == 0 && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
+        !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
+        src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
+}
+
 bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
@@ -271,14 +284,7 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
         return false;
     }
 
-    // the batch shape goes into int16 function constants
-    const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
-
-    return ggml_metal_op_mul_mat_may_use_mma(op) && ggml_metal_op_mul_mat_mma_type_ok(op) && batch_ok &&
-        ((uintptr_t) src0->data) % 2 == 0 &&
-        src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
-        !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
-        src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
+    return src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && ggml_metal_op_mul_mat_can_mma(op);
 }
 
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op) {

@@ -2842,7 +2842,7 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
 
     // the MMA store adds the residual when the table fuses the ADD after this mat-mul
-    const int  n_fuse   = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_ADD);
+    int n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_ADD);
     const bool fuse_add = n_fuse > 1;
 
     const ggml_tensor * dst = op;
@@ -2854,7 +2854,33 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
         res = dst->src[0] == op ? dst->src[1] : dst->src[0];
     }
 
-    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(lib, op, fuse_add);
+    // or it scales the output, and also writes the SILU of the first outputs of each row
+    ggml_metal_kargs_mul_mv_mma_silu args_act = { 1.0f, 0 };
+    const ggml_tensor * act = dst;
+
+    if (!fuse_add) {
+        n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_SCALE_SILU);
+    }
+    const bool fuse_silu = !fuse_add && n_fuse > 1;
+
+    if (fuse_silu) {
+        dst = ctx->node(idx + 1);
+        act = ctx->node(idx + 2);
+
+        args_act.scale = ggml_get_op_params_f32(dst, 0);
+        args_act.n_act = act->ne[0];
+
+        // the encode loop checked the mat-mul only
+        for (int i = 1; i < n_fuse; ++i) {
+            if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
+                ggml_metal_op_concurrency_reset(ctx);
+
+                break;
+            }
+        }
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(lib, op, fuse_add, fuse_silu);
 
     ggml_metal_kargs_mul_mv_ext args = {
         /*.ne00  =*/ ne00,
@@ -2883,6 +2909,8 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),        4);
+    ggml_metal_encoder_set_bytes   (enc, &args_act, sizeof(args_act),          5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(act),        6);
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
 
@@ -3131,6 +3159,15 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
 
     if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
         return ggml_metal_op_mul_mat_mma(ctx, idx);
+    }
+
+    // one row: the mat-vec kernels are a bit faster, but the MMA kernels save two dependent dispatches here
+    if (props_dev->has_simdgroup_mm && ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MUL_MAT_SCALE_SILU) {
+            return ggml_metal_op_mul_mat_mma(ctx, idx);
+        }
     }
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
