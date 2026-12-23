@@ -515,78 +515,78 @@ static bool ggml_metal_node_is_mul_mat_add(const node_info & node) {
     return add->op == GGML_OP_ADD && (add->src[0] == node.node || add->src[1] == node.node);
 }
 
-// nodes may grow: a split pack appends its hoisted head
-static std::vector<int> ggml_metal_graph_optimize_reorder(std::vector<node_info> & nodes) {
-    // helper to add node src and dst ranges
-    const auto & h_add = [](ggml_mem_ranges_t mrs, const node_info & node) {
-        // only external sources matter: sources produced by the fused group are internal
+// helper to add node src and dst ranges
+static bool h_add(ggml_mem_ranges_t mrs, const node_info & node) {
+    // only external sources matter: sources produced by the fused group are internal
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        const ggml_tensor * src = node.node->src[i];
+        if (src && !node.is_output(src)) {
+            if (!ggml_mem_ranges_add_src(mrs, src)) {
+                return false;
+            }
+        }
+    }
+
+    for (const auto * fused : node.fused) {
         for (int i = 0; i < GGML_MAX_SRC; i++) {
-            const ggml_tensor * src = node.node->src[i];
+            const ggml_tensor * src = fused->src[i];
             if (src && !node.is_output(src)) {
                 if (!ggml_mem_ranges_add_src(mrs, src)) {
                     return false;
                 }
             }
         }
+    }
 
-        for (const auto * fused : node.fused) {
-            for (int i = 0; i < GGML_MAX_SRC; i++) {
-                const ggml_tensor * src = fused->src[i];
-                if (src && !node.is_output(src)) {
-                    if (!ggml_mem_ranges_add_src(mrs, src)) {
-                        return false;
-                    }
-                }
-            }
-        }
-
-        // all fused tensors are produced by the fused kernel
-        if (!ggml_mem_ranges_add_dst(mrs, node.node)) {
+    // all fused tensors are produced by the fused kernel
+    if (!ggml_mem_ranges_add_dst(mrs, node.node)) {
+        return false;
+    }
+    for (const auto * fused : node.fused) {
+        if (!ggml_mem_ranges_add_dst(mrs, fused)) {
             return false;
         }
-        for (const auto * fused : node.fused) {
-            if (!ggml_mem_ranges_add_dst(mrs, fused)) {
+    }
+
+    return true;
+}
+
+// helper to check if a node can run concurrently with the existing set of nodes
+static bool h_check(ggml_mem_ranges_t mrs, const node_info & node) {
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        const ggml_tensor * src = node.node->src[i];
+        if (src && !node.is_output(src)) {
+            if (!ggml_mem_ranges_check_src(mrs, src)) {
                 return false;
             }
         }
+    }
 
-        return true;
-    };
-
-    // helper to check if a node can run concurrently with the existing set of nodes
-    const auto & h_check = [](ggml_mem_ranges_t mrs, const node_info & node) {
+    for (const auto * fused : node.fused) {
         for (int i = 0; i < GGML_MAX_SRC; i++) {
-            const ggml_tensor * src = node.node->src[i];
+            const ggml_tensor * src = fused->src[i];
             if (src && !node.is_output(src)) {
                 if (!ggml_mem_ranges_check_src(mrs, src)) {
                     return false;
                 }
             }
         }
+    }
 
-        for (const auto * fused : node.fused) {
-            for (int i = 0; i < GGML_MAX_SRC; i++) {
-                const ggml_tensor * src = fused->src[i];
-                if (src && !node.is_output(src)) {
-                    if (!ggml_mem_ranges_check_src(mrs, src)) {
-                        return false;
-                    }
-                }
-            }
-        }
-
-        if (!ggml_mem_ranges_check_dst(mrs, node.node)) {
+    if (!ggml_mem_ranges_check_dst(mrs, node.node)) {
+        return false;
+    }
+    for (const auto * fused : node.fused) {
+        if (!ggml_mem_ranges_check_dst(mrs, fused)) {
             return false;
         }
-        for (const auto * fused : node.fused) {
-            if (!ggml_mem_ranges_check_dst(mrs, fused)) {
-                return false;
-            }
-        }
+    }
 
-        return true;
-    };
+    return true;
+}
 
+// nodes may grow: a split pack appends its hoisted head
+static std::vector<int> ggml_metal_graph_optimize_reorder(std::vector<node_info> & nodes) {
     // perform reorders only across these types of ops
     // can be expanded when needed
     const auto & h_safe = [](ggml_op op) {
@@ -732,7 +732,67 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(std::vector<node_info>
     return res;
 }
 
-void ggml_graph_optimize(ggml_cgraph * gf) {
+// the allocator frees a tensor after its last reader, and a later node of the same concurrent set can get its memory: a write to
+// memory that an earlier node of the set still reads, for which the encoder has to end the set with a barrier. so keep all that the
+// fused groups of a set read until its last node. this includes the results inside a group, whose memory the encoder counts as
+// written. nothing of the set comes after its last group, that one keeps nothing (a group alone can still work in place)
+// the sets are found like the encoder does it: in the final order, one fused group after the other
+// GGML_METAL_CONCURRENCY_ALLOC_DISABLE=1 turns this off (for A/B comparisons)
+static void ggml_metal_graph_optimize_add_alloc_deps(ggml_cgraph * gf, const ggml_backend_graph_optimize_params * params) {
+    static const bool disabled = getenv("GGML_METAL_CONCURRENCY_ALLOC_DISABLE") != nullptr;
+    if (disabled || !params) {
+        return;
+    }
+
+    std::vector<int> idxs; // the computed nodes
+    idxs.reserve(gf->n_nodes);
+    for (int i = 0; i < gf->n_nodes; i++) {
+        if (!ggml_op_is_empty(gf->nodes[i]->op)) {
+            idxs.push_back(i);
+        }
+    }
+
+    // the set is [beg, end), its last fused group starts at last: nothing of the set comes after that one
+    const auto add_deps = [&](size_t beg, size_t last, size_t end) {
+        for (size_t i = beg; i < last; i++) {
+            for (ggml_tensor * src : gf->nodes[idxs[i]]->src) {
+                // weights, caches and other tensors that already have memory are not freed
+                if (src && !(src->view_src ? src->view_src : src)->buffer) {
+                    params->add_alloc_dep(params->user_data, src, gf->nodes[idxs[end - 1]]);
+                }
+            }
+        }
+    };
+
+    ggml_mem_ranges_t mrs = ggml_mem_ranges_init(0);
+
+    size_t beg  = 0;
+    size_t last = 0;
+    for (size_t i = 0; i < idxs.size();) {
+        int n_fused = 1;
+        ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), (int) i, GGML_METAL_FUSION_STRUCTURAL, &n_fused);
+
+        node_info group = { gf->nodes[idxs[i]], {} };
+        for (int k = 1; k < n_fused; k++) {
+            group.add_fused(gf->nodes[idxs[i + k]]);
+        }
+
+        if (!h_check(mrs, group)) {
+            add_deps(beg, last, i);
+            beg = i;
+            ggml_mem_ranges_reset(mrs);
+        }
+        h_add(mrs, group);
+
+        last = i;
+        i += n_fused;
+    }
+    add_deps(beg, last, idxs.size());
+
+    ggml_mem_ranges_free(mrs);
+}
+
+void ggml_graph_optimize(ggml_cgraph * gf, const ggml_backend_graph_optimize_params * params) {
     const int n = gf->n_nodes;
 
     std::vector<node_info> nodes;
@@ -786,4 +846,6 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
             }
         }
     }
+
+    ggml_metal_graph_optimize_add_alloc_deps(gf, params);
 }

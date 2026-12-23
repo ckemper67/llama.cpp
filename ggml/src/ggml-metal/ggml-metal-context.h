@@ -10,6 +10,8 @@ extern "C" {
 // backend context
 //
 
+struct ggml_backend_graph_optimize_params;
+
 typedef struct ggml_metal * ggml_metal_t;
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev);
@@ -24,7 +26,7 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
 bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst);
 
 enum ggml_status ggml_metal_graph_compute (ggml_metal_t ctx, struct ggml_cgraph * gf);
-void             ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf);
+void             ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf, const struct ggml_backend_graph_optimize_params * params);
 
 void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev);
 void ggml_metal_event_wait  (ggml_metal_t ctx, ggml_metal_event_t ev);

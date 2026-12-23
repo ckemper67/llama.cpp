@@ -10,6 +10,7 @@
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <utility>
 #include <vector>
@@ -90,6 +91,54 @@ static ggml_tensor * new_add_operand(ggml_context * ctx, ggml_context * ctx_w, a
     return nullptr;
 }
 
+// the inputs of nodes that can run at the same time, and the results inside their fused groups, must stay allocated until the last
+// of these nodes: three independent MUL, then three independent RMS_NORM + MUL
+static bool check_concurrent_alloc_deps() {
+    ggml_init_params params = { 64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 4);
+    ggml_tensor * p[3];
+    ggml_tensor * q[3];
+    ggml_tensor * r[3];
+    for (int i = 0; i < 3; i++) {
+        p[i] = ggml_mul(ctx, x, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64));
+        q[i] = ggml_rms_norm(ctx, p[i], 1e-6f);
+        r[i] = ggml_mul(ctx, q[i], ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64));
+    }
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    for (ggml_tensor * t : p) {
+        ggml_build_forward_expand(gf, t);
+    }
+    for (ggml_tensor * t : r) {
+        ggml_build_forward_expand(gf, t);
+    }
+
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> deps;
+    ggml_backend_graph_optimize_params opt = {};
+    opt.add_alloc_dep = [](void * user_data, ggml_tensor * tensor, ggml_tensor * until) {
+        static_cast<std::vector<std::pair<ggml_tensor *, ggml_tensor *>> *>(user_data)->push_back({ tensor, until });
+    };
+    opt.user_data = &deps;
+    ggml_graph_optimize(gf, &opt);
+
+    const auto has = [&](ggml_tensor * tensor, ggml_tensor * until) {
+        return std::find(deps.begin(), deps.end(), std::make_pair(tensor, until)) != deps.end();
+    };
+
+    const bool inputs   = has(x, p[2]) && has(p[0], r[2]) && has(p[1], r[2]);
+    const bool internal = has(q[0], r[2]) && has(q[1], r[2]);
+    // the results of a set are read by the next one, nothing has to keep them until the end of their own
+    // and nothing of the set comes after the last fused group
+    const bool extra    = has(p[0], p[2]) || has(r[0], r[2]) || has(p[2], r[2]) || has(q[2], r[2]);
+
+    std::printf("allocation of concurrent nodes: inputs kept %d, results inside fused groups kept %d (expected 1, 1), others kept %d "
+        "(expected 0): %s\n", inputs, internal, extra, inputs && internal && !extra ? "OK" : "FAIL");
+
+    ggml_free(ctx);
+    return inputs && internal && !extra;
+}
+
 // the reordered positions of a mat-mul with rows src1 rows, the add of an operand of kind to it and an independent
 // mat-mul, which the reorder runs between the first mat-mul and the add unless the pair is packed
 static std::vector<int> reorder_mul_mat_add(int64_t rows, add_operand_kind kind) {
@@ -105,7 +154,7 @@ static std::vector<int> reorder_mul_mat_add(int64_t rows, add_operand_kind kind)
     ggml_cgraph * graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, add);
     ggml_build_forward_expand(graph, other);
-    ggml_graph_optimize(graph);
+    ggml_graph_optimize(graph, nullptr);
     const std::vector<int> res = node_positions(graph, { mm, add, other });
 
     ggml_backend_buffer_free(weights);
@@ -224,7 +273,7 @@ static void expand_all(ggml_cgraph * graph, const std::vector<ggml_tensor *> & o
 static ggml_cgraph * optimized_graph(ggml_context * ctx, const std::vector<ggml_tensor *> & outputs) {
     ggml_cgraph * graph = ggml_new_graph(ctx);
     expand_all(graph, outputs);
-    ggml_graph_optimize(graph);
+    ggml_graph_optimize(graph, nullptr);
     return graph;
 }
 
@@ -410,6 +459,10 @@ static bool check_short_conv_cache_fusion() {
 }
 
 int main() {
+    if (!check_concurrent_alloc_deps()) {
+        return 1;
+    }
+
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
