@@ -1,0 +1,64 @@
+{
+  "name": "nemochonk-drafts",
+  "question": "How many drafted tokens pay off, and with which format of the draft head?",
+  "model": "nemochonk-nano",
+  "n_predict": 192,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {
+      "text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."
+    },
+    "code": {
+      "text": "Write a complete, commented C++ class for a thread-safe LRU cache with a fixed capacity, get, put and erase, and a short main() that tests it.\n"
+    }
+  },
+  "scenarios": [
+    {
+      "name": "none-1",
+      "args": {
+        "--spec-type": "none",
+        "--model-draft": null,
+        "--spec-draft-n-max": null
+      }
+    },
+    {
+      "name": "f16-1"
+    },
+    {
+      "name": "q8-1",
+      "args": {
+        "--model-draft": "/Users/ckemper/work/kforge-speed-models/mtp-nemochonk-nano-Q8_0.gguf"
+      }
+    },
+    {
+      "name": "q4-1",
+      "args": {
+        "--model-draft": "/Users/ckemper/work/kforge-speed-models/mtp-nemochonk-nano-Q4_K_M.gguf"
+      }
+    },
+    {
+      "name": "q8-2",
+      "args": {
+        "--model-draft": "/Users/ckemper/work/kforge-speed-models/mtp-nemochonk-nano-Q8_0.gguf"
+      }
+    },
+    {
+      "name": "f16-2"
+    },
+    {
+      "name": "q8-n1",
+      "args": {
+        "--model-draft": "/Users/ckemper/work/kforge-speed-models/mtp-nemochonk-nano-Q8_0.gguf",
+        "--spec-draft-n-max": "1"
+      }
+    },
+    {
+      "name": "q8-n2",
+      "args": {
+        "--model-draft": "/Users/ckemper/work/kforge-speed-models/mtp-nemochonk-nano-Q8_0.gguf",
+        "--spec-draft-n-max": "2"
+      }
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "name": "qwen4-hold",
+  "question": "What does decoding the verified tokens together with the sampled one save in the draft model?",
+  "model": "qwen-4-35B",
+  "n_predict": 256,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {"text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."},
+    "code": {"text": "Write a complete, commented C++ class for a thread-safe LRU cache with a fixed capacity, get, put and erase, and a short main() that tests it.\n"}
+  },
+  "scenarios": [
+    {"name": "separate-1", "env": {"LLAMA_MTP_HOLD": "0"}},
+    {"name": "merged-1"},
+    {"name": "separate-2", "env": {"LLAMA_MTP_HOLD": "0"}},
+    {"name": "merged-2"}
+  ]
+}

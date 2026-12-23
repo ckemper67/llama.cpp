@@ -1,5 +1,7 @@
 import os
 import sys
+import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -103,6 +105,18 @@ class TestIdle(unittest.TestCase):
         a, b = (99.0, 5, "Activity Monitor"), (60.0, 6, "y")
         self.assertEqual(measure.wait_idle(["Activity Monitor"], probe=lambda: [a], sleep=lambda s: None), [])
         self.assertEqual(measure.wait_idle(["Activity Monitor"], probe=lambda: [a, b], sleep=lambda s: None), [b])
+
+
+class TestRunGroup(unittest.TestCase):
+    def test_returns_the_exit_code(self):
+        self.assertEqual(measure.run_group(["sh", "-c", "exit 3"], 10), 3)
+
+    def test_a_timeout_also_stops_the_children(self):
+        with tempfile.TemporaryDirectory() as d:
+            mark = os.path.join(d, "alive")
+            self.assertIsNone(measure.run_group(["sh", "-c", f"(sleep 1; touch {mark}) & wait"], 0.3))
+            time.sleep(1.2)
+            self.assertFalse(os.path.exists(mark))
 
 
 class TestArgs(unittest.TestCase):

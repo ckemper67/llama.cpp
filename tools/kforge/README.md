@@ -35,11 +35,32 @@ private server per scenario (without the served disk cache). `--window` stops th
 - it starts the router again after the last scenario, after an error and after ctrl-C;
 - it stops early when the next scenario does not fit into the window.
 
+One line per kind of step is printed; the full reports go to `report.txt` in the result directory (`--full` prints them).
+Compare the GPU milliseconds of two scenarios, not tokens per second: a changed kernel rounds differently, so other drafts are
+accepted. Alternate the scenarios (old, new, old, new) to see drift.
+
+`build_release.sh <release ref> <worktree> ...` also merges the uncommitted work of other worktrees into the measured build.
+
 `--no-window` leaves the router alone; it is for functional tests, its timings are not valid. `--dry-run` prints the commands.
 A scenario with `"control": true` also runs without tracing, to show what the tracing itself costs.
 
+## Single kernels
+
+    GGML_METAL_OP_PROFILE=1 GGML_METAL_OP_SEQ=ops.seq llama-server ...     # see experiments/qwen4-kernels.json
+    tools/kforge/kforge.py kernels ops.seq --gpu-ms <GPU ms of the step without the profiler>
+
+`kernels` ranks the steps by kernel and finds the chains of dependent steps that repeat, which are the candidates for a fusion.
+Timing every step makes it slower, by different amounts: use the profile to find candidates, and confirm the size of a gain with
+`measure` (Qwen4 expert mat-muls: 47 us in the profile, 38 us in a benchmark with cold weights).
+
+    tools/kforge/kforge.py window --minutes 2 -- <command>                 # any command with the router down
+
+For kernel sweeps with `test-backend-ops perf` or `llama-roofline`. After the time the command and its children are killed.
+
+A rule of thumb for this hardware (M1 Ultra, from `llama-roofline`): a dependent dispatch costs 3.2 us however small it is,
+weights are read at up to 707 GB/s, mat-muls reach 16.3 TFLOPS.
+
 ## Tests
 
-    python3 tools/kforge/tests/test_trace.py
-    python3 tools/kforge/tests/test_measure.py
+    python3 -m unittest discover -s tools/kforge/tests
     ctest --test-dir build -R test-trace

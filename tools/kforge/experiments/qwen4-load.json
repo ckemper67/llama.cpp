@@ -1,0 +1,17 @@
+{
+  "name": "qwen4-load",
+  "question": "Do weights in file-mapped memory make the GPU slower than weights in allocated memory?",
+  "model": "qwen-4-35B",
+  "n_predict": 192,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "code": {"text": "Write a complete, commented C++ class for a thread-safe LRU cache with a fixed capacity, get, put and erase, and a short main() that tests it.\n"}
+  },
+  "scenarios": [
+    {"name": "mmap-1"},
+    {"name": "alloc-1", "args": {"--load-mode": "none", "--lazy-mode": "off"}},
+    {"name": "mmap-2"},
+    {"name": "alloc-2", "args": {"--load-mode": "none", "--lazy-mode": "off"}}
+  ]
+}

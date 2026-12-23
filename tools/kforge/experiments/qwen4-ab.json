@@ -1,0 +1,78 @@
+{
+  "name": "qwen4-ab",
+  "question": "What do the f32 few-row kernel choice and the two hyper-connection fusions change?",
+  "model": "qwen-4-35B",
+  "n_predict": 256,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {
+      "text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."
+    },
+    "code": {
+      "text": "Write a complete, commented C++ class for a thread-safe LRU cache with a fixed capacity, get, put and erase, and a short main() that tests it.\n"
+    }
+  },
+  "scenarios": [
+    {
+      "name": "old-1",
+      "env": {
+        "GGML_METAL_F32_FEW_ROWS_DISABLE": "1",
+        "GGML_METAL_FUSION_MUL_MAT_SCALE_SILU": "0",
+        "GGML_METAL_FUSION_MUL_MAT_HC_PRE": "0"
+      }
+    },
+    {
+      "name": "no-mix-1",
+      "env": {
+        "GGML_METAL_FUSION_MUL_MAT_HC_PRE": "0"
+      }
+    },
+    {
+      "name": "new-1"
+    },
+    {
+      "name": "no-mix-2",
+      "env": {
+        "GGML_METAL_FUSION_MUL_MAT_HC_PRE": "0"
+      }
+    },
+    {
+      "name": "new-2"
+    },
+    {
+      "name": "old-2",
+      "env": {
+        "GGML_METAL_F32_FEW_ROWS_DISABLE": "1",
+        "GGML_METAL_FUSION_MUL_MAT_SCALE_SILU": "0",
+        "GGML_METAL_FUSION_MUL_MAT_HC_PRE": "0"
+      }
+    },
+    {
+      "name": "one-token-old",
+      "args": {
+        "--spec-type": "none"
+      },
+      "env": {
+        "GGML_METAL_F32_FEW_ROWS_DISABLE": "1",
+        "GGML_METAL_FUSION_MUL_MAT_SCALE_SILU": "0",
+        "GGML_METAL_FUSION_MUL_MAT_HC_PRE": "0"
+      }
+    },
+    {
+      "name": "one-token-no-mix",
+      "args": {
+        "--spec-type": "none"
+      },
+      "env": {
+        "GGML_METAL_FUSION_MUL_MAT_HC_PRE": "0"
+      }
+    },
+    {
+      "name": "one-token-new",
+      "args": {
+        "--spec-type": "none"
+      }
+    }
+  ]
+}

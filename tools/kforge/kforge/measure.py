@@ -41,6 +41,11 @@ def build_args(base, port, override=None):
     return out + ["--host", "127.0.0.1", "--port", str(port), "--parallel", "1", "--offline"]
 
 
+def expand_env(env, out_dir):
+    """{out} in a value is the result directory."""
+    return {k: v.replace("{out}", out_dir) for k, v in (env or {}).items()}
+
+
 def busy_processes(limit=50.0):
     out = subprocess.run(["ps", "-Ao", "pcpu=,pid=,comm="], capture_output=True, text=True, check=True).stdout
     res = []
@@ -59,6 +64,21 @@ def wait_idle(tolerate=(), timeout=90, probe=busy_processes, sleep=time.sleep):
             break
         sleep(3)
     return busy
+
+
+def run_group(cmd, timeout):
+    """Run a command and everything it starts, and stop all of it after the timeout. Returns the exit code, None if stopped."""
+    p = subprocess.Popen(cmd, start_new_session=True)
+    try:
+        return p.wait(timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.wait()
 
 
 class Server:
@@ -119,7 +139,7 @@ def run_scenario(binary, base_args, exp, sc, prompts, out_dir, port, traced=True
     name = sc["name"] + ("" if traced else ".untraced")
     trace_path = os.path.join(out_dir, name + ".jsonl")
     srv = Server(binary, build_args(base_args, port, sc.get("args")), port, os.path.join(out_dir, name + ".log"),
-                 trace_path if traced else None, sc.get("env"))
+                 trace_path if traced else None, expand_env(sc.get("env"), out_dir))
     requests = []
     try:
         srv.wait_ready(exp.get("load_timeout_s", 180))
@@ -152,3 +172,15 @@ def format_result(res):
             t += f", drafts accepted {x['draft_n_accepted']}/{x['draft_n']}"
         t += "\n"
     return t + (trace.format_report(res["report"]) if "report" in res else "")
+
+
+def format_brief(res):
+    """One line per kind of generation step: the numbers that two scenarios are compared by."""
+    lines = []
+    for kind, r in sorted(res.get("report", {}).items()):
+        if kind == "prompt":
+            continue
+        gpu = "  ".join(f"{k} {v:6.2f}" for k, v in sorted(r["gpu_ms"].items()))
+        lines.append(f"{res['scenario']:16s} {kind:10s} {r['steps']:5d} steps  wall {r['wall_ms']:7.2f} ms  GPU {gpu}"
+                     f"  idle {r['gpu_idle_ms']:5.2f}  | {res['gen_tok_s']:6.1f} tok/s")
+    return "\n".join(lines) or f"{res['scenario']:16s} {res['gen_tok_s']:6.1f} tok/s"
