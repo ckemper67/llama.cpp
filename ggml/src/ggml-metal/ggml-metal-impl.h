@@ -766,6 +766,11 @@ typedef struct {
 } ggml_metal_kargs_norm;
 
 typedef struct {
+    int32_t  n_embd;
+    float    eps;
+} ggml_metal_kargs_hc_streams;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;

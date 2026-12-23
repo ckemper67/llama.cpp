@@ -3222,6 +3222,53 @@ size_t ggml_metal_op_mul_mat_extra_src1(const ggml_tensor * op, const ggml_metal
     return GGML_PAD(ggml_nbytes(op), 16) - ggml_nbytes(op) + ggml_type_size(GGML_TYPE_F16)*op->src[1]->ne[0]*op->src[1]->ne[1]*op->src[1]->ne[2]*op->src[1]->ne[3];
 }
 
+// the constant-weight hyper-connection steps in one dispatch
+static int ggml_metal_op_hc_streams(ggml_metal_op_t ctx, int idx, int n_fuse, bool has_write) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * mul = ctx->node(idx + n_fuse - 1);
+    const ggml_tensor * rms = ctx->node(idx + n_fuse - 2);
+    const ggml_tensor * rd  = ctx->node(idx + n_fuse - 3);
+
+    // without a write the kernel does not touch the buffers of mix, write, u and the new streams
+    const ggml_tensor * s   = has_write ? ctx->node(idx + 0)->src[1] : rd->src[1];
+    const ggml_tensor * mix = has_write ? ctx->node(idx + 0)->src[0] : rd->src[0];
+    const ggml_tensor * w   = has_write ? ctx->node(idx + 1)->src[0] : rd->src[0];
+    const ggml_tensor * u   = has_write ? ctx->node(idx + 1)->src[1] : s;
+    const ggml_tensor * ds  = has_write ? ctx->node(idx + 2)         : mul;
+
+    ggml_metal_kargs_hc_streams args = {
+        /*.n_embd =*/ (int32_t) mul->ne[0],
+        /*.eps    =*/ ggml_get_op_params_f32(rms, 0),
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_hc_streams(lib, (int) s->ne[0], has_write);
+
+    int nth = 32; // SIMD width
+    while (nth < args.n_embd && 2*nth <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
+        nth *= 2;
+    }
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mix),         1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),           2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rd->src[0]),  3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mul->src[1]), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(s),           5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(u),           6);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ds),          7);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mul),         8);
+
+    // one sum per simdgroup, at most 32
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, ggml_nrows(mul), 1, 1, nth, 1, 1);
+
+    return n_fuse;
+}
+
 static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -3229,6 +3276,13 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_t enc = ctx->enc;
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+
+    for (const bool has_write : { true, false }) {
+        const int n = ggml_metal_op_try_fusion(ctx, idx, has_write ? GGML_METAL_FUSION_HC_WRITE_READ : GGML_METAL_FUSION_HC_READ);
+        if (n > 1) {
+            return ggml_metal_op_hc_streams(ctx, idx, n, has_write);
+        }
+    }
 
     if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
         return ggml_metal_op_fwht(ctx, idx);

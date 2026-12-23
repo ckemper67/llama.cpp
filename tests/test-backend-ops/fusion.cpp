@@ -3825,6 +3825,58 @@ struct test_unary_chain : public test_case {
     }
 };
 
+// hyper-connections with constant weights (NemoChonk): s' = mix*s + write*u, y = rms_norm(read*s')*norm. Both y and s' are
+// checked. write = false: only y, from s. tap: the norm is used once more, so it must still be written
+struct test_hc_streams : public test_case {
+    const int64_t n;      // streams
+    const int64_t n_embd;
+    const int64_t nt;     // tokens
+    const bool write;
+    const bool tap;
+
+    test_hc_streams(int64_t n, int64_t n_embd, int64_t nt, bool write, bool tap = false)
+        : n(n), n_embd(n_embd), nt(nt), write(write), tap(tap) {}
+
+    std::string vars() override {
+        return VARS_TO_STR5(n, n_embd, nt, write, tap);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_STREAMS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // the read keeps the tokens in a dimension of their own, the write has all elements in one
+        ggml_tensor * s    = write ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_embd*nt) : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, n_embd, nt);
+        ggml_tensor * read = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_tensor * norm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+
+        if (write) {
+            ggml_tensor * mix = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n);
+            ggml_tensor * w   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n);
+            ggml_tensor * u   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_embd*nt);
+
+            s = ggml_add(ctx, ggml_mul_mat(ctx, mix, s), ggml_mul_mat(ctx, w, u));
+        }
+
+        // a large eps: it must reach the kernel
+        ggml_tensor * rms = ggml_rms_norm(ctx, ggml_reshape_2d(ctx, ggml_mul_mat(ctx, read, s), n_embd, nt), 0.1f);
+        ggml_tensor * out = ggml_mul(ctx, rms, norm);
+
+        // y first: another node between the fused ones would prevent the fusion
+        if (tap) {
+            out = ggml_concat(ctx, out, rms, 0);
+        }
+        out = ggml_concat(ctx, out, ggml_reshape_2d(ctx, s, n*n_embd, nt), 0);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // the convolution input of a gated delta net: concat(state, transpose(concat(concat(q, k), v))). tap: the joined parts are used
 // once more, so they must still be written
 struct test_concat_conv : public test_case {
@@ -5076,6 +5128,17 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     for (mul_mat_multi_mode mode : {MUL_MAT_MULTI_DIFF_SRC1, MUL_MAT_MULTI_SCALE, MUL_MAT_MULTI_MISALIGNED}) {
         test_cases.emplace_back(new test_mul_mat_multi_qkv(GGML_TYPE_F16, 2304, {3072, 1024}, 1, mode));
+    }
+
+    for (bool write : {true, false}) {
+        for (int64_t n : {2, 3, 4}) {
+            for (int64_t nt : {1, 3, 33}) {
+                test_cases.emplace_back(new test_hc_streams(n, 3072, nt, write));
+                test_cases.emplace_back(new test_hc_streams(n,   37, nt, write));
+            }
+        }
+        test_cases.emplace_back(new test_hc_streams(3, 256, 3, write, true));
+        test_cases.emplace_back(new test_hc_streams(5, 256, 3, write)); // too many streams, not fused
     }
 
     for (int64_t nt : {1, 3, 64}) {

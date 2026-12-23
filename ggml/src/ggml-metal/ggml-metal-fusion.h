@@ -39,6 +39,8 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MUL_MAT_SCALE_SILU, // MUL_MAT + SCALE + SILU of the first outputs of each row (few-row MMA store)
     GGML_METAL_FUSION_UNARY_CHAIN,  // element-wise ops in a row, e.g. SCALE + TANH + SCALE + RELU + SQR (one kernel_unary)
     GGML_METAL_FUSION_CONCAT_CONV,  // CONCAT x 3: Q, K and V parts and the carried state into the input of a convolution
+    GGML_METAL_FUSION_HC_WRITE_READ, // hyper-connections: write a block's output into the streams, read and normalize the next input
+    GGML_METAL_FUSION_HC_READ,       // hyper-connections: only the read and the norm
     GGML_METAL_FUSION_ADD_CHAIN,    // ADD x N (N in [2, 7])
     GGML_METAL_FUSION_SNAKE,        // MUL + SIN + SQR + MUL + ADD
     GGML_METAL_FUSION_GDN_CACHE,    // GATED_DELTA_NET + CPY (write snapshots into the recurrent cache)

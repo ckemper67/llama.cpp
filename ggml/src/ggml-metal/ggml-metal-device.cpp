@@ -244,6 +244,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_concat(ggml_meta
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_streams(ggml_metal_library_t lib, int n_streams, bool has_write) {
+    char name[256];
+
+    snprintf(name, 256, "kernel_hc_streams_%s_n%d_f32", has_write ? "write_read" : "read", n_streams);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_concat_conv(ggml_metal_library_t lib) {
     const char * name = "kernel_concat_conv_f32";
 

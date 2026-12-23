@@ -891,6 +891,122 @@ static bool ggml_metal_fusion_check_moe_reduce(
     return true;
 }
 
+// hyper-connections with 2 to 4 streams per element and constant weights (NemoChonk):
+//   HC_WRITE_READ: s' = MUL_MAT(mix, s) + MUL_MAT(write, u), y = RMS_NORM(MUL_MAT(read, s'))*norm; s' is written too
+//   HC_READ:       y = RMS_NORM(MUL_MAT(read, s))*norm
+// The conditions do not depend on the number of tokens.
+static bool ggml_metal_fusion_check_hc_streams(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    // GGML_METAL_FUSION_HC_STREAMS=0 disables (A/B)
+    static const bool enabled = !(getenv("GGML_METAL_FUSION_HC_STREAMS") && atoi(getenv("GGML_METAL_FUSION_HC_STREAMS")) == 0);
+    if (!enabled) {
+        return false;
+    }
+
+    const bool has_write = fusion->id == GGML_METAL_FUSION_HC_WRITE_READ;
+
+    const int n_ops     = (int) fusion->ops.size();
+    const int raw_start = node_idxs[idx];
+    const int raw_count = (int) fusion->ops_all.size();
+    if (raw_start + raw_count > gf->n_nodes || node_idxs[idx + n_ops - 1] != raw_start + raw_count - 1) {
+        return false;
+    }
+
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    for (int i = 0; i < raw_count; ++i) {
+        raw_idxs[i] = raw_start + i;
+    }
+    // the new streams are an output as well, the third node
+    const int outputs[2] = { raw_start + raw_count - 1, raw_start + 2 };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, fusion->ops_all.data(), outputs, has_write ? 2 : 1)) {
+        return false;
+    }
+
+    const ggml_tensor * rd  = nodes[n_ops - 3];
+    const ggml_tensor * rms = nodes[n_ops - 2];
+    const ggml_tensor * mul = nodes[n_ops - 1];
+    const ggml_tensor * rs  = gf->nodes[raw_start + raw_count - 3];
+
+    // rows of ne0 values without gaps, over all other dimensions: a graph may keep the tokens in any of them, and a condition on
+    // one dimension could hold for a single token only
+    const auto is_f32 = [](const ggml_tensor * t, int64_t ne0, int64_t nrows) {
+        return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] == ne0 && ggml_nrows(t) == nrows;
+    };
+
+    // a weight or another constant input, not a result of the graph: for a single token, other products (such as the attention
+    // over blocks of Inkling-2) have the shapes of a read as well
+    const auto is_const = [](const ggml_tensor * t) {
+        while (t->view_src) {
+            t = t->view_src;
+        }
+        return t->op == GGML_OP_NONE;
+    };
+
+    const ggml_tensor * s = rd->src[1];
+
+    const int64_t n  = s->ne[0];      // streams
+    const int64_t ne = ggml_nrows(s); // elements of all tokens
+
+    if (n < 2 || n > 4 || ggml_get_src_scale(rd, 0) || ggml_get_src_scale(rd, 1) || !is_const(rd->src[0]) ||
+        !is_f32(s, n, ne) || !is_f32(rd->src[0], n, 1) || !is_f32(rd, 1, ne)) {
+        return false;
+    }
+
+    const int64_t n_embd = rs->ne[0];
+    const int64_t n_rows = ggml_nrows(rs);
+
+    if (rs->src[0] != rd || rms->src[0] != rs || mul->src[0] != rms ||
+        !is_f32(rs, n_embd, n_rows) || !is_f32(rms, n_embd, n_rows) || !is_f32(mul, n_embd, n_rows) ||
+        !is_const(mul->src[1]) || !is_f32(mul->src[1], n_embd, 1)) {
+        return false;
+    }
+
+    const ggml_tensor * u = nullptr;
+
+    if (has_write) {
+        const ggml_tensor * mix = nodes[0];
+        const ggml_tensor * upd = nodes[1];
+        const ggml_tensor * add = nodes[2];
+
+        if (s != add || add->src[0] != mix || add->src[1] != upd || !ggml_are_same_shape(mix, upd) ||
+            ggml_get_src_scale(mix, 0) || ggml_get_src_scale(mix, 1) || ggml_get_src_scale(upd, 0) || ggml_get_src_scale(upd, 1)) {
+            return false;
+        }
+
+        s = mix->src[1];
+        u = upd->src[1];
+
+        if (!is_const(mix->src[0]) || !is_const(upd->src[0]) ||
+            !is_f32(mix->src[0], n, n) || !is_f32(s, n, ne) || !is_f32(upd->src[0], 1, n) || !is_f32(u, 1, ne)) {
+            return false;
+        }
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        // the inputs are still read while the outputs are written
+        const ggml_tensor * outs[2] = { mul, has_write ? nodes[2] : nullptr };
+        const ggml_tensor * srcs[3] = { s, mul->src[1], u };
+
+        for (const ggml_tensor * out : outs) {
+            for (const ggml_tensor * src : srcs) {
+                if (out && src && (!out->data || !src->data || ggml_metal_fusion_overlap(out, src))) {
+                    return false;
+                }
+            }
+        }
+        if (has_write && ggml_metal_fusion_overlap(outs[0], outs[1])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // concat(state, transpose(reshape(concat(concat(a, b), c)))): the convolution input of a gated delta net. The copies in between
 // have no other use and are skipped. The conditions do not depend on the number of tokens.
 static bool ggml_metal_fusion_check_concat_conv(
@@ -1322,6 +1438,11 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
     GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
 };
 
+static const std::vector<ggml_op> ops_hc_write_read = {
+    GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL
+};
+static const std::vector<ggml_op> ops_hc_read = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+
 static const std::vector<ggml_op> ops_concat_conv = { GGML_OP_CONCAT, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_TRANSPOSE, GGML_OP_CONCAT };
 
 // relu(limit*tanh(x/limit))^2 (NemoChonk), the soft limit alone, and relu(x)^2 and the like
@@ -1347,6 +1468,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_rms_norm_mul,     {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_rms_norm_mul_add, {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_SCALE,   ops_rms_norm_scale,   {}, false, ggml_metal_fusion_check_norm },
+
+    { GGML_METAL_FUSION_HC_WRITE_READ, ops_hc_write_read, {2}, true, ggml_metal_fusion_check_hc_streams },
+    { GGML_METAL_FUSION_HC_READ,       ops_hc_read,       {},  true, ggml_metal_fusion_check_hc_streams },
 
     { GGML_METAL_FUSION_CONCAT_CONV, ops_concat_conv, {}, true, ggml_metal_fusion_check_concat_conv },
 
@@ -1479,13 +1603,21 @@ void ggml_metal_fusion_add_alloc_deps(
             if (!ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
                 continue;
             }
-            // any run of MUL_MATs matches the raw pattern: only keep the inputs alive for runs the fusion can take
-            if (fusion.id == GGML_METAL_FUSION_MUL_MAT_MULTI) {
+            // common op sequences match the raw pattern: only keep the inputs alive for those the fusion can take
+            if (fusion.id == GGML_METAL_FUSION_MUL_MAT_MULTI ||
+                fusion.id == GGML_METAL_FUSION_HC_WRITE_READ ||
+                fusion.id == GGML_METAL_FUSION_HC_READ) {
+                // the checks see the nodes without the views
                 const ggml_tensor * nodes[GGML_METAL_FUSION_MAX];
                 int raw_idxs[GGML_METAL_FUSION_MAX];
+                int n_nodes = 0;
                 for (int j = 0; j < n_raw; ++j) {
-                    nodes[j]    = gf->nodes[i + j];
-                    raw_idxs[j] = i + j;
+                    if (ggml_op_is_empty(fusion.ops_all[j])) {
+                        continue;
+                    }
+                    nodes[n_nodes]    = gf->nodes[i + j];
+                    raw_idxs[n_nodes] = i + j;
+                    n_nodes++;
                 }
                 if (!fusion.check(&fusion, nodes, gf, raw_idxs, 0, GGML_METAL_FUSION_STRUCTURAL)) {
                     continue;
