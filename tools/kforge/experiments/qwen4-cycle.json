@@ -1,0 +1,20 @@
+{
+  "name": "qwen4-cycle",
+  "question": "Where do the milliseconds of a Qwen4-35B-A3B draft-and-verify cycle go?",
+  "model": "qwen-4-35B",
+  "n_predict": 256,
+  "repeats": 2,
+  "seed": 42,
+  "prompts": {
+    "prose": {"text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."},
+    "code": {"text": "Write a complete, commented C++ class for a thread-safe LRU cache with a fixed capacity, get, put and erase, and a short main() that tests it.\n"},
+    "long": {"file": "ggml/src/ggml-alloc.c", "chars": 28000, "before": "Read this source file:\n\n", "after": "\n\nExplain how the graph allocator in this file reuses memory, step by step.\n"}
+  },
+  "scenarios": [
+    {"name": "mtp3", "control": true},
+    {"name": "one-token", "args": {"--spec-type": "none"}},
+    {"name": "mtp1", "args": {"--spec-draft-n-max": 1}},
+    {"name": "mtp2", "args": {"--spec-draft-n-max": 2}},
+    {"name": "ngram-table-on-gpu", "args": {"--override-tensor": null, "--lazy-mode": "off"}, "optional": true}
+  ]
+}

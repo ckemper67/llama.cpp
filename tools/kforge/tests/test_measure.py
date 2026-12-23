@@ -1,0 +1,102 @@
+import os
+import sys
+import unittest
+from types import SimpleNamespace
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from kforge import measure, router
+
+
+class FakeLaunchd:
+    """launchctl and the HTTP side of the router, with the states that matter: loaded, processing."""
+
+    def __init__(self, loaded=True, processing=False, bootstrap_ok=True):
+        self.loaded = loaded
+        self.processing = processing
+        self.bootstrap_ok = bootstrap_ok
+        self.calls = []
+
+    def run(self, cmd, **_):
+        self.calls.append(cmd[1])
+        rc = 0
+        if cmd[1] == "bootout":
+            rc = 0 if self.loaded else 3
+            self.loaded = False
+        elif cmd[1] == "bootstrap":
+            rc = 0 if self.bootstrap_ok else 5
+            self.loaded = self.loaded or self.bootstrap_ok
+        elif cmd[1] == "print":
+            rc = 0 if self.loaded else 113
+        return SimpleNamespace(returncode=rc, stderr="", stdout="")
+
+    def get(self, url, **_):
+        if not self.loaded:
+            raise ConnectionRefusedError()
+        if "/slots" in url:
+            return [{"is_processing": False}, {"is_processing": self.processing}]
+        return {"data": [{"id": "a", "status": {"value": "loaded", "args": ["bin", "--x", "1"]}},
+                         {"id": "b", "status": {"value": "unloaded", "args": ["bin"]}}]}
+
+    def router(self):
+        return router.Router(run=self.run, get=self.get, plist="x")
+
+
+class TestWindow(unittest.TestCase):
+    def test_router_is_down_inside_and_up_after(self):
+        d = FakeLaunchd()
+        with router.Window(d.router(), 1):
+            self.assertFalse(d.loaded)
+        self.assertTrue(d.loaded)
+
+    def test_router_comes_back_after_an_error_or_interrupt(self):
+        for exc in (RuntimeError, KeyboardInterrupt, SystemExit):
+            d = FakeLaunchd()
+            with self.assertRaises(exc):
+                with router.Window(d.router(), 1):
+                    raise exc()
+            self.assertTrue(d.loaded)
+
+    def test_a_running_request_prevents_the_stop(self):
+        d = FakeLaunchd(processing=True)
+        with self.assertRaises(router.RouterError):
+            with router.Window(d.router(), 1):
+                self.fail("must not get here")
+        self.assertTrue(d.loaded)
+        self.assertNotIn("bootout", d.calls)
+
+    def test_a_router_that_was_down_stays_down(self):
+        d = FakeLaunchd(loaded=False)
+        with router.Window(d.router(), 1):
+            pass
+        self.assertFalse(d.loaded)
+
+    def test_a_failed_restart_is_reported(self):
+        d = FakeLaunchd(bootstrap_ok=False)
+        with self.assertRaises(router.RouterError):
+            with router.Window(d.router(), 1):
+                pass
+
+
+class TestArgs(unittest.TestCase):
+    BASE = ["--cache-disk", "/x", "--cache-disk-max-size", "9", "--port", "51079", "--alias", "q", "--presence-penalty", "-0.2",
+            "--spec-draft-n-max", "3", "--mlock", "--override-tensor", "t=CPU"]
+
+    def test_served_instance_options_are_dropped(self):
+        a = measure.build_args(self.BASE, 8099)
+        for x in ("/x", "9", "51079", "q", "--cache-disk", "--cache-disk-max-size", "--alias"):
+            self.assertNotIn(x, a)
+        self.assertEqual(a[a.index("--port") + 1], "8099")
+        self.assertEqual(a[a.index("--presence-penalty") + 1], "-0.2")
+        self.assertIn("--mlock", a)
+
+    def test_override_replaces_removes_and_adds(self):
+        a = measure.build_args(self.BASE, 1, {"--spec-draft-n-max": 1, "--override-tensor": None, "--new": "", "--lazy-mode": "off"})
+        self.assertEqual(a.count("--spec-draft-n-max"), 1)
+        self.assertEqual(a[a.index("--spec-draft-n-max") + 1], "1")
+        self.assertNotIn("--override-tensor", a)
+        self.assertNotIn("t=CPU", a)
+        self.assertEqual(a[a.index("--new") + 1], "--lazy-mode")
+
+
+if __name__ == "__main__":
+    unittest.main()
