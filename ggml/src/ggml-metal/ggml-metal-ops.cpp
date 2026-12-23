@@ -587,8 +587,60 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
     return res;
 }
 
+// the three CONCATs of a convolution input in one dispatch
+static int ggml_metal_op_concat_conv(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * ab    = ctx->node(idx + 0);
+    const ggml_tensor * abc   = ctx->node(idx + 1);
+    const ggml_tensor * dst   = ctx->node(idx + 2);
+    const ggml_tensor * state = dst->src[0];
+
+    ggml_metal_kargs_concat_conv args = {
+        /*.nc   =*/ (int32_t) state->ne[0],
+        /*.nt   =*/ (int32_t) dst->src[1]->ne[0],
+        /*.n_ch =*/ (int32_t) dst->ne[1],
+        /*.ch1  =*/ (int32_t) ab->src[0]->ne[0],
+        /*.ch2  =*/ (int32_t) ab->ne[0],
+        /*.nbs1 =*/ state->nb[1],
+        /*.nbs2 =*/ state->nb[2],
+        /*.nba1 =*/ ab->src[0]->nb[1],
+        /*.nbb1 =*/ ab->src[1]->nb[1],
+        /*.nbc1 =*/ abc->src[1]->nb[1],
+        /*.nb1  =*/ dst->nb[1],
+        /*.nb2  =*/ dst->nb[2],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_concat_conv(lib);
+
+    const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(state),        1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ab->src[0]),   2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ab->src[1]),   3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(abc->src[1]),  4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),          5);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_ch + nth - 1)/nth, dst->ne[2], 1, nth, 1, 1);
+
+    return n_fuse;
+}
+
 int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    if (ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_CONCAT_CONV) {
+            ctx->count_fusions(fusion);
+
+            return ggml_metal_op_concat_conv(ctx, idx, n);
+        }
+    }
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;

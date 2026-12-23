@@ -244,6 +244,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_concat(ggml_meta
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_concat_conv(ggml_metal_library_t lib) {
+    const char * name = "kernel_concat_conv_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 static int ggml_metal_unary_op_num(const ggml_tensor * op) {
     int op_num = -1;
 

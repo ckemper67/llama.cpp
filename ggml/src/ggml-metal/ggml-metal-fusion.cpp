@@ -891,6 +891,85 @@ static bool ggml_metal_fusion_check_moe_reduce(
     return true;
 }
 
+// concat(state, transpose(reshape(concat(concat(a, b), c)))): the convolution input of a gated delta net. The copies in between
+// have no other use and are skipped. The conditions do not depend on the number of tokens.
+static bool ggml_metal_fusion_check_concat_conv(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    // GGML_METAL_FUSION_CONCAT_CONV=0 disables (A/B)
+    static const bool enabled = !(getenv("GGML_METAL_FUSION_CONCAT_CONV") && atoi(getenv("GGML_METAL_FUSION_CONCAT_CONV")) == 0);
+    if (!enabled) {
+        return false;
+    }
+
+    const int raw_start = node_idxs[idx];
+    const int raw_count = (int) fusion->ops_all.size();
+    if (raw_start + raw_count > gf->n_nodes || node_idxs[idx + 2] != raw_start + raw_count - 1) {
+        return false;
+    }
+
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    for (int i = 0; i < raw_count; ++i) {
+        raw_idxs[i] = raw_start + i;
+    }
+    const int outputs[1] = { raw_start + raw_count - 1 };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, fusion->ops_all.data(), outputs, 1)) {
+        return false;
+    }
+
+    const ggml_tensor * ab  = nodes[0];
+    const ggml_tensor * abc = nodes[1];
+    const ggml_tensor * rs  = gf->nodes[raw_start + 2];
+    const ggml_tensor * tr  = gf->nodes[raw_start + 3];
+    const ggml_tensor * dst = nodes[2];
+
+    if (abc->src[0] != ab || rs->src[0] != abc || tr->src[0] != rs || dst->src[1] != tr) {
+        return false;
+    }
+
+    const ggml_tensor * state = dst->src[0];
+    const ggml_tensor * parts[3] = { ab->src[0], ab->src[1], abc->src[1] };
+
+    if (ggml_get_op_params_i32(ab, 0) != 0 || ggml_get_op_params_i32(abc, 0) != 0 || ggml_get_op_params_i32(dst, 0) != 0) {
+        return false;
+    }
+
+    // [channels, tokens*seqs] -> [channels, tokens, seqs] -> [tokens, channels, seqs]
+    // (the tokens and sequences may be in any dimension of the parts)
+    if (!ggml_is_contiguous(abc) || rs->ne[0] != abc->ne[0] || rs->ne[3] != 1 ||
+        tr->ne[0] != rs->ne[1] || tr->ne[1] != rs->ne[0] || tr->ne[2] != rs->ne[2]) {
+        return false;
+    }
+
+    if (dst->type != GGML_TYPE_F32 || state->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float) || state->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    for (const ggml_tensor * part : parts) {
+        if (part->type != GGML_TYPE_F32 || !ggml_is_contiguous(part)) {
+            return false;
+        }
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        // the inputs are still read while dst is written
+        if (!dst->data || !state->data || ggml_metal_fusion_overlap(dst, state)) {
+            return false;
+        }
+        for (const ggml_tensor * part : parts) {
+            if (!part->data || ggml_metal_fusion_overlap(dst, part)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 // true if t is or views a tensor in a buffer marked as weights, such as a bias; the model loader marks its buffers before
 // any graph is optimized, and tensors in unmarked or not yet allocated buffers count as non-weights in both phases
 static bool ggml_metal_tensor_is_weight(const struct ggml_tensor * t) {
@@ -1243,6 +1322,8 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
     GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
 };
 
+static const std::vector<ggml_op> ops_concat_conv = { GGML_OP_CONCAT, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_TRANSPOSE, GGML_OP_CONCAT };
+
 // relu(limit*tanh(x/limit))^2 (NemoChonk), the soft limit alone, and relu(x)^2 and the like
 static const std::vector<ggml_op> ops_unary_chain_5 = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
 static const std::vector<ggml_op> ops_unary_chain_4 = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY };
@@ -1266,6 +1347,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_rms_norm_mul,     {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_rms_norm_mul_add, {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_SCALE,   ops_rms_norm_scale,   {}, false, ggml_metal_fusion_check_norm },
+
+    { GGML_METAL_FUSION_CONCAT_CONV, ops_concat_conv, {}, true, ggml_metal_fusion_check_concat_conv },
 
     { GGML_METAL_FUSION_UNARY_CHAIN, ops_unary_chain_2, {}, false, ggml_metal_fusion_check_unary_chain },
     { GGML_METAL_FUSION_UNARY_CHAIN, ops_unary_chain_3, {}, false, ggml_metal_fusion_check_unary_chain },

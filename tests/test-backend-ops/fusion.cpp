@@ -3825,6 +3825,52 @@ struct test_unary_chain : public test_case {
     }
 };
 
+// the convolution input of a gated delta net: concat(state, transpose(concat(concat(q, k), v))). tap: the joined parts are used
+// once more, so they must still be written
+struct test_concat_conv : public test_case {
+    const std::array<int64_t, 3> ne; // channels of the parts
+    const int64_t nc;                // state columns
+    const int64_t nt;                // tokens per sequence
+    const int64_t ns;                // sequences
+    const bool tap;
+
+    test_concat_conv(std::array<int64_t, 3> ne, int64_t nc, int64_t nt, int64_t ns, bool tap = false)
+        : ne(ne), nc(nc), nt(nt), ns(ns), tap(tap) {}
+
+    std::string vars() override {
+        return VARS_TO_STR5(ne, nc, nt, ns, tap);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONCAT_CONV";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    // plain copies are exact, the sums of the tap may round differently
+    double max_nmse_err() override { return tap ? 1e-6 : 0.0; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_ch = ne[0] + ne[1] + ne[2];
+
+        ggml_tensor * q = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], nt*ns);
+        ggml_tensor * k = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[1], nt*ns);
+        ggml_tensor * v = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[2], nt*ns);
+        ggml_tensor * s = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc, n_ch, ns);
+
+        ggml_tensor * qkv = ggml_concat(ctx, ggml_concat(ctx, q, k, 0), v, 0);
+        ggml_tensor * out = ggml_concat(ctx, s, ggml_transpose(ctx, ggml_reshape_3d(ctx, qkv, n_ch, nt, ns)), 0);
+        if (tap) {
+            // out first: the other use must not come between the concats, or they are never fused
+            out = ggml_add(ctx, ggml_sum(ctx, out), ggml_sum(ctx, qkv));
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // MUL_MAT + SCALE + SILU of the first n_act outputs of each row: the gate of the Qwen4 hyper-connections, whose other
 // outputs are used later. The whole SCALE is part of the result, so both outputs of the fused kernel are checked
 struct test_mul_mat_scale_silu : public test_case {
@@ -5031,6 +5077,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (mul_mat_multi_mode mode : {MUL_MAT_MULTI_DIFF_SRC1, MUL_MAT_MULTI_SCALE, MUL_MAT_MULTI_MISALIGNED}) {
         test_cases.emplace_back(new test_mul_mat_multi_qkv(GGML_TYPE_F16, 2304, {3072, 1024}, 1, mode));
     }
+
+    for (int64_t nt : {1, 3, 64}) {
+        for (int64_t ns : {1, 2}) {
+            test_cases.emplace_back(new test_concat_conv({3072, 9216, 4608}, 3, nt, ns));
+            test_cases.emplace_back(new test_concat_conv({  37,  111,   55}, 3, nt, ns));
+        }
+    }
+    test_cases.emplace_back(new test_concat_conv({256, 512, 128}, 1, 3, 2));
+    test_cases.emplace_back(new test_concat_conv({256, 512, 128}, 3, 3, 2, true));
 
     for (int len : {2, 3, 4, 5}) {
         // vector and scalar kernels, contiguous threads and rows (from 32768 elements)

@@ -276,6 +276,21 @@ typedef struct {
 } ggml_metal_kargs_concat;
 
 typedef struct {
+    int32_t  nc;    // state columns per channel
+    int32_t  nt;    // new tokens per sequence
+    int32_t  n_ch;  // channels
+    int32_t  ch1;   // first channel of the second part
+    int32_t  ch2;   // first channel of the third part
+    uint64_t nbs1;  // state
+    uint64_t nbs2;
+    uint64_t nba1;  // row strides of the three parts
+    uint64_t nbb1;
+    uint64_t nbc1;
+    uint64_t nb1;
+    uint64_t nb2;
+} ggml_metal_kargs_concat_conv;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;
