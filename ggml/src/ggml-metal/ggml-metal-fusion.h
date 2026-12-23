@@ -36,6 +36,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_NORM_MUL,     // NORM/RMS_NORM + MUL
     GGML_METAL_FUSION_NORM_MUL_ADD, // NORM/RMS_NORM + MUL + ADD
     GGML_METAL_FUSION_NORM_SCALE,   // NORM/RMS_NORM + SCALE
+    GGML_METAL_FUSION_MUL_MAT_HC_PRE,     // MUL_MAT + gated DSV4_HC_PRE (few-row MMA store)
     GGML_METAL_FUSION_MUL_MAT_SCALE_SILU, // MUL_MAT + SCALE + SILU of the first outputs of each row (few-row MMA store)
     GGML_METAL_FUSION_UNARY_CHAIN,  // element-wise ops in a row, e.g. SCALE + TANH + SCALE + RELU + SQR (one kernel_unary)
     GGML_METAL_FUSION_CONCAT_CONV,  // CONCAT x 3: Q, K and V parts and the carried state into the input of a convolution

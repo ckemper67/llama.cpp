@@ -3765,6 +3765,46 @@ struct test_epilogue_alias : public test_case {
     }
 };
 
+// MUL_MAT + gated DSV4_HC_PRE: the gates of the hyper-connection streams and their mix
+struct test_mul_mat_hc_pre : public test_case {
+    const ggml_type type_a;
+    const int64_t n_embd;
+    const int64_t n_hc;
+    const int64_t n;
+    const int64_t k;
+
+    test_mul_mat_hc_pre(ggml_type type_a, int64_t n_embd, int64_t n_hc, int64_t n, int64_t k)
+        : type_a(type_a), n_embd(n_embd), n_hc(n_hc), n(n), k(k) {}
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, n_embd, n_hc, n, k);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_HC_PRE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a,        k, n_embd*n_hc);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n);
+
+        // small gates: the sigmoid must not saturate
+        ggml_tensor * gate = ggml_mul_mat(ctx, a, ggml_scale(ctx, b, 0.1f));
+        ggml_tensor * out  = ggml_dsv4_hc_pre_gated(ctx, x, ggml_reshape_3d(ctx, gate, n_embd, n_hc, n), 1.0f/n_hc);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // a chain of element-wise ops: relu(limit*tanh(x/limit))^2 as in NemoChonk (len = 5) and parts of it. tap >= 0: the result of
 // that op is used once more, so it must still be written
 struct test_unary_chain : public test_case {
@@ -5171,7 +5211,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (int n : {1, 2, 4, 5, 9, 17}) {
             test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 260, n, 8192, 256));
         }
-
+        for (int n : {1, 2, 4, 5, 9, 16, 17}) {
+            test_cases.emplace_back(new test_mul_mat_hc_pre(type_a, 2048, 4, n, 256));
+        }
+        test_cases.emplace_back(new test_mul_mat_hc_pre(type_a, 72, 4, 3, 512));
+        test_cases.emplace_back(new test_mul_mat_hc_pre(type_a, 76, 4, 3, 512)); // not a multiple of 8, not fused
+        test_cases.emplace_back(new test_mul_mat_hc_pre(type_a, 64, 2, 4, 256)); // 2 streams, not fused
         test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 256, 4, 8192, 256));
         test_cases.emplace_back(new test_mul_mat_scale_silu(type_a,  37, 3,  512,   5));
     }
