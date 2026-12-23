@@ -857,6 +857,23 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         }
     }
 
+    // a chain of element-wise ops in one dispatch: the last node is the output
+    int n_fuse = 1;
+    if (ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_UNARY_CHAIN) {
+            n_fuse = n;
+
+            ctx->count_fusions(fusion);
+        }
+    }
+
+    const ggml_tensor * ops[OP_UNARY_CHAIN_MAX] = { nullptr };
+    for (int i = 0; i < n_fuse; ++i) {
+        ops[i] = ctx->node(idx + i);
+    }
+
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
@@ -868,7 +885,7 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     GGML_ASSERT(ggml_is_contiguous_rows(op->src[0]));
 
     ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
-    ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
+    ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(ops[n_fuse - 1]);
 
     ggml_metal_kargs_unary args = {
         /*.ne00  =*/ ne00,
@@ -893,7 +910,15 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         /*.val   =*/ 0.0,
         /*.min   =*/ 0.0,
         /*.max   =*/ 0.0,
+        /*.chain =*/ { 0.0 },
     };
+
+    for (int i = 1; i < n_fuse; ++i) {
+        if (ops[i]->op == GGML_OP_SCALE) {
+            args.chain[2*(i - 1) + 0] = ggml_get_op_params_f32(ops[i], 0);
+            args.chain[2*(i - 1) + 1] = ggml_get_op_params_f32(ops[i], 1);
+        }
+    }
 
     if (op->op == GGML_OP_LEAKY_RELU) {
         args.slope = ggml_get_op_params_f32(op, 0);
@@ -920,7 +945,7 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         args.val   = ggml_get_op_params_f32(op, 4); // eps
     }
 
-    auto pipeline = ggml_metal_library_get_pipeline_unary(lib, op);
+    auto pipeline = ggml_metal_library_get_pipeline_unary(lib, ops, n_fuse);
 
     if (pipeline.c4) {
         args.ne00 = ne00/4;
@@ -946,7 +971,7 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_dispatch_threadgroups(enc, nk0*ne01, ne02, ne03, nth, 1, 1);
     }
 
-    return 1;
+    return n_fuse;
 }
 
 int ggml_metal_op_glu(ggml_metal_op_t ctx, int idx) {

@@ -219,6 +219,50 @@ static bool ggml_metal_fusion_check_ssm_conv_silu(
     return true;
 }
 
+// a chain of element-wise F32 ops: only the last result is written. The common checks (chain, same shape, no other use of the
+// results in between) are done by the caller. The conditions do not depend on the batch size.
+static bool ggml_metal_fusion_check_unary_chain(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+    GGML_UNUSED(mode);
+
+    // GGML_METAL_FUSION_UNARY_CHAIN=0 disables (A/B)
+    static const bool enabled = !(getenv("GGML_METAL_FUSION_UNARY_CHAIN") && atoi(getenv("GGML_METAL_FUSION_UNARY_CHAIN")) == 0);
+    if (!enabled) {
+        return false;
+    }
+
+    const int n_ops = (int) fusion->ops.size();
+    GGML_ASSERT(n_ops <= OP_UNARY_CHAIN_MAX);
+
+    // the input may have gaps between its rows: it has none for a single token, so a condition on that would depend on the batch.
+    // An in-place first op would write into such an input
+    const ggml_tensor * src = nodes[0]->src[0];
+    if (src->type != GGML_TYPE_F32 || src->nb[0] != sizeof(float) || nodes[0]->view_src) {
+        return false;
+    }
+
+    for (int j = 0; j < n_ops; ++j) {
+        const ggml_tensor * node = nodes[j];
+        if (node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) || node->src[1]) {
+            return false;
+        }
+        // XIELU has parameters of its own
+        if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_XIELU) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // ADD x N: each ADD reads the previous ADD as src0, and all addends must share layout and buffer
 static bool ggml_metal_fusion_check_add_chain(
         const ggml_metal_fusion       * fusion,
@@ -1199,6 +1243,12 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
     GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
 };
 
+// relu(limit*tanh(x/limit))^2 (NemoChonk), the soft limit alone, and relu(x)^2 and the like
+static const std::vector<ggml_op> ops_unary_chain_5 = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
+static const std::vector<ggml_op> ops_unary_chain_4 = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY };
+static const std::vector<ggml_op> ops_unary_chain_3 = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE };
+static const std::vector<ggml_op> ops_unary_chain_2 = { GGML_OP_UNARY, GGML_OP_SQR };
+
 static const std::vector<ggml_op> ops_mul_mat_add  = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_mul_mat_scale_silu = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_mul_mat_cont = { GGML_OP_MUL_MAT, GGML_OP_CONT };
@@ -1216,6 +1266,11 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_rms_norm_mul,     {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_rms_norm_mul_add, {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_SCALE,   ops_rms_norm_scale,   {}, false, ggml_metal_fusion_check_norm },
+
+    { GGML_METAL_FUSION_UNARY_CHAIN, ops_unary_chain_2, {}, false, ggml_metal_fusion_check_unary_chain },
+    { GGML_METAL_FUSION_UNARY_CHAIN, ops_unary_chain_3, {}, false, ggml_metal_fusion_check_unary_chain },
+    { GGML_METAL_FUSION_UNARY_CHAIN, ops_unary_chain_4, {}, false, ggml_metal_fusion_check_unary_chain },
+    { GGML_METAL_FUSION_UNARY_CHAIN, ops_unary_chain_5, {}, false, ggml_metal_fusion_check_unary_chain },
 
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_2, {}, false, ggml_metal_fusion_check_add_chain },
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_3, {}, false, ggml_metal_fusion_check_add_chain },

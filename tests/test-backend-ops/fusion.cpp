@@ -3765,6 +3765,66 @@ struct test_epilogue_alias : public test_case {
     }
 };
 
+// a chain of element-wise ops: relu(limit*tanh(x/limit))^2 as in NemoChonk (len = 5) and parts of it. tap >= 0: the result of
+// that op is used once more, so it must still be written
+struct test_unary_chain : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const int len;
+    const int tap;
+    const bool inplace;
+    const bool gaps; // the input is a view with gaps between its rows
+
+    test_unary_chain(ggml_type type, std::array<int64_t, 4> ne, int len, int tap = -1, bool inplace = false, bool gaps = false)
+        : type(type), ne(ne), len(len), tap(tap), inplace(inplace), gaps(gaps) {}
+
+    std::string vars() override {
+        return VARS_TO_STR6(type, ne, len, tap, inplace, gaps);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "UNARY_CHAIN";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_4d(ctx, type, ne[0] + (gaps ? 32 : 0), ne[1], ne[2], ne[3]);
+        ggml_set_name(a, "a");
+        if (gaps) {
+            a = ggml_view_4d(ctx, a, ne[0], ne[1], ne[2], ne[3], a->nb[1], a->nb[2], a->nb[3], 16*ggml_element_size(a));
+        }
+
+        // different scale and bias for every step: a mix-up of the parameters changes the result
+        std::vector<ggml_tensor *> t;
+        ggml_tensor * cur = a;
+        if (len != 2) {
+            t.push_back(cur = ggml_scale_bias(ctx, cur, 0.4f, 0.1f));
+            t.push_back(cur = inplace ? ggml_tanh_inplace(ctx, cur) : ggml_tanh(ctx, cur));
+            t.push_back(cur = ggml_scale_bias(ctx, cur, 2.5f, -0.3f));
+        }
+        if (len != 3) {
+            t.push_back(cur = inplace ? ggml_relu_inplace(ctx, cur) : ggml_relu(ctx, cur));
+        }
+        if (len == 2 || len == 5) {
+            t.push_back(cur = inplace ? ggml_sqr_inplace(ctx, cur) : ggml_sqr(ctx, cur));
+        }
+        if (tap >= 0) {
+            cur = ggml_concat(ctx, cur, t[tap], 0);
+        }
+        ggml_set_name(cur, "out");
+
+        return cur;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -8.0f, 8.0f);
+        }
+    }
+};
+
 // MUL_MAT + SCALE + SILU of the first n_act outputs of each row: the gate of the Qwen4 hyper-connections, whose other
 // outputs are used later. The whole SCALE is part of the result, so both outputs of the fused kernel are checked
 struct test_mul_mat_scale_silu : public test_case {
@@ -4972,11 +5032,28 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_mul_mat_multi_qkv(GGML_TYPE_F16, 2304, {3072, 1024}, 1, mode));
     }
 
+    for (int len : {2, 3, 4, 5}) {
+        // vector and scalar kernels, contiguous threads and rows (from 32768 elements)
+        for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{
+                {4096, 1, 1, 1}, {4096, 10, 1, 1}, {4096, 10, 3, 2}, {37, 5, 2, 1}, {1, 1, 1, 1}, {1031, 33, 1, 1}}) {
+            test_cases.emplace_back(new test_unary_chain(GGML_TYPE_F32, ne, len));
+        }
+        test_cases.emplace_back(new test_unary_chain(GGML_TYPE_F16, {256, 4, 1, 1}, len));
+        test_cases.emplace_back(new test_unary_chain(GGML_TYPE_F32, {256, 4, 1, 1}, len, -1, true));
+        test_cases.emplace_back(new test_unary_chain(GGML_TYPE_F32, {256, 1, 1, 1}, len, -1, false, true));
+        test_cases.emplace_back(new test_unary_chain(GGML_TYPE_F32, {256, 4, 3, 2}, len, -1, false, true));
+        test_cases.emplace_back(new test_unary_chain(GGML_TYPE_F32, { 37, 4, 1, 1}, len, -1, false, true));
+        for (int tap = 0; tap < len - 1; ++tap) {
+            test_cases.emplace_back(new test_unary_chain(GGML_TYPE_F32, {256, 4, 1, 1}, len, tap));
+        }
+    }
+
     // MUL_MAT + CONT of a same-layout view: n = 1 is a mat-vec (fusable), n = 4 / 64 are not
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K}) {
         for (int n : {1, 2, 4, 5, 9, 17}) {
             test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 260, n, 8192, 256));
         }
+
         test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 256, 4, 8192, 256));
         test_cases.emplace_back(new test_mul_mat_scale_silu(type_a,  37, 3,  512,   5));
     }

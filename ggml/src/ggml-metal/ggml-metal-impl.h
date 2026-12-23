@@ -196,6 +196,9 @@
 #define OP_LIGHTNING_INDEXER_NBPTG   8
 #define OP_LIGHTNING_INDEXER_NKC    32
 
+// longest chain of element-wise ops in one kernel_unary dispatch
+#define OP_UNARY_CHAIN_MAX      5
+
 #define OP_UNARY_NUM_SCALE      10
 #define OP_UNARY_NUM_FILL       11
 #define OP_UNARY_NUM_CLAMP      12
@@ -295,6 +298,7 @@ typedef struct {
     float    val;
     float    min;
     float    max;
+    float    chain[2*(OP_UNARY_CHAIN_MAX - 1)]; // scale and bias of the ops 2 .. of a fused chain
 } ggml_metal_kargs_unary;
 
 typedef struct {

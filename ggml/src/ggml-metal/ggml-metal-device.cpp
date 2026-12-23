@@ -244,10 +244,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_concat(ggml_meta
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal_library_t lib, const ggml_tensor * op) {
-    char base[256];
-    char name[256];
-
+static int ggml_metal_unary_op_num(const ggml_tensor * op) {
     int op_num = -1;
 
     switch (op->op) {
@@ -289,6 +286,22 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal
         default: GGML_ABORT("fatal error");
     };
 
+    return op_num;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal_library_t lib, const ggml_tensor * const * ops, int n_ops) {
+    char base[256];
+    char name[256];
+
+    GGML_ASSERT(n_ops >= 1 && n_ops <= OP_UNARY_CHAIN_MAX);
+
+    const ggml_tensor * op = ops[0];
+
+    int op_nums[OP_UNARY_CHAIN_MAX] = { 0 };
+    for (int i = 0; i < n_ops; ++i) {
+        op_nums[i] = ggml_metal_unary_op_num(ops[i]);
+    }
+
     const char * t0_str = ggml_type_name(op->src[0]->type);
     const char * t_str  = ggml_type_name(op->type);
 
@@ -296,14 +309,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal
     const bool is_cnt = ggml_is_contiguous(op->src[0]) && ggml_nelements(op) < 32768;
 
     snprintf(base, 256, "kernel_unary_%s_%s%s", t0_str, t_str, is_c4 ? "_4" : "");
-    snprintf(name, 256, "%s_op=%d_cnt=%d", base, op_num, is_cnt);
+    snprintf(name, 256, "%s_op=%d_%d_%d_%d_%d_cnt=%d", base, op_nums[0], op_nums[1], op_nums[2], op_nums[3], op_nums[4], is_cnt);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
-        ggml_metal_cv_set_int16(cv, op_num, FC_UNARY + 0);
-        ggml_metal_cv_set_bool (cv, is_cnt, FC_UNARY + 1);
+        ggml_metal_cv_set_int16(cv, op_nums[0], FC_UNARY + 0);
+        ggml_metal_cv_set_bool (cv, is_cnt,     FC_UNARY + 1);
+        for (int i = 1; i < OP_UNARY_CHAIN_MAX; ++i) {
+            ggml_metal_cv_set_int16(cv, op_nums[i], FC_UNARY + 1 + i);
+        }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
