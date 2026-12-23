@@ -8,6 +8,8 @@ constant short FC_mul_mv_mma_r3   [[function_constant(FC_MUL_MV_MMA + 3)]];
 constant int   FC_mul_mv_mma_ne00 [[function_constant(FC_MUL_MV_MMA + 4)]];
 constant bool  FC_mul_mv_mma_add  [[function_constant(FC_MUL_MV_MMA + 5)]];
 constant bool  FC_mul_mv_mma_silu [[function_constant(FC_MUL_MV_MMA + 6)]];
+// > 0: the outputs are the gates of NT streams of this many rows, tile t holds the rows of stream t (see mul_mv_mma_store)
+constant int   FC_mul_mv_mma_mix  [[function_constant(FC_MUL_MV_MMA + 7)]];
 
 // a lane of a few-row MMA tile: A fragment row fm, B fragment columns fn and fn + 1
 struct mul_mv_mma_tile {
@@ -29,7 +31,7 @@ inline mul_mv_mma_tile mul_mv_mma_tile_init(constant ggml_metal_kargs_mul_mv_ext
     mul_mv_mma_tile tile;
     tile.fm  = mul_mv_mma_lane_fm(tiisg);
     tile.fn  = mul_mv_mma_lane_fn(tiisg);
-    tile.i01 = tgpig.x*(8*NT);
+    tile.i01 = tgpig.x*(FC_mul_mv_mma_mix > 0 ? 8 : 8*NT);
     tile.i11 = tgpig.y*(8*RT);
     tile.i1m = tgpig.z;
 
@@ -45,7 +47,7 @@ inline mul_mv_mma_tile mul_mv_mma_tile_init(constant ggml_metal_kargs_mul_mv_ext
 // the src0 row of A fragment row fm in 8-row tile t, clamped to the last row
 inline device const char * mul_mv_mma_src0_row(
         thread const mul_mv_mma_tile & tile, constant ggml_metal_kargs_mul_mv_ext & args, device const char * src0, short t) {
-    const int r = min(tile.i01 + 8*t + tile.fm, args.ne01 - 1);
+    const int r = FC_mul_mv_mma_mix > 0 ? tile.i01 + tile.fm + t*FC_mul_mv_mma_mix : min(tile.i01 + 8*t + tile.fm, args.ne01 - 1);
     return src0 + tile.offset0 + (uint64_t) r*args.nb01;
 }
 
@@ -65,6 +67,7 @@ inline half2 mul_mv_mma_1024_plus(ushort2 q) {
 }
 
 // adds up the K slices of the NSG simdgroups for an 8*NT x 8*RT output tile and writes it, plus the residual in src2 if FC_mul_mv_mma_add
+// FC_mul_mv_mma_mix: writes scale * sum over the NT streams of sigmoid(output)*x, with x in src2
 // FC_mul_mv_mma_silu: writes scale*sum, and silu(scale*sum) of the first n_act outputs of each row to dst_act
 template<short NT, short RT>
 inline void mul_mv_mma_store(
@@ -91,6 +94,36 @@ inline void mul_mv_mma_store(
 
     device       float * dst_f32 = (device       float *) dst  + (uint64_t) tile.i1m*args.ne0*args.ne1;
     device const float * res_f32 = (device const float *) src2 + (uint64_t) tile.i1m*args.ne0*args.ne1;
+
+    if (FC_mul_mv_mma_mix > 0) {
+        const int n_embd = FC_mul_mv_mma_mix;
+
+        for (short idx = sgitg*32 + tiisg; idx < RT*64; idx += NSG*32) {
+            const short rt = idx/64;
+            const short l  = (idx % 64)/2;
+            const short e  = idx % 2;
+
+            const int r0 = tile.i01 + mul_mv_mma_lane_fm(l);
+            const int r1 = tile.i11 + 8*rt + mul_mv_mma_lane_fn(l) + e;
+
+            if (r1 >= args.ne11) {
+                continue;
+            }
+
+            float result = 0.0f;
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                float sum = 0.0f;
+                for (short sg = 0; sg < NSG; ++sg) {
+                    sum += red[((sg*RT + rt)*NT + t)*64 + idx % 64];
+                }
+                const float x = ((device const float *) src2)[((uint64_t) r1*NT + t)*n_embd + r0];
+                result = fma(x, 1.0f/(1.0f + exp(-sum)), result);
+            }
+            ((device float *) dst)[(uint64_t) r1*n_embd + r0] = args_act.scale*result;
+        }
+
+        return;
+    }
 
     for (short idx = sgitg*32 + tiisg; idx < RT*NT*64; idx += NSG*32) {
         float sum = 0.0f;

@@ -68,6 +68,9 @@ bool ggml_metal_op_mul_mat_id_use_src1_f16(const struct ggml_tensor * op, const 
 // ... and that copy holds one row per position of the id list, in the order of the list
 bool ggml_metal_op_mul_mat_id_use_src1_sorted(const struct ggml_tensor * op, const struct ggml_metal_device_props * props);
 bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
+// streams that the few-row MMA store can mix (MUL_MAT + gated DSV4_HC_PRE)
+#define GGML_METAL_MMA_MIX_STREAMS 4
+
 // the few-row MMA kernels can compute op, faster or not than the mat-vec kernels
 bool ggml_metal_op_mul_mat_can_mma    (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_use_f32_mv (const struct ggml_tensor * op);
