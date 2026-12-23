@@ -3765,6 +3765,46 @@ struct test_epilogue_alias : public test_case {
     }
 };
 
+// MUL_MAT + SCALE + SILU of the first n_act outputs of each row: the gate of the Qwen4 hyper-connections, whose other
+// outputs are used later. The whole SCALE is part of the result, so both outputs of the fused kernel are checked
+struct test_mul_mat_scale_silu : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int64_t n_act;
+
+    test_mul_mat_scale_silu(ggml_type type_a, int64_t m, int64_t n, int64_t k, int64_t n_act)
+        : type_a(type_a), m(m), n(n), k(k), n_act(n_act) {}
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, m, n, k, n_act);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SCALE_SILU";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a,        k, m);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+
+        ggml_tensor * scl = ggml_scale(ctx, ggml_mul_mat(ctx, a, b), 0.25f);
+        ggml_tensor * act = ggml_silu(ctx, n_act == m ? scl : ggml_view_2d(ctx, scl, n_act, n, scl->nb[1], 0));
+        ggml_tensor * out = ggml_concat(ctx, act, scl, 0);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // MUL_MAT + CONT of a permuted view that only moves a size-1 dimension, so the view has the mat-mul's layout
 // (the Metal backend can write the mat-vec result straight into the CONT)
 struct test_mul_mat_cont : public test_case {
@@ -4933,6 +4973,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
 
     // MUL_MAT + CONT of a same-layout view: n = 1 is a mat-vec (fusable), n = 4 / 64 are not
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K}) {
+        for (int n : {1, 2, 4, 5, 9, 17}) {
+            test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 260, n, 8192, 256));
+        }
+        test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 256, 4, 8192, 256));
+        test_cases.emplace_back(new test_mul_mat_scale_silu(type_a,  37, 3,  512,   5));
+    }
+
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
         for (int64_t n : {1, 4, 64}) {
             test_cases.emplace_back(new test_mul_mat_cont(type_a, 1024, n, 512, 8));

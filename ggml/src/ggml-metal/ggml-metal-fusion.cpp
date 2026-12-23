@@ -916,6 +916,67 @@ static bool ggml_metal_fusion_check_mul_mat_add(
         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
 }
 
+// MUL_MAT + SCALE + UNARY(SILU) for up to 16 rows, e.g. the down projection of the Qwen4 hyper-connection gate: the SILU
+// reads the SCALE or a view of the first outputs of each row, the rest (the injection gate) is read later. The few-row
+// MMA store writes the whole SCALE and the SILU, so only the mat-mul's own output is elided and must have no other use.
+// One dispatch in place of three dependent ones. Not packed for the graph optimizer (STRUCTURAL).
+static bool ggml_metal_fusion_check_mul_mat_scale_silu(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return false;
+    }
+
+    // GGML_METAL_FUSION_MUL_MAT_SCALE_SILU=0 disables (A/B)
+    static const bool enabled = !(getenv("GGML_METAL_FUSION_MUL_MAT_SCALE_SILU") && atoi(getenv("GGML_METAL_FUSION_MUL_MAT_SCALE_SILU")) == 0);
+    if (!enabled) {
+        return false;
+    }
+
+    const ggml_tensor * mm   = nodes[0];
+    const ggml_tensor * scl  = nodes[1];
+    const ggml_tensor * silu = nodes[2];
+    const ggml_tensor * v    = silu->src[0];
+
+    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || scl->src[0] != mm || ggml_get_op_params_f32(scl, 1) != 0.0f ||
+        ggml_get_src_scale(mm, 0) != nullptr || ggml_get_src_scale(mm, 1) != nullptr) {
+        return false;
+    }
+
+    if (mm->type != GGML_TYPE_F32 || scl->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32 || v->type != GGML_TYPE_F32 ||
+        mm->ne[2] != 1 || mm->ne[3] != 1 || !ggml_is_contiguous(scl) || !ggml_is_contiguous(silu)) {
+        return false;
+    }
+
+    // the SILU input: the SCALE itself, or a view of the start of each of its rows
+    if (v != scl && (v->view_src != scl || v->view_offs != 0)) {
+        return false;
+    }
+    if (v->ne[0] > scl->ne[0] || v->ne[1] != scl->ne[1] || v->ne[2] != 1 || v->ne[3] != 1 ||
+        v->nb[0] != scl->nb[0] || (v->ne[1] > 1 && v->nb[1] != scl->nb[1])) {
+        return false;
+    }
+
+    if ((mm->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(gf, node_idxs[idx]) != 1) {
+        return false;
+    }
+
+    if (!ggml_metal_op_mul_mat_can_mma(mm)) {
+        return false;
+    }
+
+    // written while the mat-mul still reads its inputs
+    return scl->data && silu->data && mm->src[0]->data && mm->src[1]->data && !ggml_metal_fusion_overlap(scl, silu) &&
+        !ggml_metal_fusion_overlap(scl,  mm->src[0]) && !ggml_metal_fusion_overlap(scl,  mm->src[1]) &&
+        !ggml_metal_fusion_overlap(silu, mm->src[0]) && !ggml_metal_fusion_overlap(silu, mm->src[1]);
+}
+
 // MUL_MAT + CONT where the CONT copies a view of the mat-mul that has the mat-mul's own memory layout (DSV4 decode:
 // the permute of attn_wo_a moves a size-1 dimension): the mat-vec writes straight into the CONT's buffer. The graph
 // keeps the CONT, so every batch size has the same nodes and allocation; only the encoder skips the copy. The view
@@ -1139,6 +1200,7 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 };
 
 static const std::vector<ggml_op> ops_mul_mat_add  = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_mul_mat_scale_silu = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_mul_mat_cont = { GGML_OP_MUL_MAT, GGML_OP_CONT };
 
 static const std::vector<ggml_op> ops_mul_mat_multi_2 = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
@@ -1199,6 +1261,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_MUL_MAT_ADD,  ops_mul_mat_add,  {}, false, ggml_metal_fusion_check_mul_mat_add },
     { GGML_METAL_FUSION_MUL_MAT_CONT, ops_mul_mat_cont, {}, true,  ggml_metal_fusion_check_mul_mat_cont },
+    { GGML_METAL_FUSION_MUL_MAT_SCALE_SILU, ops_mul_mat_scale_silu, {1}, true, ggml_metal_fusion_check_mul_mat_scale_silu },
 
     // the mat-vecs are independent (not a chain) and every node is an output: unsafe, the check is the sole validator
     { GGML_METAL_FUSION_MUL_MAT_MULTI, ops_mul_mat_multi_2, {}, true, ggml_metal_fusion_check_mul_mat_multi },

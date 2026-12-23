@@ -644,6 +644,12 @@ typedef struct {
     int16_t  r3;
 } ggml_metal_kargs_mul_mv_ext;
 
+// MUL_MAT + SCALE + SILU in the few-row MMA store
+typedef struct {
+    float    scale;
+    int32_t  n_act; // outputs per row that get the SILU
+} ggml_metal_kargs_mul_mv_mma_silu;
+
 typedef struct {
     int32_t  ne10;
     int32_t  ne11;  // n_expert_used (bcast)
