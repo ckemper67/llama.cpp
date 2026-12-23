@@ -565,18 +565,27 @@ struct test_conv_state_store : public test_case {
     const int64_t n_st;
     const int64_t n_seqs;
     const bool    fused;
+    const bool    same_cell; // the past is the cell that the state is stored to, as in a decode
+    const int64_t n_heads;   // of the dynamic taps of the fused convolution (0: none)
+    const int     residual;  // added to the output: 0 none, 1 first operand, 2 second operand, 3 and the output is used again
 
+    ggml_tensor * conv_node  = nullptr;
     ggml_tensor * store_node = nullptr;
+    ggml_tensor * again_node = nullptr;
 
     std::string vars() override {
-        return VARS_TO_STR5(n_conv, n_channels, n_st, n_seqs, fused);
+        return VARS_TO_STR8(n_conv, n_channels, n_st, n_seqs, fused, same_cell, n_heads, residual);
     }
 
-    test_conv_state_store(int64_t n_conv = 4, int64_t n_channels = 1024, int64_t n_st = 1, int64_t n_seqs = 1, bool fused = false)
-        : n_conv(n_conv), n_channels(n_channels), n_st(n_st), n_seqs(n_seqs), fused(fused) {}
+    test_conv_state_store(int64_t n_conv = 4, int64_t n_channels = 1024, int64_t n_st = 1, int64_t n_seqs = 1, bool fused = false,
+            bool same_cell = false, int64_t n_heads = 0, int residual = 0)
+        : n_conv(n_conv), n_channels(n_channels), n_st(n_st), n_seqs(n_seqs), fused(fused), same_cell(same_cell), n_heads(n_heads), residual(residual) {}
 
     bool run_whole_graph() override { return fused; }
-    std::vector<ggml_tensor *> fusion_test_nodes() override { return fused ? std::vector<ggml_tensor *>{ store_node } : std::vector<ggml_tensor *>{}; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return
+        !fused     ? std::vector<ggml_tensor *>{} :
+        again_node ? std::vector<ggml_tensor *>{ conv_node, store_node, again_node } :
+                     std::vector<ggml_tensor *>{ conv_node, store_node }; }
     // lives in recurrent.cpp, its fused cases too
     test_group group(ggml_tensor *) override { return TEST_GROUP_RECURRENT; }
 
@@ -596,6 +605,9 @@ struct test_conv_state_store : public test_case {
         ggml_tensor * state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_conv - 1, n_channels + 16, n_seqs);
         ggml_set_name(state, "state");
         ggml_tensor * cell = ggml_view_3d(ctx, state, n_conv - 1, n_channels, n_seqs, state->nb[1], state->nb[2], 4*state->nb[1]);
+        if (same_cell) {
+            past = cell;
+        }
 
         if (!fused) {
             return ggml_conv_state_store(ctx, past, cur, cell);
@@ -603,8 +615,33 @@ struct test_conv_state_store : public test_case {
 
         ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv, n_channels);
         ggml_set_name(weight, "weight");
-        ggml_tensor * out = ggml_short_conv(ctx, past, cur, weight, nullptr, 1.0f/3.0f);
+        ggml_tensor * dynamic = nullptr;
+        if (n_heads > 0) {
+            dynamic = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_conv, n_heads, n_st*n_seqs);
+            ggml_set_name(dynamic, "dynamic");
+        }
+        ggml_tensor * out = ggml_short_conv(ctx, past, cur, weight, dynamic, 1.0f/3.0f);
+        conv_node  = out;
         store_node = ggml_conv_state_store(ctx, past, cur, cell);
+
+        if (residual > 0) {
+            ggml_tensor * res = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, out->ne);
+            ggml_set_name(res, "res");
+            ggml_tensor * sum = residual == 2 ? ggml_add(ctx, out, res) : ggml_add(ctx, res, out);
+            conv_node = sum;
+
+            // the order of the model: convolution, store, sum
+            ggml_build_forward_expand(gf, cell);
+            ggml_build_forward_expand(gf, out);
+            ggml_build_forward_expand(gf, store_node);
+            ggml_build_forward_expand(gf, sum);
+
+            if (residual == 3) {
+                again_node = ggml_mul(ctx, sum, out);
+                return again_node;
+            }
+            return sum;
+        }
 
         return ggml_concat(ctx, ggml_reshape_1d(ctx, out, ggml_nelements(out)),
                                 ggml_reshape_1d(ctx, ggml_cont(ctx, store_node), ggml_nelements(store_node)), 0);
@@ -815,6 +852,29 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
         }
         test_cases.emplace_back(new test_conv_state_store(4, 300, 1, 1, fused));
     }
+
+    // the state in place, for fewer tokens than the state has columns up to many more
+    for (int64_t n_heads : {0, 8}) {
+        for (int64_t n_st : {1, 2, 3, 4, 5, 64}) {
+            for (int64_t n_seqs : {1, 3}) {
+                test_cases.emplace_back(new test_conv_state_store(4, 1024, n_st, n_seqs, true, true, n_heads));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_conv_state_store(4, 2304, 1, 1, true, true));
+    test_cases.emplace_back(new test_conv_state_store(2, 300, 3, 2, true, true));
+    test_cases.emplace_back(new test_conv_state_store(4, 2304, 512, 1, true, true));
+    for (int residual : {1, 2, 3}) {
+        for (auto [n_st, n_seqs] : std::vector<std::pair<int64_t, int64_t>>{{1, 1}, {2, 3}, {64, 1}}) {
+            test_cases.emplace_back(new test_conv_state_store(4, 2304, n_st, n_seqs, true, true, 0, residual));
+        }
+    }
+    test_cases.emplace_back(new test_conv_state_store(4, 1024, 5, 2, true, true, 8, 1));
+
+    // so many channels that the threads of the first token are done before those of the next ones start: the new state must not be
+    // written while another thread still has to read the past
+    test_cases.emplace_back(new test_conv_state_store(4, 262144, 3, 1, true, true));
+    test_cases.emplace_back(new test_conv_state_store(4, 262144, 5, 1, true, true));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

@@ -832,6 +832,8 @@ typedef struct {
     int32_t  ch_head;   // channels per dynamic head (has_dynamic)
     int32_t  has_dynamic;
     int32_t  has_state;
+    int32_t  has_res;
+    int32_t  n_lead;    // tokens of the thread that owns the state of a channel (1 without a state)
     uint64_t nb01;      // past
     uint64_t nb02;
     uint64_t nb11;      // cur
@@ -842,6 +844,7 @@ typedef struct {
     uint64_t nb1;       // dst
     uint64_t nb_s1;     // state dst
     uint64_t nb_s2;
+    uint64_t nb_r1;     // residual
     float    scale;
 } ggml_metal_kargs_short_conv;
 
