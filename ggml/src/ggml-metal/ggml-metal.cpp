@@ -659,7 +659,7 @@ static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgrap
 
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
 
-    ggml_metal_graph_optimize(ctx, cgraph);
+    ggml_metal_graph_optimize(ctx, cgraph, params);
 }
 
 static void ggml_backend_metal_set_n_cb(ggml_backend_t backend, int n_cb) {

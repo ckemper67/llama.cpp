@@ -48,7 +48,8 @@ bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const struct ggml_tensor * ten
 //
 // note: this implementation is generic and not specific to metal
 //       if it proves to work well, we can start using it for other backends in the future
-void ggml_graph_optimize(struct ggml_cgraph * gf);
+// params (optional): used to keep the inputs of the nodes that can run at the same time allocated until the last one of them
+void ggml_graph_optimize(struct ggml_cgraph * gf, const struct ggml_backend_graph_optimize_params * params);
 
 // mat-mat vs mat-vec dispatch; used by both supports_op and ggml_metal_op_mul_mat*
 bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_tg_mem);
