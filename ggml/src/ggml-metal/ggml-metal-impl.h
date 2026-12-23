@@ -51,6 +51,10 @@
 #define N_R0_MXFP4 4
 #define N_SG_MXFP4 4
 
+// LUT MXFP4 mat-vec kernel, the default (GGML_METAL_MXFP4_MV_LUT=0 turns it off), see kernels/mul_mv.metal
+#define N_R0_MXFP4_LUT 8
+#define N_SG_MXFP4_LUT 4
+
 #define N_R0_NVFP4 2
 #define N_SG_NVFP4 2
 
@@ -192,6 +196,9 @@
 #define OP_LIGHTNING_INDEXER_NBPTG   8
 #define OP_LIGHTNING_INDEXER_NKC    32
 
+// longest chain of element-wise ops in one kernel_unary dispatch
+#define OP_UNARY_CHAIN_MAX      5
+
 #define OP_UNARY_NUM_SCALE      10
 #define OP_UNARY_NUM_FILL       11
 #define OP_UNARY_NUM_CLAMP      12
@@ -269,6 +276,21 @@ typedef struct {
 } ggml_metal_kargs_concat;
 
 typedef struct {
+    int32_t  nc;    // state columns per channel
+    int32_t  nt;    // new tokens per sequence
+    int32_t  n_ch;  // channels
+    int32_t  ch1;   // first channel of the second part
+    int32_t  ch2;   // first channel of the third part
+    uint64_t nbs1;  // state
+    uint64_t nbs2;
+    uint64_t nba1;  // row strides of the three parts
+    uint64_t nbb1;
+    uint64_t nbc1;
+    uint64_t nb1;
+    uint64_t nb2;
+} ggml_metal_kargs_concat_conv;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;
@@ -291,6 +313,7 @@ typedef struct {
     float    val;
     float    min;
     float    max;
+    float    chain[2*(OP_UNARY_CHAIN_MAX - 1)]; // scale and bias of the ops 2 .. of a fused chain
 } ggml_metal_kargs_unary;
 
 typedef struct {
@@ -644,6 +667,12 @@ typedef struct {
     int16_t  r3;
 } ggml_metal_kargs_mul_mv_ext;
 
+// MUL_MAT + SCALE + SILU in the few-row MMA store
+typedef struct {
+    float    scale;
+    int32_t  n_act; // outputs per row that get the SILU
+} ggml_metal_kargs_mul_mv_mma_silu;
+
 typedef struct {
     int32_t  ne10;
     int32_t  ne11;  // n_expert_used (bcast)
@@ -735,6 +764,11 @@ typedef struct {
     uint64_t nbf3[3];
     float    scale;
 } ggml_metal_kargs_norm;
+
+typedef struct {
+    int32_t  n_embd;
+    float    eps;
+} ggml_metal_kargs_hc_streams;
 
 typedef struct {
     int32_t  ne00;

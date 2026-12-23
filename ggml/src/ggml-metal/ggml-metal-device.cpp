@@ -244,10 +244,31 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_concat(ggml_meta
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal_library_t lib, const ggml_tensor * op) {
-    char base[256];
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_streams(ggml_metal_library_t lib, int n_streams, bool has_write) {
     char name[256];
 
+    snprintf(name, 256, "kernel_hc_streams_%s_n%d_f32", has_write ? "write_read" : "read", n_streams);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_concat_conv(ggml_metal_library_t lib) {
+    const char * name = "kernel_concat_conv_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
+static int ggml_metal_unary_op_num(const ggml_tensor * op) {
     int op_num = -1;
 
     switch (op->op) {
@@ -289,6 +310,22 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal
         default: GGML_ABORT("fatal error");
     };
 
+    return op_num;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal_library_t lib, const ggml_tensor * const * ops, int n_ops) {
+    char base[256];
+    char name[256];
+
+    GGML_ASSERT(n_ops >= 1 && n_ops <= OP_UNARY_CHAIN_MAX);
+
+    const ggml_tensor * op = ops[0];
+
+    int op_nums[OP_UNARY_CHAIN_MAX] = { 0 };
+    for (int i = 0; i < n_ops; ++i) {
+        op_nums[i] = ggml_metal_unary_op_num(ops[i]);
+    }
+
     const char * t0_str = ggml_type_name(op->src[0]->type);
     const char * t_str  = ggml_type_name(op->type);
 
@@ -296,14 +333,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal
     const bool is_cnt = ggml_is_contiguous(op->src[0]) && ggml_nelements(op) < 32768;
 
     snprintf(base, 256, "kernel_unary_%s_%s%s", t0_str, t_str, is_c4 ? "_4" : "");
-    snprintf(name, 256, "%s_op=%d_cnt=%d", base, op_num, is_cnt);
+    snprintf(name, 256, "%s_op=%d_%d_%d_%d_%d_cnt=%d", base, op_nums[0], op_nums[1], op_nums[2], op_nums[3], op_nums[4], is_cnt);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
-        ggml_metal_cv_set_int16(cv, op_num, FC_UNARY + 0);
-        ggml_metal_cv_set_bool (cv, is_cnt, FC_UNARY + 1);
+        ggml_metal_cv_set_int16(cv, op_nums[0], FC_UNARY + 0);
+        ggml_metal_cv_set_bool (cv, is_cnt,     FC_UNARY + 1);
+        for (int i = 1; i < OP_UNARY_CHAIN_MAX; ++i) {
+            ggml_metal_cv_set_int16(cv, op_nums[i], FC_UNARY + 1 + i);
+        }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -958,19 +998,19 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor 
 }
 
 // the pipeline for the tiling, with fewer simdgroups when the device cannot run that many threads
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(ggml_metal_library_t lib, const ggml_tensor * op, bool add) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(ggml_metal_library_t lib, const ggml_tensor * op, bool add, bool silu) {
     ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op);
 
-    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add);
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add, silu);
     while (tiling.nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < tiling.nsg*32) {
         tiling.nsg /= 2;
-        pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add);
+        pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add, silu);
     }
 
     return pipeline;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add, bool silu) {
     char base[256];
     char name[256];
 
@@ -986,7 +1026,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
     const int ne00 = ggml_metal_mul_mv_mma_kind(tsrc0, rt) != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
 
     snprintf(base, 256, "kernel_mul_mv_mma_%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), ggml_type_name(tsrc1), nt, rt);
-    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d", base, nsg, ne12, r2, r3, ne00, add);
+    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d_silu=%d", base, nsg, ne12, r2, r3, ne00, add, silu);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -998,6 +1038,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
         ggml_metal_cv_set_int16(cv, (int16_t) r2,   FC_MUL_MV_MMA + 2);
         ggml_metal_cv_set_int16(cv, (int16_t) r3,   FC_MUL_MV_MMA + 3);
         ggml_metal_cv_set_bool (cv, add,            FC_MUL_MV_MMA + 5);
+        ggml_metal_cv_set_bool (cv, silu,           FC_MUL_MV_MMA + 6);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -1151,6 +1192,18 @@ static bool ggml_metal_nvfp4_mv_lut() {
     return lut;
 }
 
+// MXFP4 mat-vec: the LUT kernels are the default, GGML_METAL_MXFP4_MV_LUT=0 turns them off. read once
+static bool ggml_metal_mxfp4_mv_lut() {
+    static const bool lut = [] {
+        const char * e = getenv("GGML_METAL_MXFP4_MV_LUT");
+        return !(e && strcmp(e, "0") == 0);
+    }();
+    return lut;
+}
+
+// threadgroup memory of the MXFP4 LUT kernels: q_lut (256 x half2)
+static constexpr size_t GGML_METAL_MXFP4_LUT_SMEM = 256*2*sizeof(ggml_fp16_t);
+
 // threadgroup memory of the LUT kernels: q_lut (256 x half2) + d_lut (256 x float)
 static constexpr size_t GGML_METAL_NVFP4_LUT_SMEM = 256*2*sizeof(ggml_fp16_t) + 256*sizeof(float);
 
@@ -1263,6 +1316,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_MXFP4;
                 nr0 = N_R0_MXFP4;
+                // the LUT kernel takes 32 rows per threadgroup instead of 16: a small matrix leaves too few threadgroups for the
+                // cores (M1 Ultra, k = 2048: 1024 rows 14 -> 21 us, 4096 rows equal, 8192 rows 30 -> 25 us, 32768 rows 76 -> 68 us)
+                if (ggml_metal_mxfp4_mv_lut() && ne01 >= 8192) {
+                    nsg    = N_SG_MXFP4_LUT;
+                    nr0    = N_R0_MXFP4_LUT;
+                    smem   = GGML_METAL_MXFP4_LUT_SMEM;
+                    suffix = "_lut";
+                }
             } break;
         case GGML_TYPE_NVFP4:
             {
@@ -1707,6 +1768,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_MXFP4;
                 nr0 = N_R0_MXFP4;
+                if (ggml_metal_mxfp4_mv_lut()) {
+                    nsg    = N_SG_MXFP4_LUT;
+                    nr0    = N_R0_MXFP4_LUT;
+                    smem   = GGML_METAL_MXFP4_LUT_SMEM;
+                    suffix = "_lut";
+                }
             } break;
         case GGML_TYPE_NVFP4:
             {

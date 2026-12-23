@@ -647,6 +647,36 @@ struct test_mul_mat_id_wide_range : public test_mul_mat_id {
     }
 };
 
+// MUL_MAT_ID with a different magnitude in every block of 32 weights: with uniform weights nearly all blocks of a format with a
+// power of two scale (MXFP4) get the same scale, so a kernel that mixes up the scales of rows or blocks would not be noticed
+struct test_mul_mat_id_block_scales : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",block_scales=1"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_id::initialize_tensors(ctx);
+
+        ggml_tensor * as = ggml_get_tensor(ctx, "as");
+        GGML_ASSERT(ggml_is_quantized(as->type) && ggml_is_contiguous(as));
+
+        std::default_random_engine rng(std::random_device{}());
+        std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+        std::uniform_int_distribution<int>    exponent(-3, 3);
+
+        std::vector<float> data(ggml_nelements(as));
+        float scale = 1.0f;
+        for (size_t i = 0; i < data.size(); ++i) {
+            if (i % 32 == 0) {
+                scale = std::ldexp(1.0f, exponent(rng));
+            }
+            data[i] = scale*uniform(rng);
+        }
+
+        std::vector<uint8_t> q(ggml_nbytes(as));
+        ggml_quantize_chunk(as->type, data.data(), q.data(), 0, ggml_nrows(as), as->ne[0], nullptr);
+        ggml_backend_tensor_set(as, q.data(), 0, q.size());
+    }
+};
+
 // MUL_MAT_ID with all slots skipped, the result is all zeros
 struct test_mul_mat_id_skip_all : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -1208,6 +1238,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(type_a,    GGML_TYPE_F32, 16,  8, 16*256, { 1,  1}, {1, 1}));
     }
 
+    // small f32 matrices (MoE routers and gates) at a few rows: mat-vec per row or few-row MMA, by size
+    for (int n : {2, 3, 4, 5, 8}) {
+        for (int m : {1, 3, 60, 128, 257}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, m, n, 2048, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, n, 2050, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, n,  130, {2, 3}, {2, 1}));
+    }
+
     // Multi-column MMVQ coverage for the Q4_K and IQ4 weight-reuse paths and a Q5_K control.
     for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
         for (int n = 1; n <= 8; ++n) {
@@ -1391,6 +1430,29 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, true,   72, 13, 2048));
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32,  4, 2, false, 202, 24,  512));
     }
+    // MXFP4 mat-vec: row counts around the 8 rows of a simdgroup and the 32 of a threadgroup, rows shorter and longer than one
+    // simdgroup step (256 weights), and the shapes of an expert layer
+    for (int64_t k : {32, 224, 256, 288, 768}) {
+        for (int64_t m : {7, 8, 9, 31, 33}) { // not 1: the CPU rounds src1 to q8_0, a single sum that cancels then has a large relative error
+            test_cases.emplace_back(new test_mul_mat   (GGML_TYPE_MXFP4, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 3, false, m, 1, k));
+        }
+    }
+    for (int64_t m : {9, 32}) {
+        for (int64_t n : {1, 3}) {
+            test_cases.emplace_back(new test_mul_mat_id_block_scales(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 3, false, m, n, 288));
+        }
+    }
+    for (int64_t k : {32, 288}) { // MUL_MAT uses the LUT kernel from 8192 rows
+        for (int64_t m : {8191, 8192, 8199}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+        }
+    }
+    for (int64_t n : {1, 3}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 16, 10, false, 4096, n,  768));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 16, 10, false,  768, n, 4096));
+    }
+
     // MXFP4 3 column groups (17-24 columns) and BF16 src1 with few-row MMQ (on Blackwell W4A8 exercises ncg=3)
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_F32,  1000, 21, 4608));
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_BF16, 1000, 13, 2304));
@@ -2199,6 +2261,28 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 512, bs, 2048));
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, true, 2048, bs, 512));
+        }
+    }
+
+    // f32 routers and gates at speculative verification sizes
+    for (int bs : {1, 2, 3, 4, 5, 8}) {
+        for (auto [m, k] : std::initializer_list<std::pair<int64_t, int64_t>>{
+                {1, 2048}, {128, 4096}, {256, 2048}, {60, 2048}, {1024, 2048}, {4096, 4096}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, m, bs, k, {1, 1}, {1, 1}));
+        }
+    }
+
+    // one mat-vec over as many bytes as 8 or 32 of the experts below: what the indexing costs
+    // 512: 300 MB (q4_K), more than the system level cache, so the weights come from DRAM as in a large model
+    for (int64_t n_exp : {8, 32, 512}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,  512*n_exp, 1, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 2048*n_exp, 1,  512, {1, 1}, {1, 1}));
+    }
+
+    // output matrix of a large vocabulary: one row per drafted token, a few per verify step
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+        for (int bs : {1, 4}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 248320, bs, 2048, {1, 1}, {1, 1}));
         }
     }
 

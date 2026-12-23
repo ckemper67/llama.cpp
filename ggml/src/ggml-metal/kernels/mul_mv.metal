@@ -3660,6 +3660,123 @@ kernel void kernel_mul_mv_mxfp4_f32(
     kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
+// LUT MXFP4 mat-vec kernel, the default for MUL_MAT_ID and for large matrices (GGML_METAL_MXFP4_MV_LUT=0 selects the kernel above).
+// A threadgroup table maps a quant byte to the two E2M1 values of its nibbles (as in the NVFP4 LUT kernel). A thread takes 8
+// weights of a block, 8 blocks per simdgroup step, 8 rows per simdgroup. M1 Ultra, 10 of 512 experts, one token: 768 x 4096
+// 67 -> 45 us, 4096 x 768 50 -> 36 us. The sum order differs from the kernel above, so the last float bits can differ.
+
+// one 32-bit piece of a MXFP4 block (8 weights) of NR rows: byte j holds weight j (low nibble) and weight j + 16 (high nibble)
+template<int NR>
+static inline void mxfp4_acc_rows(
+        thread float * sumf,
+        device const block_mxfp4 * xb,
+        const int ns01,
+        const short nr,
+        const short it,
+        const float4 y_lo,
+        const float4 y_hi,
+        threadgroup const half2 * q_lut) {
+    FOR_UNROLL (short row = 0; row < NR; row++) {
+        if (row >= nr) {
+            break;
+        }
+        device const block_mxfp4 & b = xb[row*ns01];
+        // blocks are 17 bytes: the bytes are looked up one by one, so their alignment does not matter
+        const uchar4 q = uchar4(*(device const packed_uchar4 *) (b.qs + 4*it));
+
+        const float acc = (dot(float2(y_lo.x, y_hi.x), float2(q_lut[q.x])) + dot(float2(y_lo.y, y_hi.y), float2(q_lut[q.y])))
+                        + (dot(float2(y_lo.z, y_hi.z), float2(q_lut[q.z])) + dot(float2(y_lo.w, y_hi.w), float2(q_lut[q.w])));
+
+        sumf[row] += e8m0_to_fp32(b.e)*acc;
+    }
+}
+
+template<int NR0, typename args_t>
+void kernel_mul_mv_mxfp4_lut_f32_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+
+    threadgroup half2 * q_lut = (threadgroup half2 *) shmem;
+    for (ushort idx = sgitg*N_SIMDWIDTH + tiisg; idx < 256; idx += NSG*N_SIMDWIDTH) {
+        q_lut[idx] = half2(kvalues_mxfp4_f[idx & 15], kvalues_mxfp4_f[idx >> 4]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int r0 = tgpig.x;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+
+    const int first_row = (r0 * NSG + sgitg) * NR0;
+    // no threadgroup barrier below this point, so whole simdgroups may leave early
+    if (first_row >= args.ne0) {
+        return;
+    }
+    const short nr = min(NR0, args.ne0 - first_row);
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+    const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
+
+    device const block_mxfp4 * x = (device const block_mxfp4 *) (src0 + offset0);
+    device const float       * y = (device const float       *) (src1 + offset1);
+
+    const int nb   = args.ne00/QK_MXFP4;
+    const int ns01 = args.nb01/args.nb00; // this can be larger than nb for permuted src0 tensors
+
+    // 8 weights (4 bytes) per thread, 8 blocks (256 weights) per simdgroup step
+    const short ix = tiisg/4;
+    const short it = tiisg%4;
+
+    float sumf[NR0] = { 0.f };
+
+    device const float * yb = y + ix*QK_MXFP4 + 4*it;
+
+    // see [TAG_MUL_MV_WEIRD]
+    if (nr == NR0) {
+        for (int ib = ix; ib < nb && ib < ns01; ib += 8) {
+            mxfp4_acc_rows<NR0>(sumf, x + ib, ns01, NR0, it, *(device const float4 *) yb, *(device const float4 *) (yb + 16), q_lut);
+            yb += 8 * QK_MXFP4;
+        }
+    } else {
+        for (int ib = ix; ib < nb && ib < ns01; ib += 8) {
+            mxfp4_acc_rows<NR0>(sumf, x + ib, ns01, nr,  it, *(device const float4 *) yb, *(device const float4 *) (yb + 16), q_lut);
+            yb += 8 * QK_MXFP4;
+        }
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+
+    for (short row = 0; row < nr; ++row) {
+        const float sum_all = simd_sum(sumf[row]);
+        if (tiisg == 0) {
+            dst_f32[first_row + row] = sum_all;
+        }
+    }
+}
+
+[[host_name("kernel_mul_mv_mxfp4_f32_lut")]]
+kernel void kernel_mul_mv_mxfp4_f32_lut(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+
+    kernel_mul_mv_mxfp4_lut_f32_impl<N_R0_MXFP4_LUT, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+}
+
 // NVFP4: a 64-weight block holds four 16-weight sub-blocks, each scaled by its own UE4M3 value.
 // a thread handles the two sub-blocks of one half of the block, so 16 blocks per loop iteration
 template<int NR0, typename args_t>
@@ -4466,6 +4583,7 @@ template [[host_name("kernel_mul_mv_id_q5_0_f32")]]    kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_q5_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<mul_vec_q_n_f32_impl<block_q5_1, N_R0_Q5_1>>>;
 
 template [[host_name("kernel_mul_mv_id_mxfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4>>>;
+template [[host_name("kernel_mul_mv_id_mxfp4_f32_lut")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_lut_f32_impl<N_R0_MXFP4_LUT>>>;
 template [[host_name("kernel_mul_mv_id_nvfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_f32_impl<N_R0_NVFP4>>>;
 template [[host_name("kernel_mul_mv_id_nvfp4_f32_alt")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_alt_f32_impl<N_R0_NVFP4_ALT>>>;
 template [[host_name("kernel_mul_mv_id_nvfp4_f32_lut")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_lut_f32_impl<N_R0_NVFP4_LUT>>>;
