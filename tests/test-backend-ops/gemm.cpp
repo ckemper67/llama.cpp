@@ -1208,6 +1208,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(type_a,    GGML_TYPE_F32, 16,  8, 16*256, { 1,  1}, {1, 1}));
     }
 
+    // small f32 matrices (MoE routers and gates) at a few rows: mat-vec per row or few-row MMA, by size
+    for (int n : {2, 3, 4, 5, 8}) {
+        for (int m : {1, 3, 60, 128, 257}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, m, n, 2048, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, n, 2050, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, n,  130, {2, 3}, {2, 1}));
+    }
+
     // Multi-column MMVQ coverage for the Q4_K and IQ4 weight-reuse paths and a Q5_K control.
     for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
         for (int n = 1; n <= 8; ++n) {
@@ -2199,6 +2208,28 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 512, bs, 2048));
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, true, 2048, bs, 512));
+        }
+    }
+
+    // f32 routers and gates at speculative verification sizes
+    for (int bs : {1, 2, 3, 4, 5, 8}) {
+        for (auto [m, k] : std::initializer_list<std::pair<int64_t, int64_t>>{
+                {1, 2048}, {128, 4096}, {256, 2048}, {60, 2048}, {1024, 2048}, {4096, 4096}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, m, bs, k, {1, 1}, {1, 1}));
+        }
+    }
+
+    // one mat-vec over as many bytes as 8 or 32 of the experts below: what the indexing costs
+    // 512: 300 MB (q4_K), more than the system level cache, so the weights come from DRAM as in a large model
+    for (int64_t n_exp : {8, 32, 512}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,  512*n_exp, 1, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 2048*n_exp, 1,  512, {1, 1}, {1, 1}));
+    }
+
+    // output matrix of a large vocabulary: one row per drafted token, a few per verify step
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+        for (int bs : {1, 4}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 248320, bs, 2048, {1, 1}, {1, 1}));
         }
     }
 
