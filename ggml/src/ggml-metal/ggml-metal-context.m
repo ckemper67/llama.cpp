@@ -204,7 +204,8 @@ static struct ggml_metal_prof_ctx * ggml_metal_prof_init(ggml_metal_device_t dev
 
 // before a graph is encoded: remember its size and token count for the samples, and count it. the token count is
 // ne1 of the token embedding lookup (a GET_ROWS of graph input rows) when the graph has it, else ne1 of the first
-// MUL_MAT with a weight (a leaf) as src0, e.g. the first projection (0 if neither exists)
+// MUL_MAT with a weight (a leaf) as src0, e.g. the first projection (0 if neither exists). weights with very short rows
+// do not count: they mix a few streams (hyper-connections) and have one row per embedding element, not per token
 static void ggml_metal_prof_graph_begin(struct ggml_metal_prof_ctx * prof, const struct ggml_cgraph * gf) {
     int32_t n_tokens = -1;
     for (int i = 0; i < gf->n_nodes; ++i) {
@@ -216,7 +217,7 @@ static void ggml_metal_prof_graph_begin(struct ggml_metal_prof_ctx * prof, const
     }
     for (int i = 0; i < gf->n_nodes && n_tokens < 0; ++i) {
         const struct ggml_tensor * t = gf->nodes[i];
-        if (t->op == GGML_OP_MUL_MAT && t->src[0]->op == GGML_OP_NONE && t->src[0]->view_src == NULL) {
+        if (t->op == GGML_OP_MUL_MAT && t->src[0]->op == GGML_OP_NONE && t->src[0]->view_src == NULL && t->src[0]->ne[0] >= 32) {
             n_tokens = (int32_t) t->ne[1];
         }
     }
