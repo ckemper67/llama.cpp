@@ -1,0 +1,63 @@
+{
+  "name": "inkling2-fa-short",
+  "question": "Flash attention with a short KV: 32 workgroups per head (0), as many as the KV needs (1), or one threadgroup of 4 or 8 simdgroups without the reduce step?",
+  "model": "inkling-2-mini",
+  "n_predict": 128,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {
+      "text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."
+    }
+  },
+  "scenarios": [
+    {
+      "name": "old-1",
+      "env": {
+        "KF_FA": "0"
+      }
+    },
+    {
+      "name": "fit-1",
+      "env": {
+        "KF_FA": "1"
+      }
+    },
+    {
+      "name": "one4-1",
+      "env": {
+        "KF_FA": "4"
+      }
+    },
+    {
+      "name": "one8-1",
+      "env": {
+        "KF_FA": "8"
+      }
+    },
+    {
+      "name": "one8-2",
+      "env": {
+        "KF_FA": "8"
+      }
+    },
+    {
+      "name": "one4-2",
+      "env": {
+        "KF_FA": "4"
+      }
+    },
+    {
+      "name": "fit-2",
+      "env": {
+        "KF_FA": "1"
+      }
+    },
+    {
+      "name": "old-2",
+      "env": {
+        "KF_FA": "0"
+      }
+    }
+  ]
+}

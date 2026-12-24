@@ -1,0 +1,26 @@
+{
+  "name": "nemochonk-fa",
+  "question": "Flash attention with a short KV: the tuned configuration (server built with the change) against the baseline (server without)?",
+  "model": "nemochonk-nano",
+  "n_predict": 128,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {
+      "text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."
+    }
+  },
+  "scenarios": [
+    {
+      "name": "drafts"
+    },
+    {
+      "name": "one",
+      "args": {
+        "--spec-type": "none",
+        "--model-draft": null,
+        "--spec-draft-n-max": null
+      }
+    }
+  ]
+}
