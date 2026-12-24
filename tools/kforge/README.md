@@ -53,6 +53,14 @@ A scenario with `"control": true` also runs without tracing, to show what the tr
 Timing every step makes it slower, by different amounts: use the profile to find candidates, and confirm the size of a gain with
 `measure` (Qwen4 expert mat-muls: 47 us in the profile, 38 us in a benchmark with cold weights).
 
+    tools/kforge/kforge.py window --minutes 15 -- tools/kforge/kforge.py sweep --model <gguf> --build <build directory>
+
+`sweep` finds sizes for which the backend picks a slow kernel. It exports the ops of the model, times the matrix products and the
+attention over their sizes (rows, length of the KV cache) and reports each size that is slower than a larger one, or slower than
+the same rows in two parts. The build directory needs `test-export-graph-ops` and `test-backend-ops`; pass the cache types of the
+served model with `--export-args="-ctk q8_0 -ctv q8_0"`. Ops are timed alone, without the fusions of the graph. The findings are
+sorted by the time lost in one op, not by how often a size occurs: 1 row is decode, 2 to 4 rows are drafts, more are short prompts.
+
     tools/kforge/kforge.py window --minutes 2 -- <command>                 # any command with the router down
 
 For kernel sweeps with `test-backend-ops perf` or `llama-roofline`. After the time the command and its children are killed.

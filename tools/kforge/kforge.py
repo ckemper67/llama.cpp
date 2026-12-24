@@ -4,10 +4,12 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import time
 
-from kforge import kernels, measure, router, trace
+from kforge import kernels, measure, router, sweep, trace
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
@@ -37,6 +39,50 @@ def cmd_window(a):
         if rc is None:
             sys.exit("the window is over, the command was stopped")
     sys.exit(rc)
+
+
+def cmd_sweep(a):
+    bin_dir = os.path.join(a.build, "bin")
+    header = os.path.join(a.build, "..", "ggml", "include", "ggml.h")
+    with open(header) as f:
+        text = f.read()
+    names, types = sweep.enum_names(text, "ggml_op"), sweep.enum_names(text, "ggml_type")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = a.ops
+        if not path:
+            path = os.path.join(tmp, "ops.txt")
+            cmd = [os.path.join(bin_dir, "test-export-graph-ops"), "-m", a.model, "-c", str(a.ctx), "-fa", "on", "-o", path, *a.export_args.split()]
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if r.returncode != 0:
+                sys.exit(f"the export failed: {' '.join(cmd)}\n{r.stdout[-2000:]}")
+        with open(path) as f:
+            ops = [sweep.parse(line) for line in f if line.strip()]
+        if a.only:
+            ops = [o for o in ops if names.get(o.op) in a.only]
+        print(f"{len(ops)} ops, {sum(names.get(o.op) in sweep.AXES for o in ops)} of a kind that is swept", flush=True)
+
+        def run(batch):
+            case_path = os.path.join(tmp, "cases.txt")
+            with open(case_path, "w") as f:
+                f.writelines(sweep.serialize(o, f"c{i}") + "\n" for i, o in enumerate(batch))
+            cmd = [os.path.join(bin_dir, "test-backend-ops"), "perf", "-b", a.backend, "--test-file", case_path, "--output", "sql"]
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            times = sweep.read_times(r.stdout)
+            if r.returncode != 0:
+                print(f"NOTE: test-backend-ops ended with {r.returncode} after {len(times)} of {len(batch)} cases: {r.stderr[-300:]}", flush=True)
+            return [times.get(f"c{i}") for i in range(len(batch))]
+
+        if a.dry_run:
+            curves = sweep.cases(ops, names)
+            for (o, axis), sizes in curves.items():
+                print(f"{names[o.op]} {sweep.label(o, types)}: {axis} {list(sizes)}")
+            print(f"{len(curves)} curves")
+            return
+        results = sweep.sweep(ops, names, run, a.tol, log=lambda s: print(s, flush=True))
+        if not any(times for _, times, _ in results):
+            sys.exit("nothing was timed")
+        print(sweep.format_report(results, names, types))
 
 
 def cmd_measure(a):
@@ -130,6 +176,19 @@ def main():
     m.add_argument("--force", action="store_true", help="measure although other processes are busy")
     m.add_argument("--tolerate", nargs="+", default=[], metavar="NAME", help="processes that may be busy, recorded with the results")
     m.set_defaults(func=cmd_measure)
+
+    s = sub.add_parser("sweep", help="find sizes for which the backend picks a slow kernel (needs an idle GPU: run it in a window)")
+    src = s.add_mutually_exclusive_group(required=True)
+    src.add_argument("--model", help="GGUF file, its ops are exported first")
+    src.add_argument("--ops", metavar="FILE", help="ops written by test-export-graph-ops of the same build")
+    s.add_argument("--build", required=True, help="build directory with test-backend-ops and test-export-graph-ops")
+    s.add_argument("--ctx", type=int, default=16384)
+    s.add_argument("--export-args", default="", help='more arguments for the export, such as "-ctk q8_0 -ctv q8_0"')
+    s.add_argument("--only", nargs="+", metavar="OP", help="such as FLASH_ATTN_EXT")
+    s.add_argument("--backend", default="MTL0")
+    s.add_argument("--tol", type=float, default=0.10, help="smallest relative difference that counts (default: 0.10)")
+    s.add_argument("--dry-run", action="store_true", help="print the curves, time nothing")
+    s.set_defaults(func=cmd_sweep)
 
     w = sub.add_parser("window", help="run a command while the router is down")
     w.add_argument("--minutes", type=float, required=True, help="the command is killed after this time")
