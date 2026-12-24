@@ -3035,13 +3035,30 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     }
     const bool fuse_silu = !fuse_add && n_fuse > 1;
 
+    // or it mixes the hyper-connection streams with the outputs as their gates
+    if (n_fuse == 1) {
+        n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_HC_PRE);
+    }
+    const bool fuse_mix = !fuse_add && !fuse_silu && n_fuse > 1;
+    const int  n_mix    = fuse_mix ? ctx->node(idx + 1)->src[0]->ne[0] : 0;
+
+    if (fuse_mix) {
+        dst = ctx->node(idx + 1);
+        res = dst->src[0];
+        act = dst;
+
+        args_act.scale = ggml_get_op_params_f32(dst, 0);
+    }
+
     if (fuse_silu) {
         dst = ctx->node(idx + 1);
         act = ctx->node(idx + 2);
 
         args_act.scale = ggml_get_op_params_f32(dst, 0);
         args_act.n_act = act->ne[0];
+    }
 
+    if (fuse_silu || fuse_mix) {
         // the encode loop checked the mat-mul only
         for (int i = 1; i < n_fuse; ++i) {
             if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
@@ -3052,7 +3069,7 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
         }
     }
 
-    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(lib, op, fuse_add, fuse_silu);
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(lib, op, fuse_add, fuse_silu, n_mix);
 
     ggml_metal_kargs_mul_mv_ext args = {
         /*.ne00  =*/ ne00,
@@ -3089,7 +3106,9 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     const int rows0 = pipeline.nr0;
     const int rows1 = pipeline.nr1;
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + rows0 - 1)/rows0, (ne11 + rows1 - 1)/rows1, ne12*ne13, 32, pipeline.nsg, 1);
+    const int n_tg0 = fuse_mix ? n_mix/8 : (ne01 + rows0 - 1)/rows0;
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, n_tg0, (ne11 + rows1 - 1)/rows1, ne12*ne13, 32, pipeline.nsg, 1);
 
     return n_fuse;
 }
@@ -3391,7 +3410,8 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     if (props_dev->has_simdgroup_mm && ctx->use_fusion()) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
-        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MUL_MAT_SCALE_SILU) {
+        if (fusion && (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MUL_MAT_SCALE_SILU ||
+                       ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MUL_MAT_HC_PRE)) {
             return ggml_metal_op_mul_mat_mma(ctx, idx);
         }
     }

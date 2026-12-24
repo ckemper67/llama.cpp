@@ -324,6 +324,11 @@ static bool ggml_metal_fusion_check_gdn_cache(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
+    // GGML_METAL_NO_GDN_FUSE=1 (measurement): disable this fusion to isolate the cost of the GDN state write-through
+    static const bool no_gdn_fuse = getenv("GGML_METAL_NO_GDN_FUSE") != nullptr;
+    if (no_gdn_fuse) {
+        return false;
+    }
     GGML_UNUSED(fusion);
     GGML_UNUSED(gf);
     GGML_UNUSED(node_idxs);
@@ -1516,6 +1521,71 @@ static bool ggml_metal_fusion_check_mul_mat_scale_silu(
         !ggml_metal_fusion_overlap(silu, mm->src[0]) && !ggml_metal_fusion_overlap(silu, mm->src[1]);
 }
 
+// MUL_MAT + gated DSV4_HC_PRE: the mat-mul makes the gates of the 4 hyper-connection streams, the op mixes the streams with
+// them. The few-row MMA store has the gates of all streams for the same 8 outputs and writes the mix; the gates are elided and
+// must have no other use. One dispatch in place of two dependent ones. Not packed for the graph optimizer (STRUCTURAL).
+static bool ggml_metal_fusion_check_mul_mat_hc_pre(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return false;
+    }
+
+    // GGML_METAL_FUSION_MUL_MAT_HC_PRE=0 disables (A/B)
+    static const bool enabled = !(getenv("GGML_METAL_FUSION_MUL_MAT_HC_PRE") && atoi(getenv("GGML_METAL_FUSION_MUL_MAT_HC_PRE")) == 0);
+    if (!enabled) {
+        return false;
+    }
+
+    const ggml_tensor * mm  = nodes[0];
+    const ggml_tensor * mix = nodes[1];
+    const ggml_tensor * x   = mix->src[0];
+    const ggml_tensor * g   = mix->src[1];
+
+    const int64_t n_embd = x->ne[0];
+
+    if (ggml_get_op_params_i32(mix, 1) == 0 || ggml_get_src_scale(mm, 0) != nullptr || ggml_get_src_scale(mm, 1) != nullptr) {
+        return false;
+    }
+
+    // the gates are a view of the whole mat-mul result
+    if (g->view_src != mm || g->view_offs != 0 || !ggml_is_contiguous(g) || !ggml_is_contiguous(mm) ||
+        ggml_nelements(g) != ggml_nelements(mm) || mm->ne[2] != 1 || mm->ne[3] != 1) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || mix->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(mix) || x->ne[3] != 1 || !ggml_are_same_shape(x, g) ||
+        x->ne[1] != GGML_METAL_MMA_MIX_STREAMS || n_embd % 8 != 0 ||
+        mm->ne[0] != n_embd*x->ne[1] || mm->ne[1] != x->ne[2]) {
+        return false;
+    }
+
+    // the gates are used by that view only, and the view by the mix only
+    const int i_mm = node_idxs[idx + 0];
+    if ((mm->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(gf, i_mm) != 1) {
+        return false;
+    }
+    int i_view = -1;
+    for (int i = i_mm + 1; i < node_idxs[idx + 1]; i++) {
+        if (gf->nodes[i] == g) {
+            i_view = i;
+        }
+    }
+    if (i_view < 0 || (g->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(gf, i_view) != 1) {
+        return false;
+    }
+
+    // written while the inputs are still read; the mix op itself may run in place, the fused kernel may not
+    return ggml_metal_op_mul_mat_can_mma(mm) && mix->data && x->data && mm->src[0]->data && mm->src[1]->data &&
+        !ggml_metal_fusion_overlap(mix, x) && !ggml_metal_fusion_overlap(mix, mm->src[0]) && !ggml_metal_fusion_overlap(mix, mm->src[1]);
+}
+
 // MUL_MAT + CONT where the CONT copies a view of the mat-mul that has the mat-mul's own memory layout (DSV4 decode:
 // the permute of attn_wo_a moves a size-1 dimension): the mat-vec writes straight into the CONT's buffer. The graph
 // keeps the CONT, so every batch size has the same nodes and allocation; only the encoder skips the copy. The view
@@ -1758,6 +1828,7 @@ static const std::vector<ggml_op> ops_unary_chain_3 = { GGML_OP_SCALE, GGML_OP_U
 static const std::vector<ggml_op> ops_unary_chain_2 = { GGML_OP_UNARY, GGML_OP_SQR };
 
 static const std::vector<ggml_op> ops_mul_mat_add  = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_mul_mat_hc_pre = { GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE };
 static const std::vector<ggml_op> ops_mul_mat_scale_silu = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_mul_mat_cont = { GGML_OP_MUL_MAT, GGML_OP_CONT };
 
@@ -1835,6 +1906,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_MUL_MAT_ADD,  ops_mul_mat_add,  {}, false, ggml_metal_fusion_check_mul_mat_add },
     { GGML_METAL_FUSION_MUL_MAT_CONT, ops_mul_mat_cont, {}, true,  ggml_metal_fusion_check_mul_mat_cont },
+    { GGML_METAL_FUSION_MUL_MAT_HC_PRE, ops_mul_mat_hc_pre, {}, true, ggml_metal_fusion_check_mul_mat_hc_pre },
     { GGML_METAL_FUSION_MUL_MAT_SCALE_SILU, ops_mul_mat_scale_silu, {1}, true, ggml_metal_fusion_check_mul_mat_scale_silu },
 
     // the mat-vecs are independent (not a chain) and every node is an output: unsafe, the check is the sole validator

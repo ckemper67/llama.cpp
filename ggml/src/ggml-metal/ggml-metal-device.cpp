@@ -1000,19 +1000,26 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor 
 }
 
 // the pipeline for the tiling, with fewer simdgroups when the device cannot run that many threads
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(ggml_metal_library_t lib, const ggml_tensor * op, bool add, bool silu) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(ggml_metal_library_t lib, const ggml_tensor * op, bool add, bool silu, int mix) {
     ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op);
+    if (mix > 0) {
+        // a tile per stream; the threadgroup memory holds them all
+        tiling.nt  = GGML_METAL_MMA_MIX_STREAMS;
+        while (tiling.nsg > 1 && ggml_metal_mul_mv_mma_smem(tiling.nsg, tiling.nt, tiling.rt, op->src[0]->type == GGML_TYPE_F8_E4M3) > (size_t) GGML_METAL_MMA_SMEM_MAX) {
+            tiling.nsg /= 2;
+        }
+    }
 
-    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add, silu);
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add, silu, mix);
     while (tiling.nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < tiling.nsg*32) {
         tiling.nsg /= 2;
-        pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add, silu);
+        pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add, silu, mix);
     }
 
     return pipeline;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add, bool silu) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add, bool silu, int mix) {
     char base[256];
     char name[256];
 
@@ -1028,7 +1035,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
     const int ne00 = ggml_metal_mul_mv_mma_kind(tsrc0, rt) != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
 
     snprintf(base, 256, "kernel_mul_mv_mma_%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), ggml_type_name(tsrc1), nt, rt);
-    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d_silu=%d", base, nsg, ne12, r2, r3, ne00, add, silu);
+    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d_silu=%d_mix=%d", base, nsg, ne12, r2, r3, ne00, add, silu, mix);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1041,6 +1048,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
         ggml_metal_cv_set_int16(cv, (int16_t) r3,   FC_MUL_MV_MMA + 3);
         ggml_metal_cv_set_bool (cv, add,            FC_MUL_MV_MMA + 5);
         ggml_metal_cv_set_bool (cv, silu,           FC_MUL_MV_MMA + 6);
+        ggml_metal_cv_set_int32(cv, mix,            FC_MUL_MV_MMA + 7);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
