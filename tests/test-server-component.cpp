@@ -697,6 +697,330 @@ static void test_server_prompt_cache_disk_extras(testing & t) {
     fs::remove_all(dir);
 }
 
+// the states made with a per-request lora config get their own compat id
+static void test_server_prompt_cache_disk_lora(testing & t) {
+    namespace fs = std::filesystem;
+
+    const size_t n_tok = 138;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-server-cache-disk-lora-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    const std::string compat = "0123456789abcdef";
+
+    // no adapter object: lora_should_clear_cache() reads the alora tokens of an enabled adapter
+    auto make_lora = [](std::vector<float> scales) {
+        std::vector<common_adapter_lora_info> res;
+        for (float scale : scales) {
+            common_adapter_lora_info info;
+            info.scale = scale;
+            info.ptr   = nullptr;
+            res.push_back(info);
+        }
+        return res;
+    };
+
+    const auto lora_start = make_lora({ 1.0f, 0.0f });
+    const auto lora_x     = make_lora({ 0.5f, 0.0f });
+    const auto lora_y     = make_lora({ 0.5f, 1.0f });
+
+    auto make_state = [&](size_t n, llama_token last, const std::vector<common_adapter_lora_info> & lora) {
+        auto res = make_cache_state(n, last, 1000);
+        res.prompt.lora = lora;
+        return res;
+    };
+
+    auto new_disk = [&]() {
+        auto res = std::make_unique<server_prompt_cache_disk>(dir.string(), compat, 0, false);
+        res->lora = lora_start;
+        return res;
+    };
+
+    {
+        auto disk = new_disk();
+        const std::string compat_x = disk->compat_of(lora_x);
+        t.assert_equal("compat, startup config", compat, disk->compat_of(lora_start));
+        t.assert_equal("compat, startup config with -0.0", compat, disk->compat_of(make_lora({ 1.0f, -0.0f })));
+        t.assert_true("compat, other scale", compat_x != compat && compat_x.size() == 16 &&
+                compat_x.find_first_not_of("0123456789abcdef") == std::string::npos);
+        t.assert_true("compat, other scales", disk->compat_of(lora_y) != compat_x && disk->compat_of(lora_y) != compat);
+        t.assert_equal("compat, -0.0 is 0.0", compat_x, disk->compat_of(make_lora({ 0.5f, -0.0f })));
+        t.assert_equal("compat, same config", compat_x, disk->compat_of(lora_x));
+        t.assert_true("compat, other adapters", disk->compat_of(make_lora({ 0.5f })).empty());
+
+        // the file name keeps the form of the startup config, another server sees a file of another compat id
+        t.assert_true("save, other config", disk->save(make_state(n_tok, 1, lora_x)));
+        t.assert_equal("save, other config, files", (size_t) 1, disk->get_entries().size());
+        t.assert_true("save, other config, name", string_starts_with(disk->get_entries().front().name, compat_x + "-"));
+        t.assert_equal("save, other config, no lora skip", (uint64_t) 0, disk->get_stats().n_skips_lora);
+        t.assert_true("save, other config, again", disk->save(make_state(n_tok, 1, lora_x)));
+        t.assert_equal("save, other config, one file", (size_t) 1, disk->get_entries().size());
+
+        t.assert_true("save, unknown adapters", !disk->save(make_state(n_tok, 2, make_lora({ 0.5f }))));
+        t.assert_equal("save, unknown adapters, lora skip", (uint64_t) 1, disk->get_stats().n_skips_lora);
+    }
+
+    {
+        // after a restart: only the files of the startup config are read
+        auto disk = new_disk();
+        t.assert_true("restart, file not read", disk->get_entries().front().tokens.empty());
+
+        const auto request = make_state(n_tok + 20, 9, lora_x);
+        server_prompt_cache_state loaded;
+        t.assert_true("restart, startup config", !disk->load(request.prompt.tokens, 0, 100000, loaded));
+        t.assert_true("restart, other config", !disk->load(request.prompt.tokens, 0, 100000, loaded, -1.0f, &lora_y));
+        t.assert_true("restart, other config, no read", disk->get_stats().n_loads == 0);
+
+        // the files of a config that is seen for the first time are read
+        t.assert_true("restart, has_better", disk->has_better(request.prompt.tokens, 0, 100000, -1.0f, &lora_x));
+        t.assert_true("restart, load", disk->load(request.prompt.tokens, 0, 100000, loaded, -1.0f, &lora_x));
+        t.assert_equal("restart, tokens", n_tok - 1, loaded.prompt.tokens.get_common_prefix(request.prompt.tokens));
+        t.assert_true("restart, lora of the state", are_lora_equal(loaded.prompt.lora, lora_x));
+    }
+
+    {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        auto disk = new_disk();
+
+        // the same tokens with two configs are two files, a longer prompt only replaces the prefix of its own config
+        const auto start = make_state(n_tok, 1, lora_start);
+        t.assert_true("both, save startup", disk->save(start));
+        auto longer_x = make_state(n_tok, 1, lora_x);
+        for (int i = 0; i < 5; i++) {
+            longer_x.prompt.tokens.push_back(3);
+        }
+        t.assert_true("both, save longer other", disk->save(longer_x));
+        t.assert_equal("both, startup prefix kept", (size_t) 2, disk->get_entries().size());
+
+        auto longer_start = make_state(n_tok, 1, lora_start);
+        for (int i = 0; i < 10; i++) {
+            longer_start.prompt.tokens.push_back(3);
+        }
+        t.assert_true("both, save longer startup", disk->save(longer_start));
+        t.assert_equal("both, startup prefix replaced", (size_t) 2, disk->get_entries().size());
+
+        // each config finds its own state, also when the other one shares more tokens
+        server_prompt_cache_state loaded;
+        t.assert_true("both, load startup", disk->load(longer_x.prompt.tokens, 0, 100000, loaded));
+        t.assert_equal("both, startup state", n_tok + 10, loaded.prompt.tokens.size());
+        t.assert_true("both, startup lora", are_lora_equal(loaded.prompt.lora, lora_start));
+
+        auto request_x = longer_start.prompt.tokens.clone();
+        request_x.push_back(4);
+        t.assert_true("both, load other", disk->load(request_x, 0, 100000, loaded, -1.0f, &lora_x));
+        t.assert_equal("both, other state", n_tok + 5, loaded.prompt.tokens.size());
+        t.assert_true("both, other lora", are_lora_equal(loaded.prompt.lora, lora_x));
+        t.assert_true("both, load startup by config", disk->load(request_x, 0, 100000, loaded, -1.0f, &lora_start));
+        t.assert_equal("both, startup state by config", n_tok + 10, loaded.prompt.tokens.size());
+        t.assert_true("both, no state of a third config", !disk->load(request_x, 0, 100000, loaded, -1.0f, &lora_y));
+        t.assert_true("both, has_better, third config", !disk->has_better(request_x, 0, 100000, -1.0f, &lora_y));
+    }
+
+    {
+        // the prompt cache gives the config of the task to the disk and keeps the one of the loaded state
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        server_prompt_cache cache(0, 0);
+        cache.disk = new_disk();
+        t.assert_true("cache, save other config", cache.disk->save(make_state(n_tok, 1, lora_x)));
+
+        auto request = make_state(n_tok, 1, lora_x).prompt.tokens.clone();
+        request.push_back(5);
+
+        server_prompt empty;
+        t.assert_true("cache, has_better, startup config", !cache.has_better(empty, request, lora_start, 100000));
+        t.assert_true("cache, has_better, same config", cache.has_better(empty, request, lora_x, 100000));
+        t.assert_true("cache, find, other config", !cache.disk->has_better(request, 0, 100000, -1.0f, &lora_y));
+    }
+
+    {
+        // the configs come from the clients: only the files of the most recent ones are in the index
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        auto disk = new_disk();
+        disk->n_lora_configs_max = 2;
+
+        auto n_indexed = [&]() {
+            return (size_t) std::count_if(disk->get_entries().begin(), disk->get_entries().end(), [](const auto & e) { return !e.tokens.empty(); });
+        };
+
+        const std::vector<std::vector<common_adapter_lora_info>> configs = {
+            make_lora({ 0.1f, 0.0f }), make_lora({ 0.2f, 0.0f }), make_lora({ 0.3f, 0.0f }),
+        };
+        t.assert_true("cap, save startup", disk->save(make_state(n_tok, 1, lora_start)));
+        for (size_t i = 0; i < configs.size(); i++) {
+            t.assert_true("cap, save", disk->save(make_state(n_tok, 1, configs[i])));
+        }
+        t.assert_equal("cap, files", (size_t) 4, disk->get_entries().size());
+        t.assert_equal("cap, startup and two configs indexed", (size_t) 3, n_indexed());
+
+        // the dropped config is read again when it comes back, the least recently used one is dropped in its place
+        const auto request = make_state(n_tok, 1, lora_start).prompt.tokens;
+        server_prompt_cache_state loaded;
+        t.assert_true("cap, dropped config, load", disk->load(request, 0, 100000, loaded, -1.0f, &configs[0]));
+        t.assert_true("cap, dropped config, lora", are_lora_equal(loaded.prompt.lora, configs[0]));
+        t.assert_equal("cap, still two configs indexed", (size_t) 3, n_indexed());
+        t.assert_true("cap, startup config", disk->load(request, 0, 100000, loaded));
+        t.assert_true("cap, startup lora", are_lora_equal(loaded.prompt.lora, lora_start));
+
+        // a config that is used stays, configs[1] is now the least recently used one
+        t.assert_true("cap, recent config", disk->has_better(request, 0, 100000, -1.0f, &configs[2]));
+        t.assert_true("cap, other dropped config", disk->has_better(request, 0, 100000, -1.0f, &configs[1]));
+        t.assert_equal("cap, two configs indexed", (size_t) 3, n_indexed());
+        t.assert_true("cap, files kept", disk->get_entries().size() == 4);
+
+        auto is_indexed = [&](const std::vector<common_adapter_lora_info> & cfg) {
+            const std::string prefix = disk->compat_of(cfg) + "-";
+            for (const auto & e : disk->get_entries()) {
+                if (string_starts_with(e.name, prefix)) {
+                    return !e.tokens.empty();
+                }
+            }
+            return false;
+        };
+        t.assert_true("cap, least recently used dropped", !is_indexed(configs[0]));
+        t.assert_true("cap, recently used kept", is_indexed(configs[2]) && is_indexed(configs[1]));
+    }
+
+    fs::remove_all(dir);
+}
+
+// a prompt that extends a saved prompt by fewer than min_step tokens is not saved
+static void test_server_prompt_cache_disk_min_step(testing & t) {
+    namespace fs = std::filesystem;
+
+    const size_t n_tok = 138;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-server-cache-disk-step-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    const std::string compat = "0123456789abcdef";
+    const auto        state  = make_cache_state(n_tok, 1, 1000);
+
+    auto extend = [&](size_t n_more) {
+        auto res = make_cache_state(n_tok, 1, 1000);
+        for (size_t i = 0; i < n_more; i++) {
+            res.prompt.tokens.push_back(3);
+        }
+        return res;
+    };
+
+    {
+        common_params params;
+        t.assert_equal("default min step", 2048, params.cache_disk_min_step);
+    }
+
+    {
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        disk.min_step = 10;
+        t.assert_true("save first", disk.save(state));
+        const std::string name_first = disk.get_entries().front().name;
+
+        t.assert_true("short step, not saved", !disk.save(extend(9)));
+        t.assert_equal("short step, skips", (uint64_t) 1, disk.get_stats().n_skips_min_step);
+        t.assert_equal("short step, one file", (size_t) 1, disk.get_entries().size());
+        t.assert_equal("short step, prefix kept", name_first, disk.get_entries().front().name);
+        t.assert_true("short step, can_save", !disk.can_save(extend(9).prompt, 1000, 3));
+        t.assert_equal("short step, skips of can_save", (uint64_t) 2, disk.get_stats().n_skips_min_step);
+
+        // the same prompt again is not a step
+        t.assert_true("same prompt", disk.save(state));
+        t.assert_equal("same prompt, no skip", (uint64_t) 2, disk.get_stats().n_skips_min_step);
+
+        // a prompt that is not an extension is saved
+        t.assert_true("other prompt", disk.save(make_cache_state(n_tok + 3, 2, 1000)));
+        t.assert_equal("other prompt, files", (size_t) 2, disk.get_entries().size());
+
+        // a prompt that is a prefix of a saved one is saved, as without min_step
+        auto shorter = make_cache_state(n_tok, 1, 1000);
+        shorter.prompt.tokens.keep_first(n_tok - 5);
+        t.assert_true("prefix of a saved prompt", disk.save(shorter));
+        t.assert_equal("prefix of a saved prompt, files", (size_t) 3, disk.get_entries().size());
+        t.assert_equal("no other skips", (uint64_t) 2, disk.get_stats().n_skips_min_step);
+
+        // one saved prefix within the step is enough: n_tok + 9 extends the prefix of n_tok - 5 tokens by 14
+        t.assert_true("step of the longest prefix", !disk.save(extend(9)));
+        t.assert_equal("step of the longest prefix, skips", (uint64_t) 3, disk.get_stats().n_skips_min_step);
+
+        t.assert_true("long step, saved", disk.save(extend(10)));
+        t.assert_equal("long step, prefixes removed", (size_t) 2, disk.get_entries().size());
+        t.assert_equal("long step, newest", n_tok + 10, disk.get_entries().back().tokens.size());
+
+        disk.min_step = 0;
+        t.assert_true("min step 0, saved", disk.save(extend(11)));
+        t.assert_equal("min step 0, prefix removed", (size_t) 2, disk.get_entries().size());
+        t.assert_equal("min step 0, newest", n_tok + 11, disk.get_entries().back().tokens.size());
+        t.assert_equal("min step 0, no skip", (uint64_t) 3, disk.get_stats().n_skips_min_step);
+    }
+
+    {
+        // a prompt of another lora config is not a step
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        common_adapter_lora_info info;
+        info.scale = 1.0f;
+        info.ptr   = nullptr;
+
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        disk.lora     = { info };
+        disk.min_step = 10;
+
+        auto start = make_cache_state(n_tok, 1, 1000);
+        start.prompt.lora = disk.lora;
+        t.assert_true("lora, save startup", disk.save(start));
+
+        auto other = extend(5);
+        other.prompt.lora = disk.lora;
+        other.prompt.lora[0].scale = 0.5f;
+        t.assert_true("lora, other config saved", disk.save(other));
+        t.assert_equal("lora, files", (size_t) 2, disk.get_entries().size());
+        t.assert_equal("lora, no skip", (uint64_t) 0, disk.get_stats().n_skips_min_step);
+
+        auto other_more = extend(9);
+        other_more.prompt.lora = other.prompt.lora;
+        t.assert_true("lora, step of the same config", !disk.save(other_more));
+        t.assert_equal("lora, skip", (uint64_t) 1, disk.get_stats().n_skips_min_step);
+    }
+
+    {
+        // a state that is too large for the RAM cache is not extracted
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        server_prompt_cache cache(1, 0);
+        cache.limit_size = 500;
+        cache.disk = std::make_unique<server_prompt_cache_disk>(dir.string(), compat, 0, false);
+        cache.disk->get_memory_available = []() { return (size_t) 0; };
+        cache.disk->min_step = 10;
+
+        int n_get = 0;
+        auto get_data = [&](server_prompt_data & data) {
+            n_get++;
+            std::fill(data.main.begin(), data.main.end(), (uint8_t) 42);
+            return true;
+        };
+
+        t.assert_true("direct, saved", cache.save_to_disk_direct(state.prompt, 1000, 3, get_data));
+        t.assert_true("direct, short step", !cache.save_to_disk_direct(extend(9).prompt, 1000, 3, get_data));
+        t.assert_equal("direct, short step, not extracted", 1, n_get);
+        t.assert_equal("direct, short step, skips", (uint64_t) 1, cache.disk->get_stats().n_skips_min_step);
+        t.assert_true("direct, long step", cache.save_to_disk_direct(extend(10).prompt, 1000, 3, get_data));
+        t.assert_equal("direct, long step, extracted", 2, n_get);
+    }
+
+    {
+        server_task_result_metrics res;
+        res.cache_disk.n_skips_min_step = 7;
+        const std::string text = res.to_metrics();
+        t.assert_true("metrics, min_step", text.find("llamacpp:prompt_cache_disk_skips_total{reason=\"min_step\"} 7\n") != std::string::npos);
+    }
+
+    fs::remove_all(dir);
+}
+
 static void test_server_tokens(testing & t) {
     t.test("basic",         test_server_tokens_basic);
     t.test("pos",           test_server_tokens_pos);
@@ -2028,6 +2352,8 @@ int main(int argc, char ** argv) {
     t.test("server_slot_sched",               test_server_slot_sched);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
     t.test("server_prompt_cache_disk_extras", test_server_prompt_cache_disk_extras);
+    t.test("server_prompt_cache_disk_lora",   test_server_prompt_cache_disk_lora);
+    t.test("server_prompt_cache_disk_min_step", test_server_prompt_cache_disk_min_step);
     t.test("utf8",                            test_utf8);
     t.test("sse",                             test_sse);
     t.test("json_helpers",                    test_json_helpers);
