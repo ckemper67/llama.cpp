@@ -242,7 +242,8 @@ void init_tensor_kq_mask_sparse(ggml_tensor * tensor, int64_t n_kv_max) {
     std::mt19937 gen(0x5A17);
     for (int64_t row = 0; row < nrows; ++row) {
         std::shuffle(order.begin(), order.end(), gen);
-        const int64_t count = n_kv_max - row % std::min<int64_t>(n_kv_max, 17);
+        int64_t count = n_kv_max - row % std::min<int64_t>(n_kv_max, 17);
+        if (getenv("TEST_FA_SPARSE_COUNT")) { count = std::min<int64_t>(count, atoi(getenv("TEST_FA_SPARSE_COUNT"))); } // diagnostic: fewer live keys than n_kv_max
         std::sort(order.begin(), order.begin() + count);
         for (int64_t i = 0; i < count; ++i) {
             data_f32[row*ne0 + order[i]] = -0.03125f * (1 + (i + row) % 7);
@@ -1365,6 +1366,9 @@ test_status_t test_case::eval(ggml_backend_t backend1,
         }
 
         double err = ud->tc->err(f1.data(), f2.data(), f1.size());
+        if (getenv("TEST_PRINT_ERR")) { // diagnostic: print every error, not only failures
+            printf("[err %s = %.3e] ", t1->name, err);
+        }
         if (err > ud->tc->max_err(ud->backend1)) {
             printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
             //for (int i = 0; i < (int) f1.size(); i++) {
