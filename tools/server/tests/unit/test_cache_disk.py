@@ -57,6 +57,7 @@ def create_server_preset(preset):
     server.server_metrics = True
     server.cache_disk = cache_dir
     server.cache_disk_min_tokens = 0
+    server.cache_disk_min_size = 0
     server.share_console = True
     fd, server.log_path = tempfile.mkstemp(suffix=".log")
     os.close(fd)
@@ -135,6 +136,19 @@ def test_cache_disk_min_tokens():
     assert len(cache_files()) == 0
 
 
+def test_cache_disk_min_size():
+    # the state of the long prompt is between 1 and 2 MiB, too large for the RAM cache and too small for the disk
+    server.cache_ram = 1
+    server.n_ctx = 2048
+    server.cache_disk_min_size = 2
+    server.start()
+    process_prompt(PROMPT_A * 9)
+    process_prompt(PROMPT_B)
+    assert get_metric('skips_total{reason="min_size"}') == 1
+    server.stop()
+    assert len(cache_files()) == 0
+
+
 def test_cache_disk_no_match():
     server.start()
     process_prompt(PROMPT_A)
@@ -181,6 +195,22 @@ def test_cache_disk_ram_eviction():
     assert get_metric("loads_total") == 0
 
 
+def test_cache_disk_larger_than_ram_cache():
+    # the state is too large for the RAM cache, it goes to the disk directly
+    server.cache_ram = 1
+    server.n_ctx = 2048
+    server.start()
+    process_prompt(PROMPT_A * 9)
+    process_prompt(PROMPT_B)
+    assert len(cache_files()) == 1
+    assert get_metric("saves_total") == 1
+    assert get_metric('skips_total{reason="memory"}') == 0
+
+    timings = process_prompt(PROMPT_A * 9 + [7, 8, 9])
+    assert timings["cache_n"] == len(PROMPT_A) * 9
+    assert get_metric("loads_total") == 1
+
+
 def test_cache_disk_skip_metrics():
     server.cache_ram = 2
     server.n_ctx = 2048
@@ -219,6 +249,7 @@ def test_cache_disk_shared_dir():
     other.n_ctx = 512
     other.cache_disk = cache_dir
     other.cache_disk_min_tokens = 0
+    other.cache_disk_min_size = 0
     other.share_console = True
 
     server.start()

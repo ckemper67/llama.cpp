@@ -1753,6 +1753,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-disk-min-size"}, "N",
+        string_format("minimum size in MiB of a prompt state to be saved to the disk prompt cache, smaller states are faster to process again than to load (default: %d, 0 - no minimum)", params.cache_disk_min_size_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-disk-min-size must be non-negative");
+            }
+            params.cache_disk_min_size_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MIN_SIZE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",

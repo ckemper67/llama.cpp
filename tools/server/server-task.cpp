@@ -1801,7 +1801,9 @@ std::string server_task_result_metrics::to_metrics() {
                << "# TYPE llamacpp:prompt_cache_disk_skips_total counter\n"
                << "llamacpp:prompt_cache_disk_skips_total{reason=\"lora\"} "       << cache_disk.n_skips_lora       << "\n"
                << "llamacpp:prompt_cache_disk_skips_total{reason=\"min_tokens\"} " << cache_disk.n_skips_min_tokens << "\n"
-               << "llamacpp:prompt_cache_disk_skips_total{reason=\"quota\"} "      << cache_disk.n_skips_quota      << "\n";
+               << "llamacpp:prompt_cache_disk_skips_total{reason=\"quota\"} "      << cache_disk.n_skips_quota      << "\n"
+               << "llamacpp:prompt_cache_disk_skips_total{reason=\"min_size\"} "   << cache_disk.n_skips_min_size   << "\n"
+               << "llamacpp:prompt_cache_disk_skips_total{reason=\"memory\"} "     << cache_disk.n_skips_memory     << "\n";
 
     // labeled counter: one time series per draft position
     if (!metrics.n_accepted_per_pos.empty()) {
