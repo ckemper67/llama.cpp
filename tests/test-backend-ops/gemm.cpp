@@ -100,6 +100,23 @@ struct test_mul_mat : public test_case {
         return max_nmse_err();
     }
 
+    // the CPU backend quantizes src1 for a quantized src0. its rounding error does not shrink with the output, so when all of
+    // a few outputs happen to be close to 0, the error relative to them is large. compare with the size that the outputs of
+    // uniform random inputs in [-1, 1] have on average instead: k products with a mean square of 1/3 * 1/3
+    double err(const float * a, const float * b, size_t n_out) override {
+        if (n_out > 16 || o != 1 || !ggml_is_quantized(type_a) || ggml_needs_scale(type_a) || scale_gran != 0) {
+            return nmse(a, b, n_out);
+        }
+        double sum_sq_diff = 0.0;
+        double sum_sq      = 0.0;
+        for (size_t i = 0; i < n_out; ++i) {
+            const double diff = (double) a[i] - b[i];
+            sum_sq_diff += diff * diff;
+            sum_sq      += (double) a[i] * a[i];
+        }
+        return sum_sq_diff / std::max(sum_sq, n_out * k / 9.0);
+    }
+
     int64_t grad_nmax() override {
         return 20000;
     }
