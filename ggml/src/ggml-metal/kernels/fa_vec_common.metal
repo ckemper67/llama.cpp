@@ -1,3 +1,8 @@
+// for the loops over quantized K/V blocks. fully unrolled, the compiler loads all blocks up front, runs out of registers for
+// heads of 256 and more and spills to memory (q8_0, heads of 256: 343 stack accesses, up to 5x slower on M1 Ultra). not
+// unrolled at all, the loads wait for each other
+#define FA_VEC_FOR_QUANT(x) _Pragma("clang loop unroll_count(2)") for (x)
+
 constant bool FC_flash_attn_ext_vec_has_mask  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 0)]];
 constant bool FC_flash_attn_ext_vec_has_sinks [[function_constant(FC_FLASH_ATTN_EXT_VEC + 1)]];
 constant bool FC_flash_attn_ext_vec_has_bias  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 2)]];
@@ -365,7 +370,7 @@ kernel void kernel_flash_attn_ext_vec(
 
                                 k4_t mk;
 
-                                FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
+                                FA_VEC_FOR_QUANT (short ii = 0; ii < DK4/NL; ++ii) {
                                     const short i = ii*NL + tx;
 
                                     fa_vec_dequant<k4_t, kd4_t, deq_k_t4>::apply(pk + i/nl_k, i%nl_k, mk, f8_lut);
@@ -388,7 +393,7 @@ kernel void kernel_flash_attn_ext_vec(
 
                         k4_t mk;
 
-                        FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
+                        FA_VEC_FOR_QUANT (short ii = 0; ii < DK4/NL; ++ii) {
                             const short i = ii*NL + tx;
 
                             fa_vec_dequant<k4_t, kd4_t, deq_k_t4>::apply(pk + i/nl_k, i%nl_k, mk, f8_lut);
@@ -492,7 +497,7 @@ kernel void kernel_flash_attn_ext_vec(
                 }
 
                 if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
-                    FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+                    FA_VEC_FOR_QUANT (short cc = 0; cc < C/NE; ++cc) {
                         // the KV rows are gathered from the index list; -1 entries are padding
                         const int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
                         if (i11 >= 0) {
@@ -538,7 +543,7 @@ kernel void kernel_flash_attn_ext_vec(
                         }
                     }
                 } else {
-                    FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+                    FA_VEC_FOR_QUANT (short cc = 0; cc < C/NE; ++cc) {
                         device const vd4_t * pv4 = (device const vd4_t *) (v + ((ic + NE*cc + ty)*args.nb21));
 
                         FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
