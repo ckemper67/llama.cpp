@@ -677,7 +677,8 @@ template [[host_name("kernel_rel_pos_mask_f16_f32")]] kernel kernel_rel_pos_mask
 template [[host_name("kernel_rel_pos_mask_f32_f16")]] kernel kernel_rel_pos_mask_t kernel_rel_pos_mask<float, half>;
 template [[host_name("kernel_rel_pos_mask_f32_f32")]] kernel kernel_rel_pos_mask_t kernel_rel_pos_mask<float, float>;
 
-// one thread per (channel, token)
+// one thread per (channel, token). With has_state one thread per channel and sequence takes the first n_lead tokens, the only ones
+// that read the past, and then writes the new state: the state may be the memory of the past, and no other thread reads that
 kernel void kernel_short_conv_f32(
         constant ggml_metal_kargs_short_conv & args,
         device const char * src0, // past
@@ -686,17 +687,22 @@ kernel void kernel_short_conv_f32(
         device const char * src3, // dynamic (unused without has_dynamic)
         device       char * dst,
         device       char * state_dst,
+        device const char * res, // residual (unused without has_res)
         uint3 tgpig[[threadgroup_position_in_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]]) {
     const int c  = tgpig.x*ntg.x + tpitg.x;
-    const int tt = tgpig.y;               // token over all sequences
     if (c >= args.n_channels) {
         return;
     }
-    const int s = tt / args.n_st;
-    const int t = tt % args.n_st;
-    const int K = args.n_conv;
+    const int nr = args.n_st - args.n_lead + 1; // rows of the grid per sequence
+    const int s  = tgpig.y / nr;
+    const int r  = tgpig.y % nr;
+    const int K  = args.n_conv;
+
+    // the tokens of this thread
+    const int t0 = r == 0 ? 0 : r + args.n_lead - 1;
+    const int t1 = r + args.n_lead;
 
     device const float * w = (device const float *) (src2 + c*args.nb21);
 
@@ -706,19 +712,28 @@ kernel void kernel_short_conv_f32(
                          : *((device const float *) (src1 + (m - (K - 1))*args.nb11 + s*args.nb12) + c);
     };
 
-    float sum = u(t + K - 1);
-    for (int k = 0; k < K; k++) {
-        sum += w[k]*u(t + k);
-    }
-    if (args.has_dynamic) {
-        device const float * tap = (device const float *) (src3 + (c/args.ch_head)*args.nb31 + tt*args.nb32);
-        for (int lag = 0; lag < K; lag++) {
-            sum += tap[lag]*u(t + K - 1 - lag);
-        }
-    }
-    *((device float *) (dst + tt*args.nb1) + c) = args.scale*sum;
+    for (int t = t0; t < t1; t++) {
+        const int tt = s*args.n_st + t; // token over all sequences
 
-    if (args.has_state && t == args.n_st - 1) {
+        float sum = u(t + K - 1);
+        for (int k = 0; k < K; k++) {
+            sum += w[k]*u(t + k);
+        }
+        if (args.has_dynamic) {
+            device const float * tap = (device const float *) (src3 + (c/args.ch_head)*args.nb31 + tt*args.nb32);
+            for (int lag = 0; lag < K; lag++) {
+                sum += tap[lag]*u(t + K - 1 - lag);
+            }
+        }
+        sum *= args.scale;
+        if (args.has_res) {
+            sum += *((device const float *) (res + tt*args.nb_r1) + c);
+        }
+        *((device float *) (dst + tt*args.nb1) + c) = sum;
+    }
+
+    // in ascending order: u reads the past ahead of the column that is written
+    if (args.has_state && r == 0) {
         device float * sd = (device float *) (state_dst + c*args.nb_s1 + s*args.nb_s2);
         for (int k = 0; k < K - 1; k++) {
             sd[k] = u(args.n_st + k);

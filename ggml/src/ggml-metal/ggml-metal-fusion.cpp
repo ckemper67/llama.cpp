@@ -378,14 +378,10 @@ static bool ggml_metal_fusion_check_gdn_cache(
     return true;
 }
 
-// SHORT_CONV + CONV_STATE_STORE is never fused. kernel_short_conv_f32 (one thread per channel and token) writes the new state from the
-// thread of the last token of a sequence, while the threads of its other tokens still read the past, which is a view of the cell the
-// state goes to, and nothing orders the write after those reads: with more than one token per sequence that is a race (under GPU load
-// the tokens of a batch got a wrong conv input and the logits were off by up to 6e-3). The decision cannot depend on the token count
-// either: the fusion table feeds the allocation dependencies, so a prefill graph and a decode graph would get different allocation
-// plans and the scheduler would reallocate when the batch type switches (GGML_SCHED_DEBUG_REALLOC aborts on that). The two ops, with
-// a barrier between them, are the pattern of upstream's ssm_conv. A race-free kernel would let one thread own the state of a channel
-// and loop over the tokens, as gated_delta_net does; then the check can return true again, for every shape.
+// SHORT_CONV + CONV_STATE_STORE [+ ADD of a residual]: the state goes to the cell that the past usually is a view of. In kernel_short_conv_f32 one thread
+// per channel and sequence takes all the tokens that read the past and writes the state after them, so the two can share the memory.
+// The decision must not depend on the token count: the fusion table feeds the allocation dependencies, and a prefill and a decode
+// graph with different allocation plans make the scheduler reallocate when the batch type switches
 static bool ggml_metal_fusion_check_short_conv_cache(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -393,14 +389,69 @@ static bool ggml_metal_fusion_check_short_conv_cache(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
-    GGML_UNUSED(fusion);
-    GGML_UNUSED(nodes);
-    GGML_UNUSED(gf);
-    GGML_UNUSED(node_idxs);
-    GGML_UNUSED(idx);
-    GGML_UNUSED(mode);
+    static const bool enabled = !(getenv("GGML_METAL_FUSION_SHORT_CONV_CACHE") && atoi(getenv("GGML_METAL_FUSION_SHORT_CONV_CACHE")) == 0);
+    if (!enabled) {
+        return false;
+    }
 
-    return false;
+    const ggml_tensor * sc = nodes[0];
+    const ggml_tensor * st = nodes[1];
+
+    const ggml_tensor * past = sc->src[0];
+    const ggml_tensor * cur  = sc->src[1];
+
+    if (st->src[0] != past || st->src[1] != cur) {
+        return false;
+    }
+
+    const ggml_tensor * out = sc;
+    const ggml_tensor * res = nullptr;
+    if (fusion->ops.size() == 3) {
+        out = nodes[2];
+        if ((out->src[0] == sc) == (out->src[1] == sc)) {
+            return false;
+        }
+        // the sum replaces the output of the convolution: nothing else may read that
+        const int outputs[] = { node_idxs[idx + 1], node_idxs[idx + 2] };
+        if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), outputs, 2)) {
+            return false;
+        }
+        res = out->src[0] == sc ? out->src[1] : out->src[0];
+        if (!ggml_are_same_shape(res, sc) || res->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 ||
+            res->nb[0] != sizeof(float) || out->nb[0] != sizeof(float)) {
+            return false;
+        }
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (!out->data || (res && !res->data) || !st->data || !past->data || !cur->data) {
+            return false;
+        }
+        // the same cell or apart: with a shift the state of one sequence would be the past of another
+        const bool same = past->data == st->data && past->nb[1] == st->nb[1] && past->nb[2] == st->nb[2];
+        if (!same && ggml_metal_fusion_overlap(past, st)) {
+            return false;
+        }
+        // the state is written while other threads read cur and write the output
+        if (ggml_metal_fusion_overlap(out, st) || ggml_metal_fusion_overlap(out, cur) || ggml_metal_fusion_overlap(out, past) ||
+            ggml_metal_fusion_overlap(cur, st)) {
+            return false;
+        }
+        for (const ggml_tensor * src : { sc->src[2], sc->src[3] }) {
+            if (src && (!src->data || ggml_metal_fusion_overlap(out, src))) {
+                return false;
+            }
+        }
+        // the residual may be updated in place
+        if (res && ggml_metal_fusion_overlap(res, st)) {
+            return false;
+        }
+        if (res && !(res->data == out->data && res->nb[1] == out->nb[1]) && ggml_metal_fusion_overlap(res, out)) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 // MUL + SIN + SQR + MUL + ADD (snake activation)
@@ -1663,6 +1714,7 @@ static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGM
 
 static const std::vector<ggml_op> ops_ssm_conv_silu    = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_short_conv_cache = { GGML_OP_SHORT_CONV, GGML_OP_CONV_STATE_STORE };
+static const std::vector<ggml_op> ops_short_conv_cache_add = { GGML_OP_SHORT_CONV, GGML_OP_CONV_STATE_STORE, GGML_OP_ADD };
 
 static const std::vector<ggml_op> ops_moe_reduce_2 = {
     GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_ADD
@@ -1778,6 +1830,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_8, {}, true, ggml_metal_fusion_check_moe_reduce },
 
     { GGML_METAL_FUSION_SSM_CONV_SILU,    ops_ssm_conv_silu,    {},  false, ggml_metal_fusion_check_ssm_conv_silu },
+    { GGML_METAL_FUSION_SHORT_CONV_CACHE, ops_short_conv_cache_add, {1}, true,  ggml_metal_fusion_check_short_conv_cache },
     { GGML_METAL_FUSION_SHORT_CONV_CACHE, ops_short_conv_cache, {0}, true,  ggml_metal_fusion_check_short_conv_cache },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD,  ops_mul_mat_add,  {}, false, ggml_metal_fusion_check_mul_mat_add },
