@@ -25,7 +25,7 @@ int fa_vec_baseline_ne(int dk, int dv);
 // Tuned table has two row kinds. Exact rows key a (ne11_b, ne01_b) bucket. Default rows
 // collapse ne11 over one ne01 domain: ne11_b == FA_VEC_NE11_DEFAULT and ne01_b holds the
 // domain. fa_vec_pick tries exact bucket -> domain default -> baseline; short KV
-// (ne11 < FA_VEC_NE11_BUCKETS[0]) always uses baseline.
+// (ne11 < FA_VEC_NE11_BUCKETS[0]) has no exact rows and uses the domain defaults on Apple7, baseline on other families.
 constexpr int8_t FA_VEC_NE11_DEFAULT  = -1;
 constexpr int8_t FA_VEC_DOMAIN_DECODE = 0;  // ne01 == 1
 constexpr int8_t FA_VEC_DOMAIN_BATCH  = 1;  // ne01 >= 2

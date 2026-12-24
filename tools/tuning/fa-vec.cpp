@@ -269,7 +269,7 @@ bool tuner_fa_vec_run(ggml_backend_t backend, ggml_backend_dev_t dev, const tune
     };
     // nsg is a pipeline specialization constant (1 up to ne11=2048, 2 up to 4096, 4 above), so ne11
     // bucket 1 takes two samples to cover both of its regimes. Bucket 0 is not sampled at all: the
-    // runtime leaves short KV at baseline, so no measurement there can reach the table.
+    // short KV has no rows of its own (it uses the domain defaults or the baseline), so no measurement there can reach the table.
     const int ne11_rep[] = { 2048, 3072, 8192, 32768 };
     const int ne01_rep[] = { 1, 2, 3, 4, 5, 6, 7, 8, 16 };  // point buckets (1-4) + tail mod-4 cycle + anchor
 

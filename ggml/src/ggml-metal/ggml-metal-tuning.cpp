@@ -1146,9 +1146,12 @@ fa_vec_cfg_t fa_vec_pick(int gpu_family, int dtype, int dk, int dv, int64_t ne11
 
     const fa_vec_cfg_t baseline = fa_vec_baseline_cfg(dk, dv);
 
+    // the sweeps start at the second bucket. for a shorter KV the domain defaults hold on Apple7: never slower than the
+    // baseline and up to 2x faster with a quantized KV (M1 Ultra, 256 and 768 cells, heads of 64 to 256, 1 and 4 queries).
+    // not measured on the other families
     const int ne11_b = fa_vec_ne11_bucket(ne11);
-    if (ne11_b == 0) {
-        return baseline;  // short KV: attention is a small slice of the step, left to baseline
+    if (ne11_b == 0 && gpu_family != 7) {
+        return baseline;
     }
 
     const int ne01_b = fa_vec_ne01_bucket(ne01);
