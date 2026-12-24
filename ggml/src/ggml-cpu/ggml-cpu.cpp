@@ -5,6 +5,7 @@
 #include "traits.h"
 #include "ggml-impl.h"
 #include "amx/amx.h"
+#include "f16-gemm/f16-gemm.h"
 
 #include <cctype>
 #include <string>
@@ -42,6 +43,11 @@
 std::vector<ggml_backend_buffer_type_t> & ggml_backend_cpu_get_extra_buffer_types() {
     static std::vector<ggml_backend_buffer_type_t> bufts = []() {
         std::vector<ggml_backend_buffer_type_t> bufts;
+
+        // opt-in (GGML_CPU_F16_GEMM), ahead of the others so that it wins when enabled
+        if (ggml_backend_cpu_f16_gemm_buffer_type()) {
+            bufts.push_back(ggml_backend_cpu_f16_gemm_buffer_type());
+        }
 
 #if defined(__AMX_INT8__) && defined(__AVX512VNNI__)
         if (ggml_backend_amx_buffer_type()) {

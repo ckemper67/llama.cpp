@@ -717,6 +717,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_meta
         /*.smem     =*/ 0,
         /*.c4       =*/ false,
         /*.cnt      =*/ false,
+        /*.ksplit   =*/ false,
+        /*.fuse_scale =*/ false,
     };
 
     res.pipeline = ggml_metal_pipelines_get(lib->pipelines, name);
@@ -735,6 +737,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         /*.smem     =*/ 0,
         /*.c4       =*/ false,
         /*.cnt      =*/ false,
+        /*.ksplit   =*/ false,
+        /*.fuse_scale =*/ false,
     };
 
     [lib->lock lock];
@@ -924,6 +928,10 @@ struct ggml_metal_device {
 
     // virtual address for GPU memory allocations
     atomic_uintptr_t addr_virt;
+
+    // zero-initialized counters for kernels whose last threadgroup finishes the work (each such kernel
+    // resets its counter before it exits); one slot per graph node index modulo GGML_METAL_N_COUNTERS
+    id<MTLBuffer> mtl_counters;
 };
 
 //
@@ -1157,6 +1165,9 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 }
 
                 dev->addr_virt = 0x000000400ULL;
+
+                dev->mtl_counters = [dev->mtl_device newBufferWithLength:GGML_METAL_N_COUNTERS*sizeof(uint32_t) options:MTLResourceStorageModeShared];
+                memset(dev->mtl_counters.contents, 0, GGML_METAL_N_COUNTERS*sizeof(uint32_t));
 
                 dev->props.device = device;
 
@@ -1403,6 +1414,11 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
             dev->mtl_queue = nil;
         }
 
+        if (dev->mtl_counters) {
+            [dev->mtl_counters release];
+            dev->mtl_counters = nil;
+        }
+
         if (dev->mtl_device) {
             [dev->mtl_device release];
             dev->mtl_device = nil;
@@ -1418,6 +1434,12 @@ void * ggml_metal_device_get_obj(ggml_metal_device_t dev) {
 
 void * ggml_metal_device_get_queue(ggml_metal_device_t dev) {
     return dev->mtl_queue;
+}
+
+struct ggml_metal_buffer_id ggml_metal_device_get_counter(ggml_metal_device_t dev, int slot) {
+    struct ggml_metal_buffer_id res = { (void *) dev->mtl_counters, (size_t) (slot % GGML_METAL_N_COUNTERS)*sizeof(uint32_t) };
+
+    return res;
 }
 
 ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev) {
@@ -2039,6 +2061,26 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 (op->src[2] == NULL || op->src[2]->type == GGML_TYPE_F32) &&
                 (op->src[3] == NULL || op->src[3]->type == GGML_TYPE_I32) &&
                 (op->src[4] == NULL || op->src[4]->type == GGML_TYPE_I32);
+        case GGML_OP_CUSTOM:
+            {
+                const char * id = ggml_internal_op_id(op);
+                if (id == NULL || strcmp(id, "ggml_internal_top_k_rows") != 0) {
+                    return false;
+                }
+                if ((op->type != GGML_TYPE_I32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) ||
+                    op->nb[0] != ggml_type_size(op->type) ||
+                    op->src[0] == NULL || op->src[0]->type != GGML_TYPE_I32 ||
+                    (op->src[1] != NULL && op->src[1]->type != GGML_TYPE_F32) ||
+                    (op->src[2] != NULL && op->src[2]->type != GGML_TYPE_I32) ||
+                    (op->src[3] != NULL && op->src[3]->type != GGML_TYPE_I32)) {
+                    return false;
+                }
+                const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+                if (n_group > 1) {
+                    return has_simdgroup_reduction;
+                }
+                return (size_t) op->src[0]->ne[0] * sizeof(int32_t) <= dev->props.max_theadgroup_memory_size;
+            }
         case GGML_OP_SSM_SCAN:
             return has_simdgroup_reduction;
         case GGML_OP_SSM_CONV:

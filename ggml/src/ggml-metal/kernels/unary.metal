@@ -2,6 +2,11 @@
 
 constant short FC_unary_op [[function_constant(FC_UNARY + 0)]];
 constant bool  FC_unary_cnt[[function_constant(FC_UNARY + 1)]];
+// ops 2 to 5 of a fused chain of element-wise ops, 0: none
+constant short FC_unary_op1[[function_constant(FC_UNARY + 2)]];
+constant short FC_unary_op2[[function_constant(FC_UNARY + 3)]];
+constant short FC_unary_op3[[function_constant(FC_UNARY + 4)]];
+constant short FC_unary_op4[[function_constant(FC_UNARY + 5)]];
 
 template <typename T, typename U>
 inline constexpr T ggml_metal_unary_cast(U x) {
@@ -56,6 +61,141 @@ inline T ggml_metal_expm1(T x) {
     return select(e, s, fabs(x) <= T(0.5f));
 }
 
+// op is a function constant at every call, so only one branch is left in a pipeline
+template <typename TC>
+inline TC ggml_metal_unary_apply(short op, TC x, constant ggml_metal_kargs_unary & args, float scale, float bias) {
+    if (op == OP_UNARY_NUM_SCALE) {
+        return scale * x + bias;
+    }
+
+    if (op == OP_UNARY_NUM_FILL) {
+        return TC(args.val);
+    }
+
+    if (op == OP_UNARY_NUM_CLAMP) {
+        return clamp(x, args.min, args.max);
+    }
+
+    if (op == OP_UNARY_NUM_SQR) {
+        return x * x;
+    }
+
+    if (op == OP_UNARY_NUM_SQRT) {
+        return sqrt(x);
+    }
+
+    if (op == OP_UNARY_NUM_SIN) {
+        return sin(x);
+    }
+
+    if (op == OP_UNARY_NUM_COS) {
+        return cos(x);
+    }
+
+    if (op == OP_UNARY_NUM_LOG) {
+        return log(x);
+    }
+
+    if (op == OP_UNARY_NUM_LEAKY_RELU) {
+        return TC(x > 0)*x + TC(x <= 0)*(x * args.slope);
+    }
+
+    if (op == OP_UNARY_NUM_TANH) {
+        return precise::tanh(x);
+    }
+
+    if (op == OP_UNARY_NUM_RELU) {
+        return fmax(0, x);
+    }
+
+    if (op == OP_UNARY_NUM_SIGMOID) {
+        return 1 / (1 + exp(-x));
+    }
+
+    if (op == OP_UNARY_NUM_GELU) {
+        return 0.5*x*(1 + precise::tanh(SQRT_2_OVER_PI*x*(1 + GELU_COEF_A*x*x)));
+    }
+
+    if (op == OP_UNARY_NUM_GELU_ERF) {
+        return 0.5*x*(1 + erf_approx(SQRT_2_INV*x));
+    }
+
+    if (op == OP_UNARY_NUM_GELU_QUICK) {
+        return x * (1/(1 + exp(GELU_QUICK_COEF*x)));
+    }
+
+    if (op == OP_UNARY_NUM_SILU) {
+        return x / (1 + exp(-x));
+    }
+
+    if (op == OP_UNARY_NUM_ELU) {
+        return select(ggml_metal_expm1(x), x, x > TC(0.0f));
+    }
+
+    if (op == OP_UNARY_NUM_NEG) {
+        return -x;
+    }
+
+    if (op == OP_UNARY_NUM_ABS) {
+        return fabs(x);
+    }
+
+    if (op == OP_UNARY_NUM_SGN) {
+        return TC(x > 0) - TC(x < 0);
+    }
+
+    if (op == OP_UNARY_NUM_STEP) {
+        return TC(x > 0);
+    }
+
+    if (op == OP_UNARY_NUM_HARDSWISH) {
+        return x * fmax(0, fmin(1, x/6 + 0.5));
+    }
+
+    if (op == OP_UNARY_NUM_HARDSIGMOID) {
+        return fmax(0, fmin(1, x/6 + 0.5));
+    }
+
+    if (op == OP_UNARY_NUM_EXP) {
+        return exp(x);
+    }
+
+    if (op == OP_UNARY_NUM_SOFTPLUS) {
+        return select(ggml_metal_log1p(precise::exp(x)), x, x > TC(20.0f));
+    }
+
+    if (op == OP_UNARY_NUM_EXPM1) {
+        return ggml_metal_expm1(x);
+    }
+
+    if (op == OP_UNARY_NUM_FLOOR) {
+        return floor(x);
+    }
+
+    if (op == OP_UNARY_NUM_CEIL) {
+        return ceil(x);
+    }
+
+    if (op == OP_UNARY_NUM_ROUND) {
+        return round(x);
+    }
+
+    if (op == OP_UNARY_NUM_TRUNC) {
+        return trunc(x);
+    }
+
+    if (op == OP_UNARY_NUM_XIELU) {
+        const TC xi      = x;
+        const TC gate    = TC(xi > TC(0.0f));
+        const TC clamped = fmin(xi, TC(args.val));
+        const TC y_pos   = TC(scale) * xi * xi + TC(bias) * xi;
+        const TC y_neg   = (ggml_metal_expm1(clamped) - xi) * TC(args.slope) + TC(bias) * xi;
+        return gate * y_pos + (TC(1.0f) - gate) * y_neg;
+    }
+
+    return x;
+}
+
 template <typename T0, typename T, typename TC>
 kernel void kernel_unary_impl(
         constant ggml_metal_kargs_unary & args,
@@ -104,134 +244,23 @@ kernel void kernel_unary_impl(
 
         const TC x = (TC) src0_ptr[i0];
 
-        if (FC_OP == OP_UNARY_NUM_SCALE) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(args.scale * x + args.bias);
+        TC y = ggml_metal_unary_apply<TC>(FC_OP, x, args, args.scale, args.bias);
+
+        // the following ops of a fused chain
+        if (FC_unary_op1 != 0) {
+            y = ggml_metal_unary_apply<TC>(FC_unary_op1, y, args, args.chain[0], args.chain[1]);
+        }
+        if (FC_unary_op2 != 0) {
+            y = ggml_metal_unary_apply<TC>(FC_unary_op2, y, args, args.chain[2], args.chain[3]);
+        }
+        if (FC_unary_op3 != 0) {
+            y = ggml_metal_unary_apply<TC>(FC_unary_op3, y, args, args.chain[4], args.chain[5]);
+        }
+        if (FC_unary_op4 != 0) {
+            y = ggml_metal_unary_apply<TC>(FC_unary_op4, y, args, args.chain[6], args.chain[7]);
         }
 
-        if (FC_OP == OP_UNARY_NUM_FILL) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(args.val);
-        }
-
-        if (FC_OP == OP_UNARY_NUM_CLAMP) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(clamp(x, args.min, args.max));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_SQR) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(x * x);
-        }
-
-        if (FC_OP == OP_UNARY_NUM_SQRT) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(sqrt(x));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_SIN) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(sin(x));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_COS) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(cos(x));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_LOG) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(log(x));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_LEAKY_RELU) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(TC(x > 0)*x + TC(x <= 0)*(x * args.slope));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_TANH) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(precise::tanh(x));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_RELU) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(fmax(0, x));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_SIGMOID) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(1 / (1 + exp(-x)));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_GELU) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(0.5*x*(1 + precise::tanh(SQRT_2_OVER_PI*x*(1 + GELU_COEF_A*x*x))));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_GELU_ERF) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(0.5*x*(1 + erf_approx(SQRT_2_INV*x)));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_GELU_QUICK) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(x * (1/(1 + exp(GELU_QUICK_COEF*x))));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_SILU) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(x / (1 + exp(-x)));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_ELU) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(select(ggml_metal_expm1(x), x, x > TC(0.0f)));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_NEG) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(-x);
-        }
-
-        if (FC_OP == OP_UNARY_NUM_ABS) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(fabs(x));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_SGN) {
-            dst_ptr[i0] = T(x > 0) - T(x < 0);
-        }
-
-        if (FC_OP == OP_UNARY_NUM_STEP) {
-            dst_ptr[i0] = T(x > 0);
-        }
-
-        if (FC_OP == OP_UNARY_NUM_HARDSWISH) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(x * fmax(0, fmin(1, x/6 + 0.5)));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_HARDSIGMOID) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(fmax(0, fmin(1, x/6 + 0.5)));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_EXP) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(exp(x));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_SOFTPLUS) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(select(ggml_metal_log1p(precise::exp(x)), x, x > TC(20.0f)));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_EXPM1) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(ggml_metal_expm1(x));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_FLOOR) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(floor(x));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_CEIL) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(ceil(x));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_ROUND) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(round(x));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_TRUNC) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(trunc(x));
-        }
-
-        if (FC_OP == OP_UNARY_NUM_XIELU) {
-            const TC xi      = x;
-            const TC gate    = TC(xi > TC(0.0f));
-            const TC clamped = fmin(xi, TC(args.val));
-            const TC y_pos   = TC(args.scale) * xi * xi + TC(args.bias) * xi;
-            const TC y_neg   = (ggml_metal_expm1(clamped) - xi) * TC(args.slope) + TC(args.bias) * xi;
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(gate * y_pos + (TC(1.0f) - gate) * y_neg);
-        }
+        dst_ptr[i0] = ggml_metal_unary_cast<T>(y);
     }
 
 #undef FC_OP

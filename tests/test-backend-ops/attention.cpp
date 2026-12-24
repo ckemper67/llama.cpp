@@ -1779,6 +1779,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 32768, nb*2304, nb, 4, type_KV));
         }
     }
+    // partial query block (nb % 8 != 0) and partial KV tail with multi-slice kv_rows
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 2, 1000, 257, 13, 3, type_KV));
+    }
     // many lists over a short quantized cache (f16 copy of the whole cache)
     for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         for (int64_t nb : {1, 8}) {
@@ -2136,6 +2140,16 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+    // few query tokens (decode / speculative verify): odd token counts and key counts that leave partial chunks
+    for (int kv : { 17, 65, 1000, 4133 }) {
+        for (int bs : { 1, 2, 3, 6, 8 }) {
+            for (auto [ns, nm] : { std::pair{1, 1}, std::pair{4, 1} }) {
+                for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_F8_E4M3}) {
+                    test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, bs, ns, nm, type_K));
+                }
+            }
+        }
+    }
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -2350,6 +2364,11 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_rope(type, {256, 16, 512, 1},  64, GGML_ROPE_TYPE_IMROPE, 512, 1.0f, 0.0f, 1.0f, false, 0, true)); // qwen3.5 4B
         test_cases.emplace_back(new test_rope(type, {256,  8, 512, 1}, 256, GGML_ROPE_TYPE_NEOX,   512, 1.0f, 0.0f, 1.0f, false, 0, true)); // gemma4 E2B sliding
         test_cases.emplace_back(new test_rope(type, {512,  8, 512, 1}, 128, GGML_ROPE_TYPE_NEOX,   512, 1.0f, 0.0f, 1.0f, true,  0, true)); // gemma4 E4B global
+    }
+
+    // lightning_indexer, DeepSeek V4 Flash decode / DSpark verify at 147k context (36864 compressed keys)
+    for (int bs : { 1, 2, 6 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 64, 36864, bs, 1, 1, GGML_TYPE_F16));
     }
 
     // lightning_indexer

@@ -45,17 +45,50 @@
 #define N_R0_Q5_1 4
 #define N_SG_Q5_1 2
 
-#define N_R0_Q8_0 2
-#define N_SG_Q8_0 4
+#define N_R0_Q8_0 4
+#define N_SG_Q8_0 2
 
-#define N_R0_MXFP4 2
-#define N_SG_MXFP4 2
+#define N_R0_MXFP4 4
+#define N_SG_MXFP4 4
+
+// LUT MXFP4 mat-vec kernel, the default (GGML_METAL_MXFP4_MV_LUT=0 turns it off), see kernels/mul_mv.metal
+#define N_R0_MXFP4_LUT 8
+#define N_SG_MXFP4_LUT 4
 
 #define N_R0_NVFP4 2
 #define N_SG_NVFP4 2
 
+// opt-in alternative NVFP4 mat-vec kernel (GGML_METAL_NVFP4_MV_ALT=1), see kernels/mul_mv.metal
+#define N_R0_NVFP4_ALT 4
+#define N_SG_NVFP4_ALT 4
+
+// LUT NVFP4 mat-vec kernel, the default (GGML_METAL_NVFP4_MV_LUT=0 turns it off), see kernels/mul_mv.metal
+#define N_R0_NVFP4_LUT 4
+#define N_SG_NVFP4_LUT 4
+
 #define N_R0_F8_E4M3 2
 #define N_SG_F8_E4M3 4
+
+#define N_R0_MXFP8 4
+#define N_SG_MXFP8 4
+
+// kernel_cpy: elements copied per thread. 1 = one scalar element (the old behaviour, 4-byte
+// accesses); 4 = one 16-byte vector, which is what makes a same-type contiguous copy behave like
+// memcpy instead of issuing one float load/store per thread. The host and the kernel evaluate the
+// same condition (contiguous rows, ne00 divisible by N_VEC_CPY), so they always agree.
+#define N_VEC_CPY 4
+
+// kernel_mul_mm_sb: small-batch mat-mat, 8 src0 rows per simdgroup, k step N_MM_SB_NK
+#define N_MM_SB_NSG 4
+#define N_MM_SB_NK  64
+// routing (tuned on M1 Ultra, see ggml_metal_op_mul_mat_use_sb): for types without a few-row MMA
+// kernel, 9..16 src1 columns always use it (the alternative is kernel_mul_mm padded to 32 columns),
+// 6..8 columns only for src0 with at least N_MM_SB_NE_MIN_6 elements and 5 columns with at least
+// N_MM_SB_NE_MIN_5, below which the mat-vec kernels win; at 4 columns the gain is small or negative
+#define N_MM_SB_NE11_MIN 5
+#define N_MM_SB_NE11_MAX 16
+#define N_MM_SB_NE_MIN_5 (1 << 25)
+#define N_MM_SB_NE_MIN_6 (1 << 24)
 
 #define N_R0_Q2_K 4
 #define N_SG_Q2_K 2
@@ -63,10 +96,10 @@
 #define N_R0_Q3_K 2
 #define N_SG_Q3_K 2
 
-#define N_R0_Q4_K 2
+#define N_R0_Q4_K 4
 #define N_SG_Q4_K 2
 
-#define N_R0_Q5_K 1
+#define N_R0_Q5_K 4
 #define N_SG_Q5_K 2
 
 #define N_R0_Q6_K 2
@@ -103,7 +136,7 @@
 #define N_R0_IQ4_NL 2
 #define N_SG_IQ4_NL 2
 
-#define N_R0_IQ4_XS 2
+#define N_R0_IQ4_XS 4
 #define N_SG_IQ4_XS 2
 
 #define N_R0_ID_Q4_K   4
@@ -142,6 +175,7 @@
 #define FC_MUL_MV_MMA                  2300
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
+#define FC_TOP_K_ROWS                  2600
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -160,6 +194,10 @@
 #define OP_LIGHTNING_INDEXER_NKPSG   8
 #define OP_LIGHTNING_INDEXER_NSG     8
 #define OP_LIGHTNING_INDEXER_NBPTG   8
+#define OP_LIGHTNING_INDEXER_NKC    32
+
+// longest chain of element-wise ops in one kernel_unary dispatch
+#define OP_UNARY_CHAIN_MAX      5
 
 #define OP_UNARY_NUM_SCALE      10
 #define OP_UNARY_NUM_FILL       11
@@ -238,6 +276,21 @@ typedef struct {
 } ggml_metal_kargs_concat;
 
 typedef struct {
+    int32_t  nc;    // state columns per channel
+    int32_t  nt;    // new tokens per sequence
+    int32_t  n_ch;  // channels
+    int32_t  ch1;   // first channel of the second part
+    int32_t  ch2;   // first channel of the third part
+    uint64_t nbs1;  // state
+    uint64_t nbs2;
+    uint64_t nba1;  // row strides of the three parts
+    uint64_t nbb1;
+    uint64_t nbc1;
+    uint64_t nb1;
+    uint64_t nb2;
+} ggml_metal_kargs_concat_conv;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;
@@ -260,6 +313,7 @@ typedef struct {
     float    val;
     float    min;
     float    max;
+    float    chain[2*(OP_UNARY_CHAIN_MAX - 1)]; // scale and bias of the ops 2 .. of a fused chain
 } ggml_metal_kargs_unary;
 
 typedef struct {
@@ -562,6 +616,15 @@ typedef struct {
 } ggml_metal_kargs_mul_mm;
 
 typedef struct {
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne12;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+} ggml_metal_kargs_mul_mm_cvt;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;
@@ -604,6 +667,12 @@ typedef struct {
     int16_t  r3;
 } ggml_metal_kargs_mul_mv_ext;
 
+// MUL_MAT + SCALE + SILU in the few-row MMA store
+typedef struct {
+    float    scale;
+    int32_t  n_act; // outputs per row that get the SILU
+} ggml_metal_kargs_mul_mv_mma_silu;
+
 typedef struct {
     int32_t  ne10;
     int32_t  ne11;  // n_expert_used (bcast)
@@ -620,6 +689,15 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb21;
 } ggml_metal_kargs_mul_mm_id_zero;
+
+typedef struct {
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne20;
+    int32_t  n_ids;
+    uint64_t nb11;
+    uint64_t nb12;
+} ggml_metal_kargs_mul_mm_id_cvt;
 
 typedef struct {
     int32_t  ne00;
@@ -662,6 +740,13 @@ typedef struct {
     int32_t  nr0;
 } ggml_metal_kargs_mul_mv_id;
 
+// the weight scale (F32) of a MUL_MAT / MUL_MAT_ID that a mat-vec kernel multiplies into the rows it writes
+// (kernel_mul_mv_nvfp4_f32_lut_s and kernel_mul_mv_id_nvfp4_f32_lut_s), instead of the separate scale pass
+typedef struct {
+    uint64_t s_nb0; // byte stride of the scale over the output rows, 0: one value for all rows
+    uint64_t s_nb1; // byte stride of the scale over the experts (MUL_MAT_ID), 0: the scale is not per expert
+} ggml_metal_kargs_mul_mv_scale;
+
 // NORM
 // RMS_NORM
 typedef struct {
@@ -679,6 +764,11 @@ typedef struct {
     uint64_t nbf3[3];
     float    scale;
 } ggml_metal_kargs_norm;
+
+typedef struct {
+    int32_t  n_embd;
+    float    eps;
+} ggml_metal_kargs_hc_streams;
 
 typedef struct {
     int32_t  ne00;
@@ -699,6 +789,17 @@ typedef struct {
     uint64_t nb3;
     float    eps;
 } ggml_metal_kargs_l2_norm;
+
+// MUL_MAT x N mat-vecs (n = 1) that share one f32 src1, one dispatch (kernel_mul_mv_multi_t_t_4)
+#define GGML_METAL_MUL_MV_MULTI_MAX 6
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  n_out;
+    int32_t  ne01[GGML_METAL_MUL_MV_MULTI_MAX];
+    int32_t  tile_end[GGML_METAL_MUL_MV_MULTI_MAX];
+    uint64_t nb01[GGML_METAL_MUL_MV_MULTI_MAX];
+} ggml_metal_kargs_mul_mv_multi;
 
 typedef struct {
     int64_t  ne00;
@@ -1359,6 +1460,7 @@ typedef struct {
     uint64_t nbw3;
     uint64_t nbm1;
     uint64_t nbm3;
+    int32_t  nkptg; // decode kernel: keys per threadgroup (multiple of OP_LIGHTNING_INDEXER_NKC)
 } ggml_metal_kargs_lightning_indexer;
 
 typedef struct {
@@ -1392,6 +1494,46 @@ typedef struct {
     uint64_t nbe2;
     uint64_t nbe3;
 } ggml_metal_kargs_top_k_mask;
+
+typedef struct {
+    int32_t  ncols;  // scores per row
+    int32_t  top_k;
+    int32_t  n_kv;   // mask / dst columns
+    int32_t  m1;     // mask rows (broadcast over dst rows)
+    uint64_t nbs1;   // score row stride
+    uint64_t nbm1;   // mask row stride
+    uint64_t nb1;    // dst row stride
+} ggml_metal_kargs_top_k_mask_select;
+
+typedef struct {
+    int32_t  n_res;
+    int32_t  ne1;
+    int32_t  n_grp1;
+    int32_t  ne2;
+    int32_t  n_kv;
+    int32_t  n_group;
+    int32_t  n_top;
+    int32_t  n_pick;
+    int32_t  n_blk;
+    int32_t  n_extra;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    uint64_t nbk0;
+    uint64_t nbk1;
+    uint64_t nbk2;
+    uint64_t nbk3;
+    uint64_t nbs0;
+    uint64_t nbs1;
+    uint64_t nbs2;
+    uint64_t nbs3;
+    uint64_t nbb0;
+    uint64_t nbb1;
+    uint64_t nbe0;
+    uint64_t nbe1;
+    uint64_t nbe2;
+    uint64_t nbe3;
+} ggml_metal_kargs_top_k_rows;
 
 typedef struct {
     int32_t  n_tokens;

@@ -726,11 +726,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     return GGML_STATUS_SUCCESS;
 }
 
-void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf, const struct ggml_backend_graph_optimize_params * params) {
     //const int64_t t_start = ggml_time_us();
 
     if (ctx->use_graph_optimize) {
-        ggml_graph_optimize(gf);
+        ggml_graph_optimize(gf, params);
     }
 
     //printf("%s: graph optimize took %.3f ms\n", __func__, (ggml_time_us() - t_start) / 1000.0);

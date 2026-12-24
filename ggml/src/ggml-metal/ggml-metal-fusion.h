@@ -36,6 +36,11 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_NORM_MUL,     // NORM/RMS_NORM + MUL
     GGML_METAL_FUSION_NORM_MUL_ADD, // NORM/RMS_NORM + MUL + ADD
     GGML_METAL_FUSION_NORM_SCALE,   // NORM/RMS_NORM + SCALE
+    GGML_METAL_FUSION_MUL_MAT_SCALE_SILU, // MUL_MAT + SCALE + SILU of the first outputs of each row (few-row MMA store)
+    GGML_METAL_FUSION_UNARY_CHAIN,  // element-wise ops in a row, e.g. SCALE + TANH + SCALE + RELU + SQR (one kernel_unary)
+    GGML_METAL_FUSION_CONCAT_CONV,  // CONCAT x 3: Q, K and V parts and the carried state into the input of a convolution
+    GGML_METAL_FUSION_HC_WRITE_READ, // hyper-connections: write a block's output into the streams, read and normalize the next input
+    GGML_METAL_FUSION_HC_READ,       // hyper-connections: only the read and the norm
     GGML_METAL_FUSION_ADD_CHAIN,    // ADD x N (N in [2, 7])
     GGML_METAL_FUSION_SNAKE,        // MUL + SIN + SQR + MUL + ADD
     GGML_METAL_FUSION_GDN_CACHE,    // GATED_DELTA_NET + CPY (write snapshots into the recurrent cache)
@@ -43,6 +48,9 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
+    GGML_METAL_FUSION_MUL_MAT_CONT, // MUL_MAT + CONT of a view with the mat-mul's layout: the mat-vec writes the copy
+    GGML_METAL_FUSION_MUL_MAT_MULTI, // MUL_MAT x N mat-vecs sharing one f32 src1 row (one dispatch)
+    GGML_METAL_FUSION_TOP_K_MASK_SELECT, // TOP_K + CONT + TOP_K_MASK: the mask of the top-k columns, by radix select
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

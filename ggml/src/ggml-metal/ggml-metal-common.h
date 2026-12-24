@@ -48,14 +48,30 @@ bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const struct ggml_tensor * ten
 //
 // note: this implementation is generic and not specific to metal
 //       if it proves to work well, we can start using it for other backends in the future
-void ggml_graph_optimize(struct ggml_cgraph * gf);
+// params (optional): used to keep the inputs of the nodes that can run at the same time allocated until the last one of them
+void ggml_graph_optimize(struct ggml_cgraph * gf, const struct ggml_backend_graph_optimize_params * params);
 
 // mat-mat vs mat-vec dispatch; used by both supports_op and ggml_metal_op_mul_mat*
 bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_tg_mem);
 bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm);
 
+bool ggml_metal_op_mul_mat_use_sb     (const struct ggml_tensor * op); // kernel_mul_mm_sb (small batch)
+
+// kernel_mul_mm reads an f16 copy of a large f32 src1 (shape and device conditions only, so the extra
+// memory for the copy can be sized before the tensors are allocated)
+struct ggml_metal_device_props;
+bool ggml_metal_op_mul_mat_use_src1_f16(const struct ggml_tensor * op, const struct ggml_metal_device_props * props);
+
+// the same for MUL_MAT_ID: kernel_mul_mm_id reads an f16 copy of a large f32 src1
+bool ggml_metal_op_mul_mat_id_use_src1_f16(const struct ggml_tensor * op, const struct ggml_metal_device_props * props);
+
+// ... and that copy holds one row per position of the id list, in the order of the list
+bool ggml_metal_op_mul_mat_id_use_src1_sorted(const struct ggml_tensor * op, const struct ggml_metal_device_props * props);
 bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
+// the few-row MMA kernels can compute op, faster or not than the mat-vec kernels
+bool ggml_metal_op_mul_mat_can_mma    (const struct ggml_tensor * op);
+bool ggml_metal_op_mul_mat_use_f32_mv (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
 
 // the few-row MMA kernel for a src0 type and rt src1 tiles: per 32-weight block (q4_0, q8_0 with one tile), q5_K, or the generic 64-weight chunk kernel
