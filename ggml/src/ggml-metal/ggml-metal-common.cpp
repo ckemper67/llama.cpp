@@ -101,9 +101,17 @@ bool ggml_metal_op_mul_mat_id_use_src1_sorted(const struct ggml_tensor * op, con
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne20 = op->src[2]->ne[0];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    // the grouped kernel amortizes the expert-map setup over the (token, expert) pairs:
+    // at 128 pairs it already beats the per-pair mat-vec kernel, well below 32 tokens
+    // when a token uses many experts. only for the numbers of used experts that kernel_mul_mm_id_map0 is
+    // instantiated for (see the end of mul_mm.metal); other numbers keep the mat-vec kernel below 32 tokens
+    const bool has_map0 = ne20 == 1 || ne20 == 2 || ne20 == 4 || ne20 == 5 || ne20 == 6 || ne20 == 8 ||
+                          ne20 == 9 || ne20 == 10 || ne20 == 16 || ne20 == 22;
+
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && (ne21 >= 32 || (has_map0 && ne20*ne21 >= 128));
 }
 
 // the most src1 rows of the few-row MMA kernels

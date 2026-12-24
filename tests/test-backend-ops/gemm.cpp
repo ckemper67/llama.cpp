@@ -2106,6 +2106,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_id_skip_all(GGML_TYPE_F16, GGML_TYPE_F32, 6400, 10, false, 32, 32, 512, 0, false, true));
     // nentries > 1024 with few-row MMQ: exercises the non-hash fallback quantizer
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 128, false, 16, 9, 512, 0, false, true));
+    // 128 or more (token, expert) pairs below 32 tokens with numbers of used experts that have no
+    // kernel_mul_mm_id_map0 instantiation (7, 11 and 12 are not, 8 and 10 are): only those that have one may
+    // pick the grouped kernel, the others must keep the mat-vec kernel (fewer than 32 tokens each here)
+    for (int n_used : {7, 8, 10, 11, 12}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, n_used, false, 16, 130/n_used + 1, 512));
+    }
     // n_used == n_mats, so every expert can be skipped
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 4, false, 512, 64, 256, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, 1, 0, false, true));
