@@ -1,0 +1,21 @@
+{
+  "name": "inkling2-depth",
+  "question": "Is DEPTH_ATTN faster in one dispatch for one token (0: scores + apply, 2: 256 threads, 3: one thread per element)?",
+  "model": "inkling-2-mini",
+  "n_predict": 128,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {
+      "text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."
+    }
+  },
+  "scenarios": [
+    { "name": "two-1",   "env": { "KF_DA": "0" } },
+    { "name": "fused-1", "env": { "KF_DA": "2" } },
+    { "name": "once-1",  "env": { "KF_DA": "3" } },
+    { "name": "once-2",  "env": { "KF_DA": "3" } },
+    { "name": "fused-2", "env": { "KF_DA": "2" } },
+    { "name": "two-2",   "env": { "KF_DA": "0" } }
+  ]
+}
