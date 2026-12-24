@@ -1,0 +1,53 @@
+{
+  "name": "nemochonk-kernels",
+  "question": "Which kernels take the GPU time of a NemoChonk-Nano decode step? The tables are in the .log of each scenario.",
+  "model": "nemochonk-nano",
+  "n_predict": 128,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {
+      "text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."
+    }
+  },
+  "scenarios": [
+    {
+      "name": "plain",
+      "args": {
+        "--spec-type": "none",
+        "--model-draft": null,
+        "--spec-draft-n-max": null
+      }
+    },
+    {
+      "name": "segments",
+      "args": {
+        "--spec-type": "none",
+        "--model-draft": null,
+        "--spec-draft-n-max": null
+      },
+      "env": {
+        "GGML_METAL_OP_PROFILE": "seg",
+        "GGML_METAL_OP_SEQ": "{out}/segments.seq"
+      }
+    },
+    {
+      "name": "ops",
+      "args": {
+        "--spec-type": "none",
+        "--model-draft": null,
+        "--spec-draft-n-max": null
+      },
+      "env": {
+        "GGML_METAL_OP_PROFILE": "1",
+        "GGML_METAL_OP_SEQ": "{out}/ops.seq"
+      }
+    },
+    {
+      "name": "mtp-ops",
+      "env": {
+        "GGML_METAL_OP_PROFILE": "1"
+      }
+    }
+  ]
+}

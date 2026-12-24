@@ -1,0 +1,33 @@
+{
+  "name": "nemochonk-realloc",
+  "question": "Does the reallocation without drafts come from the new merges?",
+  "model": "nemochonk-nano",
+  "n_predict": 160,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {
+      "text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."
+    },
+    "code": {
+      "text": "Write a complete, commented C++ class for a thread-safe LRU cache with a fixed capacity, get, put and erase, and a short main() that tests it.\n"
+    }
+  },
+  "scenarios": [
+    {
+      "name": "realloc-one-all-off",
+      "args": {
+        "--spec-type": "none",
+        "--model-draft": null,
+        "--spec-draft-n-max": null
+      },
+      "env": {
+        "GGML_METAL_FUSION_HC_STREAMS": "0",
+        "GGML_METAL_FUSION_CONCAT_CONV": "0",
+        "GGML_METAL_FUSION_UNARY_CHAIN": "0",
+        "GGML_METAL_MXFP4_MV_LUT": "0",
+        "GGML_SCHED_DEBUG_REALLOC": "1"
+      }
+    }
+  ]
+}

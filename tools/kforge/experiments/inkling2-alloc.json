@@ -1,0 +1,42 @@
+{
+  "name": "inkling2-alloc",
+  "question": "What does it save on Inkling-2-Mini to keep the inputs of steps that run at the same time allocated until the last of them?",
+  "model": "inkling-2-mini",
+  "n_predict": 128,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {
+      "text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."
+    }
+  },
+  "scenarios": [
+    {
+      "name": "off-1",
+      "env": {
+        "GGML_METAL_CONCURRENCY_ALLOC_DISABLE": "1"
+      }
+    },
+    {
+      "name": "on-2"
+    },
+    {
+      "name": "on-3"
+    },
+    {
+      "name": "off-4",
+      "env": {
+        "GGML_METAL_CONCURRENCY_ALLOC_DISABLE": "1"
+      }
+    },
+    {
+      "name": "off-5",
+      "env": {
+        "GGML_METAL_CONCURRENCY_ALLOC_DISABLE": "1"
+      }
+    },
+    {
+      "name": "on-6"
+    }
+  ]
+}

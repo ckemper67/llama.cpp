@@ -1,0 +1,21 @@
+{
+  "name": "inkling2-order",
+  "question": "What does listing the independent steps of the attention next to each other save on Inkling-2-Mini? Run with the server before and after.",
+  "model": "inkling-2-mini",
+  "n_predict": 128,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {
+      "text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."
+    }
+  },
+  "scenarios": [
+    {
+      "name": "a"
+    },
+    {
+      "name": "b"
+    }
+  ]
+}

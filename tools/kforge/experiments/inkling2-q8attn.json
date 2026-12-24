@@ -1,0 +1,45 @@
+{
+  "name": "inkling2-q8attn",
+  "question": "What do 8-bit attention and output matrices save (throwaway speed files)?",
+  "model": "inkling-2-mini",
+  "n_predict": 128,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {
+      "text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."
+    }
+  },
+  "scenarios": [
+    {
+      "name": "bf16-1"
+    },
+    {
+      "name": "attn-2",
+      "args": {
+        "--model": "/Users/ckemper/work/kforge-speed-models/inkling2-attn-q8.gguf"
+      }
+    },
+    {
+      "name": "attn-out-3",
+      "args": {
+        "--model": "/Users/ckemper/work/kforge-speed-models/inkling2-attn-out-q8.gguf"
+      }
+    },
+    {
+      "name": "attn-out-4",
+      "args": {
+        "--model": "/Users/ckemper/work/kforge-speed-models/inkling2-attn-out-q8.gguf"
+      }
+    },
+    {
+      "name": "attn-5",
+      "args": {
+        "--model": "/Users/ckemper/work/kforge-speed-models/inkling2-attn-q8.gguf"
+      }
+    },
+    {
+      "name": "bf16-6"
+    }
+  ]
+}

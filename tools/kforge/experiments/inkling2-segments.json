@@ -1,0 +1,22 @@
+{
+  "name": "inkling2-segments",
+  "question": "Which steps of an Inkling-2-Mini decode run at the same time?",
+  "model": "inkling-2-mini",
+  "n_predict": 128,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {
+      "text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."
+    }
+  },
+  "scenarios": [
+    {
+      "name": "segments",
+      "env": {
+        "GGML_METAL_OP_PROFILE": "seg",
+        "GGML_METAL_OP_SEQ": "{out}/segments.seq"
+      }
+    }
+  ]
+}

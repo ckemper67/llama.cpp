@@ -43,7 +43,7 @@ head=$(git -C "$top" rev-parse "$ref^{commit}")
 merge "$pin" "$(snapshot "$top")"
 for w in "$@"; do
     mine=$(snapshot "$w")
-    merge "$(git -C "$top" merge-base "$ref" "$mine")" "$mine"
+    merge "$(git -C "$top" merge-base "$head" "$mine")" "$mine"
 done
 
 # only write files that changed, so that an existing build directory rebuilds what is needed
@@ -52,7 +52,8 @@ git -C "$top" archive "$tree" | tar -x -C "$tmp/new"
 rsync -rlc --delete --exclude /build --exclude '/*.log' "$tmp/new/" "$src/"
 echo "merged: $ref + working trees of $top $*"
 
-cmake -S "$src" -B "$src/build" -G Ninja -DCMAKE_BUILD_TYPE=Release > "$src/configure.log" 2>&1
+# no download of the prebuilt web UI from Hugging Face: the measurements do not use it
+cmake -S "$src" -B "$src/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_USE_PREBUILT_UI=OFF > "$src/configure.log" 2>&1
 cmake --build "$src/build" -j "${JOBS:-6}" --target ${TARGETS:-llama-server} > "$src/build.log" 2>&1 || {
     grep -E "error" "$src/build.log" | head >&2
     exit 1

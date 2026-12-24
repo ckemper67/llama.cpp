@@ -1,0 +1,69 @@
+{
+  "name": "inkling2-moe-sum",
+  "question": "What does it save to compute the experts' last projection and their weighted sum in one kernel?",
+  "model": "inkling-2-mini",
+  "n_predict": 96,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {
+      "text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."
+    }
+  },
+  "scenarios": [
+    {
+      "name": "off-1",
+      "env": {
+        "GGML_METAL_FUSION_MOE_DOWN_SUM": "0"
+      }
+    },
+    {
+      "name": "r1-2",
+      "env": {
+        "KF_NR": "1"
+      }
+    },
+    {
+      "name": "r2-3",
+      "env": {
+        "KF_NR": "2"
+      }
+    },
+    {
+      "name": "r4-4",
+      "env": {
+        "KF_NR": "4"
+      }
+    },
+    {
+      "name": "serial-5",
+      "env": {
+        "KF_NR": "0"
+      }
+    },
+    {
+      "name": "r4-6",
+      "env": {
+        "KF_NR": "4"
+      }
+    },
+    {
+      "name": "r2-7",
+      "env": {
+        "KF_NR": "2"
+      }
+    },
+    {
+      "name": "r1-8",
+      "env": {
+        "KF_NR": "1"
+      }
+    },
+    {
+      "name": "off-9",
+      "env": {
+        "GGML_METAL_FUSION_MOE_DOWN_SUM": "0"
+      }
+    }
+  ]
+}

@@ -1,0 +1,63 @@
+{
+  "name": "inkling2-kernels",
+  "question": "Where does the GPU time of an Inkling-2-Mini decode step go, what do the generic kernels of 2026-12-23 change, and does the graph reallocate?",
+  "model": "inkling-2-mini",
+  "n_predict": 128,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {
+      "text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."
+    }
+  },
+  "scenarios": [
+    {
+      "name": "old-1",
+      "env": {
+        "GGML_METAL_FUSION_HC_STREAMS": "0",
+        "GGML_METAL_FUSION_CONCAT_CONV": "0",
+        "GGML_METAL_FUSION_UNARY_CHAIN": "0",
+        "GGML_METAL_MXFP4_MV_LUT": "0",
+        "GGML_METAL_F32_FEW_ROWS_DISABLE": "1",
+        "GGML_METAL_FUSION_MUL_MAT_SCALE_SILU": "0"
+      }
+    },
+    {
+      "name": "new-1"
+    },
+    {
+      "name": "new-2"
+    },
+    {
+      "name": "old-2",
+      "env": {
+        "GGML_METAL_FUSION_HC_STREAMS": "0",
+        "GGML_METAL_FUSION_CONCAT_CONV": "0",
+        "GGML_METAL_FUSION_UNARY_CHAIN": "0",
+        "GGML_METAL_MXFP4_MV_LUT": "0",
+        "GGML_METAL_F32_FEW_ROWS_DISABLE": "1",
+        "GGML_METAL_FUSION_MUL_MAT_SCALE_SILU": "0"
+      }
+    },
+    {
+      "name": "segments",
+      "env": {
+        "GGML_METAL_OP_PROFILE": "seg",
+        "GGML_METAL_OP_SEQ": "{out}/segments.seq"
+      }
+    },
+    {
+      "name": "ops",
+      "env": {
+        "GGML_METAL_OP_PROFILE": "1",
+        "GGML_METAL_OP_SEQ": "{out}/ops.seq"
+      }
+    },
+    {
+      "name": "realloc",
+      "env": {
+        "GGML_SCHED_DEBUG_REALLOC": "1"
+      }
+    }
+  ]
+}

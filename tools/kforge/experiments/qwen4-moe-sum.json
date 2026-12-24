@@ -1,0 +1,78 @@
+{
+  "name": "qwen4-moe-sum",
+  "question": "What does it save to compute the experts' last projection and their weighted sum in one kernel?",
+  "model": "qwen-4-35B",
+  "n_predict": 256,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {
+      "text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."
+    }
+  },
+  "scenarios": [
+    {
+      "name": "one-off-1",
+      "args": {
+        "--spec-type": "none"
+      },
+      "env": {
+        "GGML_METAL_FUSION_MOE_DOWN_SUM": "0"
+      }
+    },
+    {
+      "name": "one-on-2",
+      "args": {
+        "--spec-type": "none"
+      }
+    },
+    {
+      "name": "one-on-3",
+      "args": {
+        "--spec-type": "none"
+      }
+    },
+    {
+      "name": "one-off-4",
+      "args": {
+        "--spec-type": "none"
+      },
+      "env": {
+        "GGML_METAL_FUSION_MOE_DOWN_SUM": "0"
+      }
+    },
+    {
+      "name": "one-off-5",
+      "args": {
+        "--spec-type": "none"
+      },
+      "env": {
+        "GGML_METAL_FUSION_MOE_DOWN_SUM": "0"
+      }
+    },
+    {
+      "name": "one-on-6",
+      "args": {
+        "--spec-type": "none"
+      }
+    },
+    {
+      "name": "draft-off-1",
+      "env": {
+        "GGML_METAL_FUSION_MOE_DOWN_SUM": "0"
+      }
+    },
+    {
+      "name": "draft-on-2"
+    },
+    {
+      "name": "draft-on-3"
+    },
+    {
+      "name": "draft-off-4",
+      "env": {
+        "GGML_METAL_FUSION_MOE_DOWN_SUM": "0"
+      }
+    }
+  ]
+}

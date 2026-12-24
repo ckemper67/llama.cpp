@@ -1,0 +1,71 @@
+{
+  "name": "nemochonk-alloc",
+  "question": "What does it save to keep the inputs of steps that run at the same time allocated until the last of them?",
+  "model": "nemochonk-nano",
+  "n_predict": 128,
+  "repeats": 1,
+  "seed": 42,
+  "prompts": {
+    "prose": {
+      "text": "Explain in detail why a B-tree reduces the number of disk reads compared with a binary search tree. Include a worked numerical example, then discuss how the choice of page size changes the result."
+    }
+  },
+  "scenarios": [
+    {
+      "name": "one-off-1",
+      "args": {
+        "--spec-type": "none",
+        "--model-draft": null,
+        "--spec-draft-n-max": null
+      },
+      "env": {
+        "GGML_METAL_CONCURRENCY_ALLOC_DISABLE": "1"
+      }
+    },
+    {
+      "name": "one-on-2",
+      "args": {
+        "--spec-type": "none",
+        "--model-draft": null,
+        "--spec-draft-n-max": null
+      }
+    },
+    {
+      "name": "one-on-3",
+      "args": {
+        "--spec-type": "none",
+        "--model-draft": null,
+        "--spec-draft-n-max": null
+      }
+    },
+    {
+      "name": "one-off-4",
+      "args": {
+        "--spec-type": "none",
+        "--model-draft": null,
+        "--spec-draft-n-max": null
+      },
+      "env": {
+        "GGML_METAL_CONCURRENCY_ALLOC_DISABLE": "1"
+      }
+    },
+    {
+      "name": "draft-off-1",
+      "env": {
+        "GGML_METAL_CONCURRENCY_ALLOC_DISABLE": "1"
+      }
+    },
+    {
+      "name": "draft-on-2"
+    },
+    {
+      "name": "draft-on-3"
+    },
+    {
+      "name": "draft-off-4",
+      "env": {
+        "GGML_METAL_CONCURRENCY_ALLOC_DISABLE": "1"
+      }
+    }
+  ]
+}
