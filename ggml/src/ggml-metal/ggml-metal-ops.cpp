@@ -1548,7 +1548,8 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
                 k->type == GGML_TYPE_Q5_0 ||
                 k->type == GGML_TYPE_Q5_1 ||
                 k->type == GGML_TYPE_Q8_0 ||
-                k->type == GGML_TYPE_F8_E4M3);
+                k->type == GGML_TYPE_F8_E4M3 ||
+                k->type == GGML_TYPE_NVFP4);
     GGML_ASSERT(w->type == GGML_TYPE_F32);
     GGML_ASSERT(m->type == GGML_TYPE_F16);
     GGML_ASSERT(op->type == GGML_TYPE_F32);
@@ -4281,6 +4282,11 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
             break;
+        case GGML_TYPE_NVFP4:
+            if (dk % 64 != 0 || dv % 64 != 0) {
+                return 0;
+            }
+            break;
         default:
             return 0;
     }
@@ -4337,6 +4343,7 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
     }
 
     switch (type) {
+        case GGML_TYPE_NVFP4:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:

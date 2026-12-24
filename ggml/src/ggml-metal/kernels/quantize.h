@@ -267,3 +267,114 @@ void quantize_tq2_0(device const float * src, device block_tq2_0 & dst) {
         src += 4*32;
     }
 }
+
+// NVFP4: 64 values per block, 4 sub-blocks of 16 with one UE4M3 scale byte each.
+//
+// The grid, the scale encoder and the scale decoder are ports of kvalues_fp4
+// (ggml-common.h) and ggml_fp32_to_ue4m3 / ggml_ue4m3_to_fp32 (ggml-impl.h), and the
+// candidate search keeps the reference tie rule (ascending scan, first strict minimum
+// wins). That is deliberate: the bytes this kernel writes must equal
+// quantize_row_nvfp4_ref, which test-quant-fuzz enforces. Any change here has to be
+// mirrored there, or the fuzzer will fail.
+
+constexpr constant static float nvfp4_grid[16] = {
+    0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f,
+    0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f,
+};
+
+static inline float nvfp4_ue4m3_to_fp32(uint8_t x) {
+    if (x == 0 || x == 0x7F) {
+        return 0.0f;
+    }
+    const int exp = (x >> 3) & 0xF;
+    const int man = x & 0x7;
+
+    float raw;
+    if (exp == 0) {
+        raw = ldexp((float) man, -9);
+    } else {
+        raw = ldexp(1.0f + (float) man / 8.0f, exp - 7);
+    }
+    return raw * 0.5f;
+}
+
+static inline uint8_t nvfp4_fp32_to_ue4m3(float x) {
+    if (!(x > 0.0f)) {
+        return 0;
+    }
+    if (x > 448.0f) {
+        x = 448.0f;
+    }
+
+    const uint32_t bits = as_type<uint32_t>(x);
+
+    const int fp32_exp = (int) ((bits >> 23) & 0xFF) - 127;
+    const int fp32_man = (int) ((bits >> 20) & 0x7);
+
+    int ue4m3_exp = fp32_exp + 7;
+
+    if (ue4m3_exp <= 0) {
+        // subnormal: value = man * 2^-9
+        int man = (int) (x*512.0f + 0.5f);
+        if (man > 7) {
+            man = 7;
+        }
+        if (man < 1) {
+            return 0;
+        }
+        return (uint8_t) man;
+    }
+    if (ue4m3_exp >= 15) {
+        return 0x7E;
+    }
+
+    const int round_bit = (int) ((bits >> 19) & 1);
+    int ue4m3_man = fp32_man + round_bit;
+
+    if (ue4m3_man > 7) {
+        ue4m3_man = 0;
+        ue4m3_exp++;
+        if (ue4m3_exp >= 15) {
+            return 0x7E;
+        }
+    }
+    return (uint8_t) ((ue4m3_exp << 3) | ue4m3_man);
+}
+
+static inline int nvfp4_best_index(float x, float e) {
+    int   best_index = 0;
+    float best_err   = fabs(nvfp4_grid[0]*e - x);
+
+    for (int i = 1; i < 16; i++) {
+        const float err = fabs(nvfp4_grid[i]*e - x);
+        if (err < best_err) {           // strict: the first minimum wins, as in the reference
+            best_index = i;
+            best_err   = err;
+        }
+    }
+    return best_index;
+}
+
+void quantize_nvfp4(device const float * src, device block_nvfp4 & dst) {
+#pragma METAL fp math_mode(safe)
+    for (int s = 0; s < QK_NVFP4/QK_NVFP4_SUB; s++) {
+        device const float * xb = src + s*QK_NVFP4_SUB;
+
+        float amax = 0.0f;
+        for (int j = 0; j < QK_NVFP4_SUB; j++) {
+            amax = MAX(amax, fabs(xb[j]));
+        }
+
+        // 6.0 is the largest E2M1 magnitude, so amax/6 maps the sub-block peak onto it
+        const uint8_t ue = nvfp4_fp32_to_ue4m3(amax/6.0f);
+        dst.d[s] = ue;
+        const float d = nvfp4_ue4m3_to_fp32(ue);
+
+        for (int j = 0; j < QK_NVFP4_SUB/2; j++) {
+            const int i0 = nvfp4_best_index(xb[j],                    d);
+            const int i1 = nvfp4_best_index(xb[j + QK_NVFP4_SUB/2],   d);
+
+            dst.qs[s*(QK_NVFP4_SUB/2) + j] = (uint8_t) (i0 | (i1 << 4));
+        }
+    }
+}
