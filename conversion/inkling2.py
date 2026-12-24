@@ -30,10 +30,31 @@ _E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, 
 _EXPERT_CHUNK_ROWS = 128
 
 
-def _dequant_expert_chunk(weight: Callable[[], Tensor], scale: Callable[[], Tensor], amax: Callable[[], Tensor] | None, denominator: Callable[[], Tensor] | None, name: str, expert: int, rows: slice) -> np.ndarray:
-    # Fresh lazy tensors release their mappings after each chunk instead of caching the layer.
-    packed = LazyTorchTensor.to_eager(weight().view(torch.uint8)[expert, rows]).numpy()
-    scales = LazyTorchTensor.to_eager(scale().view(torch.uint8)[expert, rows]).numpy()
+class _ExpertSource:
+    """A packed expert tensor and its scale, mapped once for all of the tensor's chunks and unmapped after its last one.
+
+    Mapping the whole tensor for every chunk costs tens of milliseconds per mapping (about 60 ms for 170 MB on macOS),
+    which made the conversion take hours; one mapping per tensor still keeps at most one layer mapped."""
+
+    def __init__(self, weight: Callable[[], Tensor], scale: Callable[[], Tensor], n_chunks: int):
+        self._weight, self._scale, self._n_chunks = weight, scale, n_chunks
+        self._arrays: tuple[np.ndarray, np.ndarray] | None = None
+        self._left = 0
+
+    def rows(self, expert: int, rows: slice) -> tuple[np.ndarray, np.ndarray]:
+        if self._arrays is None:
+            self._arrays = tuple(LazyTorchTensor.to_eager(gen().view(torch.uint8)).numpy() for gen in (self._weight, self._scale))  # type: ignore[assignment]
+            self._left = self._n_chunks
+        assert self._arrays is not None
+        packed, scales = (a[expert, rows].copy() for a in self._arrays)
+        self._left -= 1
+        if self._left == 0:
+            self._arrays = None
+        return packed, scales
+
+
+def _dequant_expert_chunk(source: _ExpertSource, amax: Callable[[], Tensor] | None, denominator: Callable[[], Tensor] | None, name: str, expert: int, rows: slice) -> np.ndarray:
+    packed, scales = source.rows(expert, rows)
     if amax is not None:
         block_scale = _E4M3[scales]
         if np.isnan(block_scale).any():
@@ -209,13 +230,16 @@ class Inkling2Model(TextModel):
                 self._native_experts[name] = (gguf.LazyChunkedTensor(chunks, byte_shape, np.uint8), outer_scale)
             else:
                 chunks = []
+                n_chunks = experts * (2 if w13 else 1) * -(-(rows // 2 if w13 else rows) // _EXPERT_CHUNK_ROWS)
+                source = _ExpertSource(weight, scale, n_chunks)
                 for expert in range(experts):
                     for half in range(2 if w13 else 1):
                         for start in range(0, rows // 2 if w13 else rows, _EXPERT_CHUNK_ROWS):
                             stop = min(start + _EXPERT_CHUNK_ROWS, rows // 2 if w13 else rows)
                             # The same packed row slice selects the weight and its scale groups.
                             row_slice = slice(2 * start + half, 2 * stop + half, 2) if w13 else slice(start, stop)
-                            chunks.append(partial(_dequant_expert_chunk, weight, scale, amax, denominator, name, expert, row_slice))
+                            chunks.append(partial(_dequant_expert_chunk, source, amax, denominator, name, expert, row_slice))
+                assert len(chunks) == n_chunks
                 self._packed_experts[name] = gguf.LazyChunkedTensor(chunks, shape, np.float32)
                 if not nvfp4 and self._fp8_as_q8:
                     self._fp8_dequantized.add(name)
@@ -291,6 +315,11 @@ class Inkling2Model(TextModel):
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
         if new_name.endswith(("_conv.weight", "_clip.weight", "_res_query.weight", "attn_rel_bias.weight")):
             return gguf.GGMLQuantizationType.F32
+        if name in self._packed_experts and new_name.endswith(".weight"):
+            # MXFP8 dequantizes exactly and the gate/up interleave only reorders rows, so MXFP8 gives back the checkpoint values
+            cols = self._packed_experts[name].shape[-1]
+            if self._preserve_fp8 and self._expert_quant[name].get("weight_transform") == "mxfp8_nearest" and cols % gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType.MXFP8][0] == 0:
+                return gguf.GGMLQuantizationType.MXFP8
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:

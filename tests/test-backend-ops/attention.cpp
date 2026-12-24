@@ -1145,6 +1145,112 @@ struct test_top_k_rows : public test_top_k_mask {
     }
 };
 
+// GGML_OP_REL_POS_MASK
+struct test_rel_pos_mask : public test_case {
+    const int64_t   n_kv;
+    const int64_t   n_tokens;
+    const int64_t   n_stream;
+    const int64_t   n_head;
+    const int64_t   extent;
+    const ggml_type type_mask;
+    const ggml_type type;
+    const bool      sinks;
+    const bool      causal; // distances of a decode / prefill ending at the last key (most are out of the extent), not uniform
+    const int64_t   n_rel; // the width of the bias table and of r: 16 in Inkling-2 (the kernel stages r then), others use the generic path
+
+    std::string vars() override {
+        return VARS_TO_STR10(n_kv, n_tokens, n_stream, n_head, extent, type_mask, type, sinks, n_rel, causal);
+    }
+
+    test_rel_pos_mask(int64_t n_kv = 300, int64_t n_tokens = 1, int64_t n_stream = 1, int64_t n_head = 24, int64_t extent = 1024,
+            ggml_type type_mask = GGML_TYPE_F16, ggml_type type = GGML_TYPE_F16, bool sinks = true,
+            int64_t n_rel = 16, bool causal = false)
+        : n_kv(n_kv), n_tokens(n_tokens), n_stream(n_stream), n_head(n_head), extent(extent), type_mask(type_mask), type(type), sinks(sinks),
+          causal(causal), n_rel(n_rel) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * mask = ggml_new_tensor_4d(ctx, type_mask, n_kv, n_tokens/n_stream, 1, n_stream);
+        ggml_set_name(mask, "mask");
+        ggml_tensor * bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rel, extent);
+        ggml_set_name(bias, "bias");
+        ggml_tensor * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_rel, n_head, n_tokens);
+        ggml_set_name(r, "r");
+        ggml_tensor * s = nullptr;
+        if (sinks) {
+            s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head, n_tokens);
+            ggml_set_name(s, "sinks");
+        }
+        ggml_tensor * rel_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_tokens);
+        ggml_set_name(rel_pos, "rel_pos");
+
+        ggml_tensor * out = ggml_rel_pos_mask(ctx, mask, bias, r, s, rel_pos, type);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(1234);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                // every distance of the table and the out-of-range row (extent)
+                std::uniform_int_distribution<int32_t> dist(0, (int32_t) extent);
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (auto & v : data) {
+                    v = dist(rng);
+                }
+                if (causal) {
+                    for (int64_t i1 = 0; i1 < t->ne[1]; i1++) {
+                        for (int64_t i0 = 0; i0 < t->ne[0]; i0++) {
+                            data[i1*t->ne[0] + i0] = (int32_t) ((n_kv - n_tokens + i1) - i0);
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            }
+        }
+    }
+};
+
+// GGML_OP_DEPTH_ATTN
+struct test_depth_attn : public test_case {
+    const int64_t n;
+    const int64_t n_states; // stacked states besides cur (0: none)
+    const int64_t n_query;
+    const int64_t n_tokens;
+    const bool    view;     // the states as a slice of a larger stack
+
+    std::string vars() override {
+        return VARS_TO_STR5(n, n_states, n_query, n_tokens, view);
+    }
+
+    test_depth_attn(int64_t n = 2304, int64_t n_states = 4, int64_t n_query = 3, int64_t n_tokens = 2, bool view = false)
+        : n(n), n_states(n_states), n_query(n_query), n_tokens(n_tokens), view(view) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * states = nullptr;
+        if (n_states > 0) {
+            states = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, n_states + (view ? 2 : 0), n_tokens);
+            ggml_set_name(states, "states");
+            if (view) {
+                states = ggml_view_3d(ctx, states, n, n_states, n_tokens, states->nb[1], states->nb[2], states->nb[1]);
+                ggml_set_name(states, "states_view");
+            }
+        }
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tokens);
+        ggml_set_name(cur, "cur");
+        ggml_tensor * query = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_query);
+        ggml_set_name(query, "query");
+
+        ggml_tensor * out = ggml_depth_attn(ctx, states, cur, query, 1.0f/sqrtf((float) n), 1e-6f);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // ---- FA vec (Q,NE): forced-config numerical slice (Metal only) ----
 using set_fa_vec_override_t   = void (*)(int, int);
 using clear_fa_vec_override_t = void (*)(void);
@@ -2172,6 +2278,33 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             }
         }
     }
+
+    // Inkling-2's relative-position masks: decode and a batch over 2 streams, both mask / output types
+    for (ggml_type type_mask : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+            test_cases.emplace_back(new test_rel_pos_mask(300, 1, 1, 24, 1024, type_mask, type, true));
+            test_cases.emplace_back(new test_rel_pos_mask(77, 6, 2, 5, 64, type_mask, type, true));
+        }
+    }
+    test_cases.emplace_back(new test_rel_pos_mask(1100, 3, 1, 24, 1024, GGML_TYPE_F16, GGML_TYPE_F16, false));
+    // the generic path of the kernel: r too wide to stage (70 heads x 16), another bias width (12, 20), no sinks
+    test_cases.emplace_back(new test_rel_pos_mask(300, 3, 1, 70, 64, GGML_TYPE_F16, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_rel_pos_mask(300, 7, 1, 24, 64, GGML_TYPE_F16, GGML_TYPE_F16, true, 16, true));
+    // an extent beyond what a threadgroup could hold (the op has no such limit)
+    test_cases.emplace_back(new test_rel_pos_mask(200, 3, 1, 24, 5000, GGML_TYPE_F16, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_rel_pos_mask(77, 6, 2, 5, 64, GGML_TYPE_F16, GGML_TYPE_F32, true, 12));
+    test_cases.emplace_back(new test_rel_pos_mask(77, 3, 1, 7, 64, GGML_TYPE_F32, GGML_TYPE_F16, false, 20));
+
+    // Inkling-2's attention residuals: up to 8 stacked states, 1-4 queries; 2303: not a multiple of 4
+    for (int64_t n : {2304, 2303}) {
+        for (int64_t n_states : {0, 1, 5, 8}) {
+            for (int64_t n_query : {1, 3, 4}) {
+                test_cases.emplace_back(new test_depth_attn(n, n_states, n_query, 3, false));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_depth_attn(2304, 3, 4, 2, true));
+    test_cases.emplace_back(new test_depth_attn(64, 15, 2, 7, true));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -2445,4 +2578,11 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_top_k_rows(type, n_kv, 4, n_kv/4, 512, 3, true, 512, 1, 2024, true, 8));
         }
     }
+
+    // Inkling-2-Mini relative-position mask of a global layer (24 heads, extent 1024) at prefill (512 tokens) and decode,
+    // over the context depth: the op writes [n_kv, n_tokens, 24] and takes a quarter of a long prefill
+    for (int64_t n_kv : {8192, 32768, 131072}) {
+        test_cases.emplace_back(new test_rel_pos_mask(n_kv, 512, 1, 24, 1024, GGML_TYPE_F16, GGML_TYPE_F16, true, 16, true));
+    }
+    test_cases.emplace_back(new test_rel_pos_mask(32768, 1, 1, 24, 1024, GGML_TYPE_F16, GGML_TYPE_F16, true, 16, true));
 }
