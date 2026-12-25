@@ -5020,6 +5020,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             }
         }
     }
+    // a few tokens, with channels that do not fill the last threadgroup
+    for (int64_t d_conv : {3, 4}) {
+        for (int64_t n_t : {1, 2, 3, 4, 5, 9}) {
+            test_cases.emplace_back(new test_ssm_conv_bias_silu(
+                GGML_TYPE_F32, {d_conv - 1 + n_t, 1000, 2, 1}, {d_conv, 1000, 1, 1}, false));
+        }
+    }
     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}, true));
     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_BF16, {4 - 1 + 64, 1024, 2, 1}, {4, 1024, 1, 1}, false));
 
