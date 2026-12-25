@@ -61,8 +61,17 @@ the same rows in two parts, or slower than the same attention with an F16 cache.
 served model with `--export-args="-ctk q8_0 -ctv q8_0"`. Ops are timed alone, without the fusions of the graph. The findings are
 sorted by the time lost in one op times its count in the graph of one token. 1 row is decode, 2 to 4 rows are drafts, more are
 short prompts and only timed with `--all-sizes`, as are the ops that only the
-prompt graph has. A model that fuses the op runs another kernel than the sweep: confirm a finding with `measure` first (Qwen4: 3.9 ms
+prompt graph has. A model that fuses the op runs another kernel than the sweep: confirm a finding with `steps` or `measure` first (Qwen4: 3.9 ms
 per draft step in the sweep, 0.4 ms in the model).
+
+    tools/kforge/kforge.py steps --model <name in the router> --build <build directory> --window 10
+
+`steps` applies the same rules to the kernels of the real model. It loads the model with the arguments of the router, decodes
+1, 2, 3, 4, 5 and 8 tokens at several KV lengths (`llama-kforge-steps`), and takes the time of every merged kernel from the profiler
+(`GGML_METAL_OP_UNITS`, the build needs `feat/diagnostics`). A graph node is the same work at every token count, so its times
+can be compared: 3 rows must not be slower than 1 + 2. It also lists what is merged at one token count and not at another:
+the encoder may leave out a merge that the plan allows, but it is worth a look. The tokens are random, the experts of a MoE are spread wider than with text. `sweep` sees more sizes and compares with
+an F16 cache, `steps` sees every kind of op as it really runs. `--units <file>` reports an earlier run again.
 
     mkdir dump; GGML_METAL_PIPELINE_DUMP=dump llama-server ...             # and one request, so that all pipelines are used
     tools/kforge/kforge.py spills dump

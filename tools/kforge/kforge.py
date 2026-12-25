@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from kforge import kernels, measure, router, spills, sweep, trace
+from kforge import kernels, measure, router, spills, steps, sweep, trace
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
@@ -95,6 +95,45 @@ def cmd_sweep(a):
         if not any(times for _, times, _ in results):
             sys.exit("nothing was timed")
         print(sweep.format_report(results, names, types))
+
+
+def cmd_steps(a):
+    if a.units:
+        print(steps.format_report(steps.load(a.units), a.tol, a.min_us, a.top))
+        return
+    if not a.build or not (a.model or a.args):
+        sys.exit("give --units, or --build with --model or --args")
+    if not a.window and not a.no_window:
+        sys.exit("the router must be down for valid timings: give --window <minutes>, or --no-window inside of a window")
+    if a.args:
+        with open(a.args) as f:
+            base = json.load(f)
+    else:
+        base = router.Router(a.router).args(a.model)
+
+    out_dir = os.path.join(a.out, time.strftime("%Y%m%d-%H%M%S-steps"))
+    os.makedirs(out_dir)
+    units, log = os.path.join(out_dir, "units.tsv"), os.path.join(out_dir, "steps.log")
+    # sh sends the output to the log: run_group stops the whole group after the time
+    cmd = ["sh", "-c", 'log=$1; shift; exec "$@" > "$log" 2>&1', "sh", log,
+           "env", "GGML_METAL_OP_PROFILE=1", f"GGML_METAL_OP_UNITS={units}",
+           os.path.join(a.build, "bin", "llama-kforge-steps"), a.rows, a.kv, str(a.reps), *measure.build_args(base, 8099)]
+
+    def run(seconds):
+        rc = measure.run_group(cmd, seconds)
+        if rc != 0 or not os.path.exists(units):
+            sys.exit(f"the steps {'were stopped, the time is over' if rc is None else 'failed'}, see {log}")
+
+    if a.no_window:
+        run(600)
+    else:
+        with router.Window(router.Router(a.router), a.window) as w:
+            busy = measure.wait_idle(a.tolerate)
+            if busy:
+                sys.exit("the machine is not idle: " + ", ".join(f"{c} ({p}) {x:.0f}%" for x, p, c in busy[:5]))
+            run(max(w.left(), 1))
+    print(steps.format_report(steps.load(units), a.tol, a.min_us, a.top))
+    print("results:", out_dir)
 
 
 def cmd_measure(a):
@@ -208,6 +247,24 @@ def main():
     s.add_argument("--tol", type=float, default=0.10, help="smallest relative difference that counts (default: 0.10)")
     s.add_argument("--dry-run", action="store_true", help="print the curves, time nothing")
     s.set_defaults(func=cmd_sweep)
+
+    t = sub.add_parser("steps", help="find slow kernels in the real model: every merged kernel at several token counts and KV lengths")
+    t.add_argument("--build", help="build directory with llama-kforge-steps and the profiler of feat/diagnostics")
+    t.add_argument("--model", help="name of the model in the router")
+    t.add_argument("--args", metavar="FILE", help="JSON list of server arguments instead of asking the router")
+    t.add_argument("--units", metavar="FILE", help="only report the units.tsv of an earlier run")
+    t.add_argument("--rows", default="1,2,3,4,5,8")
+    t.add_argument("--kv", default="200,1000,4000", help="tokens in the cache, ascending")
+    t.add_argument("--reps", type=int, default=8)
+    t.add_argument("--window", type=float, metavar="MIN", help="stop the router for at most about this long")
+    t.add_argument("--no-window", action="store_true", help="leave the router alone, it is down already")
+    t.add_argument("--tol", type=float, default=0.10, help="smallest relative difference that counts (default: 0.10)")
+    t.add_argument("--min-us", type=float, default=20.0, help="smallest time per step that counts (default: 20)")
+    t.add_argument("--top", type=int, default=20)
+    t.add_argument("--router", default="http://127.0.0.1:8090")
+    t.add_argument("--out", default=os.path.expanduser("~/work/kforge-results"))
+    t.add_argument("--tolerate", nargs="+", default=[], metavar="NAME")
+    t.set_defaults(func=cmd_steps)
 
     w = sub.add_parser("window", help="run a command while the router is down")
     w.add_argument("--minutes", type=float, required=True, help="the command is killed after this time")
