@@ -2667,16 +2667,30 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
 
     nth = std::min<int>(nth, nk0);
 
+    // only the plain element copies (kernel_cpy_t_t) have the two paths below: the quantize and dequantize kernels do not,
+    // and neither have the F8_E4M3 copies (F8_E4M3 is not flagged as quantized)
+    const bool cpy_plain =
+           !ggml_is_quantized(op->src[0]->type) && op->src[0]->type != GGML_TYPE_F8_E4M3
+        && !ggml_is_quantized(op->type)         && op->type         != GGML_TYPE_F8_E4M3;
+
     // N_VEC_CPY: each thread moves a whole vector instead of one element. The kernel evaluates the
     // same three conditions, so the grid and the per-thread element count can never disagree.
-    // only the plain element copies (kernel_cpy_t_t): the quantize and dequantize kernels have no vector path,
-    // and neither have the F8_E4M3 copies (F8_E4M3 is not flagged as quantized)
-    const bool cpy_vec = N_VEC_CPY > 1
-        && !ggml_is_quantized(op->src[0]->type) && op->src[0]->type != GGML_TYPE_F8_E4M3
-        && !ggml_is_quantized(op->type)         && op->type         != GGML_TYPE_F8_E4M3
+    const bool cpy_vec_ok = N_VEC_CPY > 1 && cpy_plain
         && ne00 % N_VEC_CPY == 0
         && nb00 == (uint64_t) ggml_type_size(op->src[0]->type)
-        && nb0  == (uint64_t) ggml_type_size(op->type)
+        && nb0  == (uint64_t) ggml_type_size(op->type);
+
+    // other short rows (a transposed src0, a length that is no multiple of the vector): a thread copies a whole row,
+    // a thread per element costs more than the copy. M1 Ultra, 16896 transposed rows: 4 elements 14.4 -> 9.1 us, 7: 21.6 -> 10.6,
+    // 32: 67 -> 32
+    const bool cpy_row = cpy_plain && !cpy_vec_ok && ne00 > 1 && ne00 <= 32;
+    if (cpy_row) {
+        nk0   = 1;
+        nth   = 1;
+        nrptg = std::min(ne01, 256);
+    }
+
+    const bool cpy_vec = cpy_vec_ok
         && nth  % N_VEC_CPY == 0;
     if (cpy_vec) {
         nth /= N_VEC_CPY;
@@ -2702,6 +2716,7 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
         /*.nb1  =*/ nb1,
         /*.nb2  =*/ nb2,
         /*.nb3  =*/ nb3,
+        /*.npt  =*/ cpy_row ? ne00 : 0,
     };
 
     const int nw0 = nrptg == 1 ? (nk0_disp + nth - 1)/nth : 1;

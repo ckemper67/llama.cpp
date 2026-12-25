@@ -4370,6 +4370,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     }
 
     // source strides over 16 MB (24-bit DMA descriptor limit)
+    // short rows, more of them than a threadgroup takes
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_I32}) {
+        for (int64_t n : {2, 3, 4, 7, 8, 31, 32, 33}) {
+            test_cases.emplace_back(new test_cont(type, {300, n, 3, 2}));
+        }
+    }
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {512, 8193, 2, 1}, false, {2, 1, 0, 3}));
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {256, 16385, 2, 1}, false, {0, 2, 1, 3}));
 

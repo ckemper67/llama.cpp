@@ -28,6 +28,15 @@ kernel void kernel_cpy_t_t(
 
     device char * dst_data = dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0;
 
+    if (args.npt > 1) {
+        // short rows, contiguous or not: the thread copies the whole row
+        device const char * src_data = src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01;
+        for (int32_t i00 = 0; i00 < args.npt; ++i00) {
+            *(device T1 *)(dst_data + i00*args.nb0) = (T1) *(device const T0 *)(src_data + i00*args.nb00);
+        }
+        return;
+    }
+
     for (int32_t i00 = iw0*ntg[0] + tpitg.x; i00 < args.ne00;) {
 #if N_VEC_CPY > 1
         // One vector per thread when the rows are contiguous. The host evaluates the same three

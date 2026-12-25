@@ -405,6 +405,7 @@ typedef struct {
     uint64_t nb1;
     uint64_t nb2;
     uint64_t nb3;
+    int32_t  npt; // > 1: a thread copies this many elements of a row, only kernel_cpy_t_t
 } ggml_metal_kargs_cpy;
 
 typedef struct {
