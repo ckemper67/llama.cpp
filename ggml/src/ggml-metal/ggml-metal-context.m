@@ -46,6 +46,11 @@ struct ggml_metal_prof_ctx {
     char   * seq_path;
     uint32_t seq_graph_id; // 0: not chosen yet
     bool     seq_done;
+
+    // GGML_METAL_OP_UNITS=<file>: the timed units of every graph, for tools that compare graphs of different token counts.
+    // a line: graph, nodes, tokens, first node, us, label
+    // complete after every synchronize, so that the program can append lines of its own that say what the graphs were
+    FILE * units;
 };
 
 struct ggml_metal_command_buffer {
@@ -143,6 +148,9 @@ static void ggml_metal_prof_free(struct ggml_metal_prof_ctx * prof) {
     free(prof->op_bytes);
     free(prof->ticks);
     free(prof->seq_path);
+    if (prof->units) {
+        fclose(prof->units);
+    }
 
     [prof->acc    release];
     [prof->graphs release];
@@ -193,6 +201,14 @@ static struct ggml_metal_prof_ctx * ggml_metal_prof_init(ggml_metal_device_t dev
 
     const char * seq = getenv("GGML_METAL_OP_SEQ");
     prof->seq_path = seq && seq[0] ? strdup(seq) : NULL;
+
+    const char * units = getenv("GGML_METAL_OP_UNITS");
+    if (units && units[0]) {
+        prof->units = fopen(units, "a");
+        if (!prof->units) {
+            GGML_LOG_WARN("%s: GGML_METAL_OP_UNITS: cannot open %s\n", __func__, units);
+        }
+    }
 
     prof->ticks_per_ns = ggml_metal_device_gpu_ticks_per_ns(dev);
 
@@ -287,7 +303,17 @@ static void ggml_metal_prof_resolve(struct ggml_metal_prof_ctx * prof) {
             if (prof->seq_graph_id != 0 && s->graph_id == prof->seq_graph_id) {
                 n_seq++;
             }
+
+            if (prof->units) {
+                // the encoder threads take the pairs in any order: the graph is on every line, the reader sorts
+                fprintf(prof->units, "%u\t%d\t%d\t%d\t%.2f\t%s\n", s->graph_id, s->n_nodes, s->n_tokens, s->node_idx,
+                        (double) ns*1e-3, prof->p.labels + (size_t) i*prof->p.label_size);
+            }
         }
+    }
+
+    if (prof->units) {
+        fflush(prof->units);
     }
 
     if (n_seq > 0 && !prof->seq_done) {
