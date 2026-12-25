@@ -57,9 +57,20 @@ Timing every step makes it slower, by different amounts: use the profile to find
 
 `sweep` finds sizes for which the backend picks a slow kernel. It exports the ops of the model, times the matrix products and the
 attention over their sizes (rows, length of the KV cache) and reports each size that is slower than a larger one, or slower than
-the same rows in two parts. The build directory needs `test-export-graph-ops` and `test-backend-ops`; pass the cache types of the
+the same rows in two parts, or slower than the same attention with an F16 cache. The build directory needs `test-export-graph-ops` and `test-backend-ops`; pass the cache types of the
 served model with `--export-args="-ctk q8_0 -ctv q8_0"`. Ops are timed alone, without the fusions of the graph. The findings are
-sorted by the time lost in one op, not by how often a size occurs: 1 row is decode, 2 to 4 rows are drafts, more are short prompts.
+sorted by the time lost in one op times its count in the graph of one token. 1 row is decode, 2 to 4 rows are drafts, more are
+short prompts and only timed with `--all-sizes`, as are the ops that only the
+prompt graph has. A model that fuses the op runs another kernel than the sweep: confirm a finding with `measure` first (Qwen4: 3.9 ms
+per draft step in the sweep, 0.4 ms in the model).
+
+    mkdir dump; GGML_METAL_PIPELINE_DUMP=dump llama-server ...             # and one request, so that all pipelines are used
+    tools/kforge/kforge.py spills dump
+
+`spills` finds kernels for which the compiler ran out of registers and keeps values in memory. It reads the GPU code of the
+pipelines that the run used (Apple7 and Apple8), so fusions and function constants are those of the model; it times nothing and
+needs no idle GPU. A stack access in a loop costs the most. The usual reason is a loop that is unrolled too far. It needs a
+checkout of https://github.com/dougallj/applegpu with its `compiler_explorer_tools` built (`--applegpu`).
 
     tools/kforge/kforge.py window --minutes 2 -- <command>                 # any command with the router down
 

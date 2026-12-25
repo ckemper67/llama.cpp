@@ -11,7 +11,7 @@
 
 #include <array>
 #include <vector>
-#include <set>
+#include <map>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -56,7 +56,8 @@ struct test_object {
     std::vector<input_tensor> sources;
     std::string name;
 
-    void serialize(std::ostream& out) const {
+    // n_tg: how often the op is in the graph of one token, 0 is not written
+    void serialize(std::ostream& out, int n_tg) const {
         out << op << ' ' << type << ' ';
         for (size_t i = 0; i < 4; i++) {
             out << ne[i] << ' ';
@@ -78,6 +79,10 @@ struct test_object {
             out << '-';
         }
 
+        if (n_tg > 0) {
+            out << " n_tg=" << n_tg;
+        }
+
         out << '\n';
     }
 
@@ -87,7 +92,7 @@ struct test_object {
     }
 };
 
-static void extract_graph_ops(ggml_cgraph * cgraph, const char * label, std::set<test_object> & tests) {
+static void extract_graph_ops(ggml_cgraph * cgraph, const char * label, std::map<test_object, int> & tests, bool tg) {
     int n_nodes = ggml_graph_n_nodes(cgraph);
     int n_skipped = 0;
     int n_before = (int) tests.size();
@@ -117,7 +122,7 @@ static void extract_graph_ops(ggml_cgraph * cgraph, const char * label, std::set
         }
 
         test.name = node->name;
-        tests.insert(test);
+        tests.try_emplace(test, 0).first->second += tg ? 1 : 0;
     }
 
     int n_new = (int) tests.size() - n_before;
@@ -197,21 +202,21 @@ int main(int argc, char ** argv) {
     const uint32_t n_seqs  = llama_n_seq_max(ctx);
     const uint32_t n_tokens = std::min(llama_n_ctx(ctx), llama_n_ubatch(ctx));
 
-    std::set<test_object> tests;
+    std::map<test_object, int> tests;
 
     auto * gf_pp = llama_graph_reserve(ctx, n_tokens, n_seqs, n_tokens);
     if (!gf_pp) {
         LOG_ERR("failed to reserve prompt processing graph\n");
         return 1;
     }
-    extract_graph_ops(gf_pp, "pp", tests);
+    extract_graph_ops(gf_pp, "pp", tests, false);
 
     auto * gf_tg = llama_graph_reserve(ctx, n_seqs, n_seqs, n_seqs);
     if (!gf_tg) {
         LOG_ERR("failed to reserve token generation graph\n");
         return 1;
     }
-    extract_graph_ops(gf_tg, "tg", tests);
+    extract_graph_ops(gf_tg, "tg", tests, true);
 
     LOG_INF("%d unique ops total\n", (int) tests.size());
 
@@ -222,8 +227,8 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    for (const auto& test : tests) {
-        test.serialize(f);
+    for (const auto & [test, n_tg] : tests) {
+        test.serialize(f, n_tg);
     }
 
     return 0;

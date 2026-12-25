@@ -726,6 +726,45 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_meta
     return res;
 }
 
+// GGML_METAL_PIPELINE_DUMP=<directory>: write the GPU code of every pipeline for "kforge.py spills". index.tsv has a line
+// "file, base, name" per pipeline
+static void ggml_metal_pipeline_dump(id<MTLDevice> device, id<MTLFunction> function, const char * base, const char * name) {
+    const char * dir = getenv("GGML_METAL_PIPELINE_DUMP");
+    if (!dir) {
+        return;
+    }
+
+    static atomic_int n_dumped = 0;
+    const int idx = atomic_fetch_add(&n_dumped, 1);
+
+    NSError * error = nil;
+
+    MTLBinaryArchiveDescriptor * adesc = [[MTLBinaryArchiveDescriptor alloc] init];
+    id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:adesc error:&error];
+    [adesc release];
+
+    MTLComputePipelineDescriptor * pdesc = [[MTLComputePipelineDescriptor alloc] init];
+    pdesc.computeFunction = function;
+
+    NSString * file = [NSString stringWithFormat:@"%d-%05d.bin", (int) getpid(), idx];
+    NSString * path = [[NSString stringWithUTF8String:dir] stringByAppendingPathComponent:file];
+
+    const bool ok = archive &&
+        [archive addComputePipelineFunctionsWithDescriptor:pdesc error:&error] &&
+        [archive serializeToURL:[NSURL fileURLWithPath:path] error:&error];
+
+    [pdesc release];
+    [archive release];
+
+    FILE * f = ok ? fopen([[[NSString stringWithUTF8String:dir] stringByAppendingPathComponent:@"index.tsv"] UTF8String], "a") : NULL;
+    if (!f) {
+        GGML_LOG_ERROR("%s: failed to write '%s' to '%s': %s\n", __func__, name, dir, error ? [[error description] UTF8String] : "no index");
+        return;
+    }
+    fprintf(f, "%s\t%s\t%s\n", [file UTF8String], base, name);
+    fclose(f);
+}
+
 struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_metal_library_t lib, const char * base, const char * name, ggml_metal_cv_t cv) {
     struct ggml_metal_pipeline_with_params res = {
         /*.pipeline =*/ nil,
@@ -791,6 +830,10 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
         id<MTLDevice> device = ggml_metal_device_get_obj(lib->dev);
         id<MTLComputePipelineState> obj = [device newComputePipelineStateWithFunction:mtl_function error:&error];
+
+        if (obj) {
+            ggml_metal_pipeline_dump(device, mtl_function, base, name);
+        }
 
         [mtl_function release];
 

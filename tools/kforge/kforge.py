@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from kforge import kernels, measure, router, sweep, trace
+from kforge import kernels, measure, router, spills, sweep, trace
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
@@ -25,6 +25,15 @@ def cmd_report(a):
 
 def cmd_kernels(a):
     print(kernels.format_report(kernels.load(a.seq), a.gpu_ms * 1000 if a.gpu_ms else None, a.top))
+
+
+def cmd_spills(a):
+    if not os.path.exists(os.path.join(a.applegpu, "applegpu.py")):
+        sys.exit(f"no applegpu checkout in {a.applegpu}")
+    results = spills.scan(a.dir, a.applegpu)
+    if not any(c for _, c in results):
+        sys.exit("no kernel could be read")
+    print(spills.format_report(results, a.top))
 
 
 def cmd_window(a):
@@ -58,6 +67,8 @@ def cmd_sweep(a):
                 sys.exit(f"the export failed: {' '.join(cmd)}\n{r.stdout[-2000:]}")
         with open(path) as f:
             ops = [sweep.parse(line) for line in f if line.strip()]
+        if not a.all_sizes:
+            ops = sweep.decode_ops(ops)
         if a.only:
             ops = [o for o in ops if names.get(o.op) in a.only]
         print(f"{len(ops)} ops, {sum(names.get(o.op) in sweep.AXES for o in ops)} of a kind that is swept", flush=True)
@@ -73,13 +84,14 @@ def cmd_sweep(a):
                 print(f"NOTE: test-backend-ops ended with {r.returncode} after {len(times)} of {len(batch)} cases: {r.stderr[-300:]}", flush=True)
             return [times.get(f"c{i}") for i in range(len(batch))]
 
+        axes = sweep.AXES if a.all_sizes else sweep.quick_axes()
         if a.dry_run:
-            curves = sweep.cases(ops, names)
+            curves = sweep.cases(ops, names, axes)
             for (o, axis), sizes in curves.items():
                 print(f"{names[o.op]} {sweep.label(o, types)}: {axis} {list(sizes)}")
             print(f"{len(curves)} curves")
             return
-        results = sweep.sweep(ops, names, run, a.tol, log=lambda s: print(s, flush=True))
+        results = sweep.sweep(ops, names, types, run, a.tol, log=lambda s: print(s, flush=True), axes=axes)
         if not any(times for _, times, _ in results):
             sys.exit("nothing was timed")
         print(sweep.format_report(results, names, types))
@@ -161,6 +173,12 @@ def main():
     k.add_argument("--top", type=int, default=25)
     k.set_defaults(func=cmd_kernels)
 
+    x = sub.add_parser("spills", help="find kernels that ran out of registers in a GGML_METAL_PIPELINE_DUMP directory")
+    x.add_argument("dir")
+    x.add_argument("--applegpu", default=os.path.expanduser("~/work/applegpu"), help="checkout of the disassembler, with its tools built")
+    x.add_argument("--top", type=int, default=25)
+    x.set_defaults(func=cmd_spills)
+
     m = sub.add_parser("measure", help="run an experiment on a private server")
     m.add_argument("experiment")
     m.add_argument("--binary", required=True, help="llama-server built from this branch")
@@ -185,6 +203,7 @@ def main():
     s.add_argument("--ctx", type=int, default=16384)
     s.add_argument("--export-args", default="", help='more arguments for the export, such as "-ctk q8_0 -ctv q8_0"')
     s.add_argument("--only", nargs="+", metavar="OP", help="such as FLASH_ATTN_EXT")
+    s.add_argument("--all-sizes", action="store_true", help="also long caches, short prompts and the ops of the prompt graph, can take many minutes")
     s.add_argument("--backend", default="MTL0")
     s.add_argument("--tol", type=float, default=0.10, help="smallest relative difference that counts (default: 0.10)")
     s.add_argument("--dry-run", action="store_true", help="print the curves, time nothing")
