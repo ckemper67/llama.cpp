@@ -44,7 +44,7 @@ Then validate the numerics, where Metal is compared against the CPU reference:
 ./build/bin/test-backend-ops test -o FLASH_ATTN_EXT -b MTL0
 ```
 
-This forces every legal `(Q, NE)` on `dk=128` and `dk=576`.
+This forces every legal `(Q, NE)` on `dk=128`, `dk=256` and `dk=576`.
 The tuner itself does no numerical checks, so the other head sizes have no automated numerical coverage.
 
 If the device is not in `enum ggml_metal_device_id` yet, register it in `ggml/src/ggml-metal/ggml-metal-device.{h,m}` first.
