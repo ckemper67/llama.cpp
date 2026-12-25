@@ -212,7 +212,8 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
         case GGML_TYPE_TQ2_0:
             return 5;
         case GGML_TYPE_BF16:
-            return 4;
+            // M1 Ultra, 3 rows: 3072 x 384 25.6 -> 6.7 us, 2048 x 2048 17.9 -> 11.9 us, 2 rows: 9.4 -> 6.7 and 13.5 -> 11.7 us
+            return 2;
         case GGML_TYPE_F16:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_K:
